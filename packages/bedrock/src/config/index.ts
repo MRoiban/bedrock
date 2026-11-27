@@ -1,3 +1,6 @@
+import { validateMetrics } from "../metrics/declarations";
+export { metric } from "../metrics/declarations";
+export type { Metrics, MetricMap, MetricDefinition } from "../metrics/declarations";
 import { isPublicRoute, publicRouteKeys, validatePublicRouteKey } from "./public-route";
 import { socketSize } from "./hosting";
 import { validateTokenProfiles } from "./token-permissions";
@@ -40,6 +43,7 @@ export function definePebble<const P extends PebbleConfig>(config: P): P {
     if (isPublicRoute(value) || entries.some(entry => isPublicRoute(entry) || entry && typeof entry === "object" && Object.values(entry).some(isPublicRoute)))
       throw new BedrockError("INVALID_PUBLIC_ROUTE", "Public handlers belong only in routes.", "Keep sockets, functions, storage, jobs and services private; register publicRoute under an HTTP route key.");
   }
+  validateMetrics(config.metrics);
   validateBuckets(config.storage);
   for (const [path, definition] of Object.entries(config.sockets ?? {})) {
     if (!/^\/[^?#]*$/.test(path) || path === "/_bedrock" || path.startsWith("/_bedrock/") || !definition || typeof definition.message !== "function" || [definition.open, definition.close, definition.drain].some(fn => fn !== undefined && typeof fn !== "function")) throw new BedrockError("INVALID_SOCKET", `Invalid socket: ${path}`, "Use socket({ message }) at an absolute path outside /_bedrock.");

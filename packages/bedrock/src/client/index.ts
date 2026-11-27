@@ -1,3 +1,4 @@
+import { browserMetrics } from "./metrics";
 import { browserErrors } from "./errors";
 import { browserEnvironment } from "./browser";
 import { releaseTracker } from "./release";
@@ -31,6 +32,7 @@ export function createClient<P extends PebbleConfig>(options: ClientOptions = {}
   let mutations = 0, uploads = 0;
   const browser = browserEnvironment();
   const release = releaseTracker(options, browser, () => transport.suspended() || pending.size() > 0 || mutations > 0 || uploads > 0);
+  const metrics = browserMetrics(options.token ? undefined : browser, base);
   const errors = browserErrors(options.token ? undefined : browser, base, () => release.release().page, options.errors);
   const restore = restorePlace(options.token ? undefined : browser);
   const pending = pendingMutations({ settled: () => transport.settled(), checkRelease: release.check });
@@ -60,6 +62,7 @@ export function createClient<P extends PebbleConfig>(options: ClientOptions = {}
     finally { mutations--; transport.settled(); release.check(); }
   }
   return {
+    metrics: metrics.handle as Client<P>["metrics"],
     captureException: errors.capture,
     connection: transport.connection,
     onConnection: transport.onConnection,
@@ -120,7 +123,7 @@ export function createClient<P extends PebbleConfig>(options: ClientOptions = {}
     close() {
       // Mark closed before any release or pending-work callbacks run.
       const ws = transport.close();
-      errors.close(); release.close(); restore.close();
+      errors.close(); metrics.close(); release.close(); restore.close();
       subscriptions.entries.clear();
       pending.close();
       ws?.close(1000, "Client closed");

@@ -1,3 +1,4 @@
+import { CustomMetrics } from "./custom";
 import { ErrorTracking } from "../errors";
 import { BedrockError } from "../../error";
 import { type Query, type Record as TelemetryRecord, type Traffic } from "./model";
@@ -5,6 +6,7 @@ import { RequestMetrics, type RequestObservation } from "./requests";
 export type { RequestObservation } from "./requests";
 import type { ResourceGroup } from "./resources";
 
+const recordBytes = (record: TelemetryRecord) => record.kind === "logs" ? Buffer.byteLength(record.text) + 1024 : record.kind === "custom" ? Buffer.byteLength(JSON.stringify(record)) + 1024 : 1024;
 const QUEUE_BYTES = 4 * 1024 ** 2;
 interface Pending { resolve: (value: any) => void; reject: (error: unknown) => void; timer: ReturnType<typeof setTimeout> }
 export class Telemetry {
@@ -22,6 +24,7 @@ export class Telemetry {
   private timer: ReturnType<typeof setInterval>;
   private resourceTimer: ReturnType<typeof setInterval>;
   private counters = new Map<string, { [reason: string]: number }>();
+  readonly custom = new CustomMetrics((pebble, reason, count) => this.drop(pebble, reason, count));
   private metrics = new RequestMetrics(record => this.add(record));
   private eventRates = new Map<string, { second: number; count: number }>();
   private protections = new Map<string, string[]>();
@@ -83,13 +86,14 @@ export class Telemetry {
   }
   flush() {
     if (this.busy || !this.enabled || this.stopped) return;
-    for (const record of this.metrics.take()) {
-      if (this.queueBytes + this.inflightBytes + 1024 > QUEUE_BYTES || this.queue.length >= 4096) this.drop(record.pebble, "metric_queue", Math.max(1, Math.abs(record.value.starts) + record.value.completions));
-      else { this.queue.push(record); this.queueBytes += 1024; }
+    for (const record of [...this.metrics.take(), ...this.custom.take()]) {
+      const bytes = recordBytes(record);
+      if (this.queueBytes + this.inflightBytes + bytes > QUEUE_BYTES || this.queue.length >= 4096) this.drop(record.pebble, "metric_queue", record.kind === "metrics" ? Math.max(1, Math.abs(record.value.starts) + record.value.completions) : record.value.count);
+      else { this.queue.push(record); this.queueBytes += bytes; }
     }
     if (!this.queue.length) return;
-    const records = this.queue.splice(0, 256); this.queueBytes = this.queue.reduce((n, r) => n + (r.kind === "logs" ? Buffer.byteLength(r.text) + 1024 : 1024), 0);
-    this.inflightBytes = records.reduce((n, r) => n + (r.kind === "logs" ? Buffer.byteLength(r.text) + 1024 : 1024), 0);
+    const records = this.queue.splice(0, 256); this.queueBytes = this.queue.reduce((n, r) => n + recordBytes(r), 0);
+    this.inflightBytes = records.reduce((n, r) => n + recordBytes(r), 0);
     this.busy = true;
     this.batch = this.rpc("batch", { records, boot: this.boot, drops: Object.fromEntries(this.counters) }).then(result => {
       for (const drop of result.dropped) this.drop(drop.pebble, drop.kind);
@@ -100,6 +104,8 @@ export class Telemetry {
       this.warned = true;
     }).finally(() => { this.busy = false; this.inflightBytes = 0; if (this.queue.length >= 256) this.flush(); });
   }
+  declareCustom(pebble: string, definitions: import("../../metrics/declarations").MetricMap) { return this.rpc("custom.declare", { pebble, definitions }); }
+  customSummary(pebble: string) { return this.rpc("custom.summary", { pebble }); }
   now(pebble: string) { return this.metrics.now(pebble); }
   begin(pebble: string, method: string, path: string, traffic: Traffic): RequestObservation {
     if (!this.enabled) return { headers() {}, finish() {}, route() {} };
@@ -142,10 +148,10 @@ export class Telemetry {
   forget(pebble: string) {
     this.errors.forget(pebble);
     this.queue = this.queue.filter(record => record.pebble !== pebble);
-    this.queueBytes = this.queue.reduce((n, r) => n + (r.kind === "logs" ? Buffer.byteLength(r.text) + 1024 : 1024), 0);
+    this.queueBytes = this.queue.reduce((n, r) => n + recordBytes(r), 0);
     this.counters.delete(pebble);
     void this.purge(pebble);
-    this.metrics.forget(pebble); this.eventRates.delete(pebble);
+    this.custom.forget(pebble); this.metrics.forget(pebble); this.eventRates.delete(pebble);
     this.rates.delete(pebble); this.protections.delete(pebble);
   }
   async close() {

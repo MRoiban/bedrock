@@ -1172,6 +1172,110 @@ Durable catch-up is GET `/api/pebbles/:name/errors/transitions?after=<id>`
 Callbacks are best effort; M2 should persist its cursor and use catch-up across
 restarts. Error transitions are digest inputs, never page requests.
 
+### Custom metrics
+
+Pebbles opt in with `definePebble({ metrics })`. Import `metric` from `bedrock`:
+
+```ts
+import { definePebble, metric, query, type FunctionContext } from "bedrock";
+const metrics = {
+  exports: metric.counter({ label: "PDF exports", unit: "exports" }),
+  queue: metric.gauge({ unit: "items" }),
+  first_open: metric.timing({ source: "client", labels: { page: ["home", "editor"] } }),
+};
+export default definePebble({ name: "notes", metrics,
+  queries: { pending: query((ctx: FunctionContext<{}, typeof metrics>) => {
+    ctx.metrics.queue.set(3);
+    return 3;
+  }) },
+});
+```
+
+`counter.add(n = 1)` stores sum/count; `gauge.set(v)` stores count, sum, min,
+max, last and last_at (epoch ms); `timing.record(v)` stores count, sum_s, max_s
+and a 15-bucket noncumulative seconds histogram. Timing units are `ms` (default)
+or `s`, converted to seconds before aggregation. The histogram uses the same
+bounds as RED. `label` defaults to the name (max 64 characters), `description`
+is optional (max 200), and counter/gauge `unit` is free text (max 16).
+
+At most 16 metrics per pebble. Metric names match `^[a-z][a-z0-9_]{0,47}$`.
+Each metric has at most two label keys, each with 1–16 distinct declared values;
+keys and values match `^[a-z0-9][a-z0-9_.-]{0,31}$`. All keys are required on each
+report, with values from their declared lists (at most 256 series per metric).
+Invalid declarations throw `INVALID_METRIC` from `definePebble`.
+
+`source` defaults to `server`; use `client` for browser measurements. Server
+contexts (query, mutation, route, detached, job, socket, service) expose
+`ctx.metrics.<name>.add|set|record(value, labels?)`. They reject undeclared names,
+wrong methods, missing/undeclared dimensions and non-finite values with
+`INVALID_METRIC`. These calls are synchronous, never read/write SQLite or wait,
+and aggregate before flushing once per second over child IPC. A lost batch is
+dropped; subsequent IPC reports carry the loss count. No module-level handle
+is installed. Explicitly type a function context as
+`FunctionContext<ServiceValues, typeof metrics>` or a detached context as
+`DetachedContext<ServiceValues, typeof metrics>`; services accept
+`ServiceContext<typeof metrics>`. This binds names, methods and literal label
+values to the declaration. Existing factory callbacks cannot infer a sibling
+configuration field; unannotated contexts retain dynamic handles with runtime
+validation, as services do.
+
+`createClient<typeof pebble>()` infers `client.metrics` from the pebble type,
+including only client declarations and their literal labels. For example:
+`client.metrics.first_open.record(250, { page: "home" })`. No page-latency or
+web-vitals instrumentation runs automatically. Invalid browser calls are dropped
+with one console warning per client. Bearer, non-browser and cross-origin
+clients do not report. Reports batch at 50 samples or five seconds; pagehide
+uses sendBeacon with keepalive-fetch fallback, same-origin credentials only,
+no custom authentication headers, a five-second timeout and no persistent queue.
+429 pauses reporting for Retry-After (bounded to one hour); failed batches drop.
+
+`POST /_bedrock/metrics` is intercepted before any wake, using matching Origin
+and the live or retained `.bedrock-idle.json` access policy. Missing retained
+policy fails closed to creators. Credentials are stripped after admission.
+The uncompressed JSON/text/plain body is `{ v: 1, samples: [{ m, l?, v, op }] }`,
+1–50 samples and at most 16 KiB, with a five-second streamed-body deadline and
+16 concurrent body slots. Malformed bodies return 400, oversized bodies 413,
+unsupported content/encoding 415. Invalid individual samples (including server
+metrics) drop with counters; valid samples return 202 and an accepted count.
+Browser timing values clamp to 0–600 seconds, counter additions to 1–100, and
+finite gauges to ±1e12. Each pebble admits at most 600 browser samples per fixed
+UTC minute, including invalid samples; excess batches return 429 + Retry-After.
+The browser never fetches declarations: it checks names, methods, label shape
+and finite values locally, and warns once when a 202 accepts fewer samples than
+it sent.
+Dev pebbles use their live declaration and need no retained release.
+
+The telemetry Worker stores declarations and custom aggregates in the same
+`observability.sqlite`. UTC rollups retain 1m/7d, 1h/90d, 1d/365d; parent
+aggregates merge counters, gauges and histograms, never percentiles. A short
+version hash covers kind, effective unit, canonical label schema and source. Changing
+those starts new readable history; display label/description changes update the
+existing version. Each definition includes first/last-seen times. `current`
+means the version matches the current live/retained declaration. Source is shown
+on each definition; browser values are untrusted/browser-reported.
+
+Custom rows and declarations share a 32 MiB logical budget, with an 8 MiB
+per-pebble cap. Oldest custom rows are evicted first within the affected pebble,
+then globally; evictions are counted. Unreferenced definition metadata is also
+bounded and expires after 365 days. Physical pressure reclaims custom minutes
+with raw records, and custom hour/day history before ordinary metric history.
+Deletion purges custom rows and definitions asynchronously. All custom telemetry
+is disposable, excluded from backups and lossy under pressure; business-critical
+numbers belong in the pebble's own tables. V1 provides no custom metric alerts.
+
+Read with `bedrock metrics <pebble> --custom [metric]`, using the same
+`--since`, `--step`, `--limit`, `--cursor`, and `--json` flags as RED metrics.
+`GET /api/pebbles/:name/custom-metrics` accepts `since` or epoch-ms `from`/`to`,
+`step=1m|1h|1d`, optional `metric`, `limit=1..1000` and an opaque `cursor`.
+Both `status` and `monitor` deploy actions grant reads, restricted by pebble globs.
+The envelope's value contains `definitions` (name, version, kind, unit, label,
+description, labels, source, first_seen, last_seen, current), `rows` (time,
+step in seconds, metric, version, labels, value), cursor, range, coverage,
+resolution_s, drops, historical_drops and retained_losses. Timing rows also
+include `p50`/`p95` bucket ranges `{ lower, upper, unit: "s", count }`, with
+`upper: null` for overflow. Sparse/missing history means unknown, never zero.
+`bedrock status --json` adds per-pebble `custom_metrics: { count, last_seen }`.
+
 ### Daemon telemetry
 
 The daemon owns `$BEDROCK_HOME/observability.sqlite`, separately from identity
@@ -1190,8 +1294,8 @@ SQLite uses WAL/NORMAL, an 8 MiB cache, nonwaiting locks, bounded deletion and
 incremental vacuum. A single connection avoids concurrent WAL reset/checkpoint
 races, including on older SQLite builds. The Worker checkpoints after batches.
 
-Logical budgets precede time retention: logs **256 MiB**, diagnostic events
-**64 MiB**, metrics including resources **160 MiB**, lifecycle **32 MiB**.
+Logical budgets precede time retention: logs **224 MiB**, diagnostic events
+**64 MiB**, metrics including resources **160 MiB**, lifecycle **32 MiB**, custom metrics **32 MiB**.
 Accounting charges compact payloads plus row/index and log FTS allowances.
 Metrics reserve 4 MiB for the status tier, 32 MiB for raw resources, 96 MiB
 for minutes, 22 MiB for hours and 6 MiB for days; pressure evicts oldest rows
@@ -1207,7 +1311,8 @@ whole DB fits with its WAL below the **512 MiB** physical budget. This conservat
 physical cap can shorten coverage before all logical budgets fill. It remains
 248 MiB to cover a worst-case full-DB WAL transaction (including frame overhead)
 without relying on a soft WAL size limit. Physical pressure reclaims raw
-resources/logs/events/lifecycle, then minute/hour/day history, and the status
+resources/logs/events/lifecycle and custom minutes, then custom hour/day history,
+then ordinary minute/hour/day history, and the status
 tier last. Ingestion also stops at a 64 MiB WAL backstop, including externally pinned readers. Disk
 admission uses the normal 64 MiB free-space margin plus a batch reserve.
 `SQLITE_FULL`, ENOSPC and EDQUOT follow `DISK_FULL`: drop, one daemon stderr

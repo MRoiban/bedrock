@@ -28,14 +28,14 @@ export function authorizeScope(scope: TokenScope | null, request: Request) {
       if (endpoint === "errors" || endpoint?.startsWith("errors/")) action = request.method === "GET" ? "logs" : request.method === "POST" ? "lifecycle" : undefined;
       else if (endpoint === "secrets" && ["GET", "PUT"].includes(request.method)) action = "secrets";
       else if (endpoint === "service-tokens" && request.method === "POST" || endpoint?.startsWith("service-tokens/") && request.method === "DELETE") action = "service-tokens";
-      else if (endpoint && ["metrics", "resources", "lifecycle"].includes(endpoint) && request.method === "GET") action = "status";
+      else if (endpoint && ["custom-metrics", "metrics", "resources", "lifecycle"].includes(endpoint) && request.method === "GET") action = "status";
       else if (endpoint === "events" && request.method === "GET") action = "logs";
       else if (endpoint === "logs" && request.method === "GET") action = "logs";
       else if (endpoint && ["start", "stop", "restart", "rollback"].includes(endpoint) && request.method === "POST" || !endpoint && request.method === "DELETE") action = "lifecycle";
     }
   }
   const monitorName = /^\/api\/jobs\/([^/]+)\/history$/.exec(url.pathname);
-  const monitorPebble = /^\/api\/pebbles\/([^/]+)\/(metrics|resources|lifecycle|logs|errors(?:\/(?!transitions$)[^/]+)?)$/.exec(url.pathname);
+  const monitorPebble = /^\/api\/pebbles\/([^/]+)\/(custom-metrics|metrics|resources|lifecycle|logs|errors(?:\/(?!transitions$)[^/]+)?)$/.exec(url.pathname);
   const monitorChange = /^\/api\/pebbles\/([^/]+)\/errors\/[^/]+\/(resolve|ignore)$/.exec(url.pathname);
   const monitor = request.method === "GET" && (["/api/status", "/api/pebbles", "/api/alerts"].includes(url.pathname) || !!monitorName || !!monitorPebble) ||
     request.method === "POST" && (["/api/alerts/silence", "/api/alerts/test"].includes(url.pathname) || !!monitorChange);

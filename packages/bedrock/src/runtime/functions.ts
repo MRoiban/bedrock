@@ -1,3 +1,4 @@
+import { serverMetrics } from "./metrics";
 import { reportedServerErrors, reportServerError } from "./errors";
 import { getTableName } from "drizzle-orm";
 import { join } from "node:path";
@@ -17,6 +18,7 @@ export interface ExecuteOptions {
 }
 
 export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof openDatabase>, services: Record<string, any> = {}, slots: SlotOptions = slotOptions(pebble.name, true)) {
+  const metrics = serverMetrics(pebble.metrics);
   const tokens = createTokens(pebble, database.sqlite, database.db);
   const idempotency = createIdempotency(database.sqlite);
   let tail: Promise<unknown> = Promise.resolve();
@@ -47,7 +49,7 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
         args = result.value;
       }
       const invalidated = new Set<string>();
-      const ctx: FunctionContext = { services, db: database.db, user, token, tokens: tokens.api(resolved, kind === "mutation"), pebble, storage: null!, request, invalidate(tables) {
+      const ctx: FunctionContext = { metrics: metrics.handle, services, db: database.db, user, token, tokens: tokens.api(resolved, kind === "mutation"), pebble, storage: null!, request, invalidate(tables) {
         if (kind === "query") throw new BedrockError("READ_ONLY", "Queries cannot invalidate tables.", "Call invalidate inside a mutation, route, or job.");
         for (const table of tables) {
           const name = typeof table === "string" ? table : getTableName(table);
@@ -122,7 +124,7 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
       };
       const unavailable = () => { throw new BedrockError("DETACHED_CONTEXT", "Detached handlers cannot access db, storage, or invalidate directly.", "Use ctx.read(ctx => ...) or ctx.write(ctx => ...) for database and storage work."); };
       const ctx: DetachedContext = {
-        services, user, token, pebble, request,
+        metrics: metrics.handle, services, user, token, pebble, request,
         read: fn => slot("query", fn),
         write: fn => slot("mutation", fn),
       };
@@ -163,6 +165,6 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
-    async close() { closed = true; await Promise.allSettled(detachedRuns); await tail; },
+    async close() { closed = true; await Promise.allSettled(detachedRuns); await tail; metrics.close(); },
   });
 }

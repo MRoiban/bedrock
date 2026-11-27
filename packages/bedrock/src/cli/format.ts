@@ -130,6 +130,7 @@ const formatters: Record<string, Formatter> = {
   },
   status: (value, options) => status(value, options, false),
   whoami: (value, options) => status(value, options, true),
+  "custom-metrics": list([["TIME", row => time(row.time)], ["METRIC", row => row.metric], ["VERSION", row => row.version], ["LABELS", row => JSON.stringify(row.labels)], ["VALUE", row => JSON.stringify(row.value)]], "No custom metrics.", value => object(value)?.rows),
   metrics: list([["TIME", row => time(row.time)], ["TRAFFIC", row => row.traffic], ["COMPLETED", row => row.completions],
     ["FAILURES", row => row.failures], ["IN FLIGHT", row => row.inflight], ["P95 HEADERS", row => percentile(object(row.p95)?.headers_success)]],
     "No metrics. Run bedrock status to check the pebble.", value => object(value)?.rows),

@@ -3,11 +3,12 @@ import { BedrockError } from "../error";
 import type { DetachedContext } from "./types";
 
 export type ServiceValues = Record<string, any>;
-export interface ServiceContext {
+export interface ServiceContext<M extends import("../metrics/declarations").MetricMap = import("../metrics/declarations").MetricMap> {
+  metrics: string extends keyof M ? any : import("../metrics/declarations").Metrics<M, "server">;
   pebble: { readonly name: string };
   dataDir: string;
-  read: DetachedContext["read"];
-  write: DetachedContext["write"];
+  read: DetachedContext<ServiceValues, M>["read"];
+  write: DetachedContext<ServiceValues, M>["write"];
   log: (...values: unknown[]) => void;
   signal: AbortSignal;
 }

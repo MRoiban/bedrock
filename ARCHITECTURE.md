@@ -57,6 +57,7 @@ Bedrock is a foundation, not a platform. It does not and will not:
 Accepted with one pebble (Chrono), by owner decision, because most future pebbles
 are expected to need them: token profiles, mutation idempotency keys, and
 structured error `data`. Rule 5 still applies if none do.
+Metrics were accepted for all pebbles by owner decision (2026-11-27).
 
 ## 4. Stack
 
@@ -136,6 +137,7 @@ The concept budget a pebble author learns, and nothing more:
 | `routes` / `detached` | Plain Bun handlers; `detached` for slow network I/O outside the write queue |
 | `job` | Five-field cron in the pebble's write queue (or detached) |
 | `socket` / `service` | Application WebSockets and long-lived in-process resources |
+| `metrics` | Declared counters, gauges and timings collected by Bedrock |
 | `tokens` | Per-user bearer tokens for native and scripted clients |
 | `backup.directories` | Opt plain data trees into backups |
 

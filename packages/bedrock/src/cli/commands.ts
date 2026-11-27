@@ -227,8 +227,9 @@ export const commands: readonly CommandSpec[] = [
     name: "metrics", group: "observe", remote: true,
     summary: "Read request rates, errors and latency rollups",
     description: "Read daemon RED rollups with bucket-range percentiles and explicit coverage and drop counts. Missing history is unknown, not zero traffic; reading metrics never wakes an idle pebble.",
-    args: [{ name: "pebble", required: true, summary: "Pebble whose metrics to read" }],
+    args: [{ name: "pebble", required: true, summary: "Pebble whose metrics to read" }, { name: "metric", summary: "Optional custom metric name (requires --custom)" }],
     flags: [
+      { name: "--custom", summary: "Read declared custom metric rollups, optionally filtered by metric name" },
       { name: "--since", value: "<age>", summary: "Look back a positive s/m/h/d duration up to 365d (default: 1h)" },
       { name: "--step", value: "<step>", choices: ["1m", "1h", "1d"], summary: "Rollup interval (default: 1m)" },
       { name: "--cursor", value: "<cursor>", summary: "Continue from the cursor returned by a metrics page" },

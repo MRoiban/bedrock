@@ -1371,6 +1371,74 @@ Durable catch-up is GET `/api/pebbles/:name/errors/transitions?after=<id>`
 Callbacks are best effort; M2 should persist its cursor and use catch-up across
 restarts. Error transitions are digest inputs, never page requests.
 
+### Custom metrics
+
+Declare opt-in metrics with `metric.counter`, `metric.gauge` and `metric.timing`
+from `bedrock` in `definePebble({ metrics })`. Timing accepts `ms` (default) or
+`s`; counter/gauge units are optional free text (max 16 characters). Each metric
+has optional label (64 characters), description (200), source (`server` by
+default, or `client`) and up to two literal label dimensions with 1–16 distinct
+values each. Names match `^[a-z][a-z0-9_]{0,47}$`; dimension keys/values match
+`^[a-z0-9][a-z0-9_.-]{0,31}$`. Declare at most 16 metrics.
+
+```ts
+import { definePebble, metric, query, type FunctionContext } from "bedrock";
+const metrics = {
+  exports: metric.counter({ unit: "exports" }),
+  first_open: metric.timing({ source: "client", labels: { page: ["home", "editor"] } }),
+};
+export default definePebble({ name: "notes", metrics,
+  queries: { count: query((ctx: FunctionContext<{}, typeof metrics>) => {
+    ctx.metrics.exports.add();
+    return 1;
+  }) },
+});
+```
+
+All server contexts expose metrics: counters use `add(n = 1)`, gauges `set(v)`,
+timings `record(v)`, followed by the declared label object where present.
+Wrong names, methods, labels or non-finite values throw `INVALID_METRIC`.
+Reports aggregate in memory and flush once per second over IPC; no SQLite work
+or waiting occurs in the call. Bind context types explicitly with
+`FunctionContext<ServiceValues, typeof metrics>`,
+`DetachedContext<ServiceValues, typeof metrics>` or `ServiceContext<typeof metrics>`
+for strict names/methods/label literals. Factories cannot infer sibling fields;
+unannotated contexts provide dynamic handles validated at runtime.
+
+In the browser, `createClient<typeof pebble>()` infers only client declarations:
+`client.metrics.first_open.record(250, { page: "home" })`. Browser measurements
+are opt-in; no automatic page latency/vitals. Invalid calls drop with one warning.
+Batches send after 50 samples or 5 seconds, pagehide uses beacon, 429 pauses for
+Retry-After, and failed reports drop. Bearer/non-browser/cross-origin clients do
+not send. Undeclared samples are rejected by the daemon; the client warns once.
+The daemon admits reports using Origin and live/retained access policy, discards
+credentials and never wakes an idle pebble; dev needs no retained release.
+POST bodies are version 1, at most 16 KiB/50 samples. Browser clamps are timing
+0–600 s, counter 1–100 and finite gauge ±1e12; 600 samples/pebble/fixed minute,
+then 429. Only metrics with the matching server/client source are accepted.
+
+```sh
+bedrock metrics notes --custom --since 1h --step 1m --json
+bedrock metrics notes --custom first_open
+```
+
+GET `/api/pebbles/:name/custom-metrics` takes `since|from|to`, `step=1m|1h|1d`,
+optional `metric`, `limit` and `cursor`. Scoped `status` and `monitor` actions can
+read matching pebble globs. Responses describe definitions (including source,
+version, first/last-seen and current), rows, cursor, range, coverage and drops.
+Timing p50/p95 are seconds bucket ranges, not exact estimates. Status JSON adds
+`custom_metrics: { count, last_seen }` per pebble.
+
+Custom counter sum/count, gauge count/sum/min/max/last/last_at and timing
+hist/count/sum_s/max_s roll up to UTC 1m/7d, 1h/90d, 1d/365d. Changing kind,
+effective unit, label schema or source starts a new version; label/description edits
+update presentation. The 32 MiB custom budget includes declarations; the
+per-pebble cap is 8 MiB. Oldest custom rows evict first with counters. Physical
+pressure reclaims custom minutes with raw data and custom hour/day history
+before ordinary metric history. Unreferenced definitions expire after 365 days.
+Delete purges custom history; backups exclude it. Metrics are disposable and
+lossy: store business-critical numbers in your own schema. No custom alerts in v1.
+
 ### Daemon telemetry
 
 No pebble instrumentation or configuration is required. `bedrock status --json`
@@ -1399,7 +1467,7 @@ hibernate, stop and deploy/retire.
 The daemon's Worker owns `$BEDROCK_HOME/observability.sqlite`; it stays on the
 home filesystem across `dataDir` moves and is excluded from backups. Writes
 batch every second/256 records in a bounded queue and never hold up serving.
-Byte budgets apply before time retention: total 512 MiB, logs 256, events 64,
+Byte budgets apply before time retention: total 512 MiB, logs 224, custom 32, events 64,
 metrics/resources 160, lifecycle 32. Metrics reserve 4/32/96/22/6 MiB for
 status/raw resources/minute/hour/day tiers; oldest rows within the affected tier
 are evicted with counters. Empty traffic classes and empty histogram buckets

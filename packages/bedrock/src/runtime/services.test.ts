@@ -1,3 +1,4 @@
+import { reportingHandle } from "../metrics/declarations";
 import { expect, test } from "bun:test";
 import { createServices, SERVICE_STOP_TIMEOUT } from "./services";
 
@@ -7,7 +8,7 @@ test("service shutdown shares a bounded deadline and still invokes later stop ha
     first: { start: () => 1, stop() { stopped.push("first"); } },
     stuck: { start: () => 2, stop() { stopped.push("stuck"); return new Promise<void>(() => {}); } },
   });
-  await services.start({ pebble: { name: "bounded" }, dataDir: "/unused", read: async () => { throw new Error("Unused test slot"); }, write: async () => { throw new Error("Unused test slot"); }, log() {} });
+  await services.start({ pebble: { name: "bounded" }, dataDir: "/unused", metrics: reportingHandle(() => {}), read: async () => { throw new Error("Unused test slot"); }, write: async () => { throw new Error("Unused test slot"); }, log() {} });
   const start = Date.now();
   await services.stop();
   expect(Date.now() - start).toBeLessThan(SERVICE_STOP_TIMEOUT + 500);
@@ -22,7 +23,7 @@ test("service stop budgets share the maximum declaration, retain the default, an
   expect(createServices({ long: { stopTimeout: 60000, start() {} } }).stopTimeout).toBe(30000);
 });
 
-const ctx = { pebble: { name: "exclusive" }, dataDir: "/unused", read: async () => { throw new Error("Unused test slot"); }, write: async () => { throw new Error("Unused test slot"); }, log() {} };
+const ctx = { pebble: { name: "exclusive" }, dataDir: "/unused", metrics: reportingHandle(() => {}), read: async () => { throw new Error("Unused test slot"); }, write: async () => { throw new Error("Unused test slot"); }, log() {} };
 
 test("exclusive services are guarded, start last once, and stop in reverse actual-start order", async () => {
   const events: string[] = [];

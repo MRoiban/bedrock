@@ -13,6 +13,7 @@ type Mutations<P extends PebbleConfig> = NonNullable<P["mutations"]>;
 export type Connection = { state: "idle" | "connecting" | "live" | "reconnecting" | "polling" | "offline"; since: number; attempt: number };
 
 export interface Client<P extends PebbleConfig = PebbleConfig> {
+  metrics: import("../metrics/declarations").Metrics<NonNullable<P["metrics"]>, "client">;
   captureException(error: unknown): void;
   query<N extends QueryNames<P>>(name: N, args: FunctionArgs<Queries<P>[N]>): Promise<ClientResult<Queries<P>[N]>>;
   mutate<N extends MutationNames<P>>(name: N, args: FunctionArgs<Mutations<P>[N]>): Promise<ClientResult<Mutations<P>[N]>>;

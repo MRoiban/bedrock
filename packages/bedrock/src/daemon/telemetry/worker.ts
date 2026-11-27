@@ -1,3 +1,4 @@
+import { customDefinitions } from "./custom-store";
 import { ErrorWorker, type ErrorWork } from "../errors/worker";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
@@ -18,7 +19,7 @@ const redact = (pebble: string, text: string) => {
   for (const secret of secrets.get(pebble) ?? []) text = text.replaceAll(secret, "[REDACTED]");
   return text;
 };
-const handle = async ({ data }: MessageEvent<{ op: string; id: number; home: string; records: Record[]; query: Query; pebble: string; secrets: string[]; groups: ResourceGroup[]; fault: "full" | "crash" | null; retryMs: number; boot: string; drops: { [pebble: string]: object }; before?: number } & ErrorWork>) => {
+const handle = async ({ data }: MessageEvent<{ op: string; id: number; home: string; records: Record[]; query: Query; pebble: string; secrets: string[]; groups: ResourceGroup[]; fault: "full" | "crash" | null; retryMs: number; boot: string; drops: { [pebble: string]: object }; before?: number; definitions: import("../../metrics/declarations").MetricMap } & ErrorWork>) => {
   if (data.op === "init") { home = data.home; self.postMessage({ op: "ready" }); return; }
   if (data.op === "forget" && data.before === undefined) secrets.delete(data.pebble);
   if (data.op === "protect") { secrets.set(data.pebble, data.secrets); return; }
@@ -38,6 +39,8 @@ const handle = async ({ data }: MessageEvent<{ op: string; id: number; home: str
       await requireSpace(home, 4 * 1024 ** 2);
       store = new TelemetryStore(join(home, "observability.sqlite"));
     }
+    if (data.op === "custom.declare") { store.declareCustom(data.pebble, data.definitions); self.postMessage({ id: data.id, value: true }); return; }
+    if (data.op === "custom.summary") { const definitions = customDefinitions(store.db, data.pebble); self.postMessage({ id: data.id, value: { count: new Set(definitions.map(d => d.name)).size, last_seen: definitions.length ? Math.max(...definitions.map(d => d.last_seen)) : null } }); return; }
     if (data.op === "forget") {
       const before = data.before ?? store.db.query<{ id: number }, []>("SELECT coalesce(max(id),0) AS id FROM records").get()!.id;
       const removed = store.purge(data.pebble, before);

@@ -27,7 +27,8 @@ export interface TokenApi {
   revoke(id: string): void;
 }
 
-export interface FunctionContext<S = import("./hosting").ServiceValues> {
+export interface FunctionContext<S = import("./hosting").ServiceValues, M extends import("../metrics/declarations").MetricMap = import("../metrics/declarations").MetricMap> {
+  metrics: string extends keyof M ? any : import("../metrics/declarations").Metrics<M, "server">;
   services: S;
   db: BunSQLiteDatabase<Record<string, unknown>> & { $client: import("bun:sqlite").Database };
   user: User | null;
@@ -39,14 +40,15 @@ export interface FunctionContext<S = import("./hosting").ServiceValues> {
   invalidate: (tables: readonly (string | SQLiteTable)[]) => void;
 }
 
-export interface DetachedContext<S = import("./hosting").ServiceValues> {
+export interface DetachedContext<S = import("./hosting").ServiceValues, M extends import("../metrics/declarations").MetricMap = import("../metrics/declarations").MetricMap> {
+  metrics: string extends keyof M ? any : import("../metrics/declarations").Metrics<M, "server">;
   services: S;
   user: User | null;
   readonly token: TokenIdentity | null;
   pebble: { readonly name: string };
   request: Request;
-  read: <R>(fn: (ctx: FunctionContext<S>) => R) => Promise<Awaited<R>>;
-  write: <R>(fn: (ctx: FunctionContext<S>) => R) => Promise<Awaited<R>>;
+  read: <R>(fn: (ctx: FunctionContext<S, M>) => R) => Promise<Awaited<R>>;
+  write: <R>(fn: (ctx: FunctionContext<S, M>) => R) => Promise<Awaited<R>>;
 }
 
 export interface FunctionDefinition<Args = any, Result = any, Input = Args> {
@@ -96,6 +98,7 @@ export type JobDefinition = TransactionalJobDefinition | DetachedJobDefinition;
 
 export interface PebbleConfig<Q extends FunctionMap = FunctionMap, M extends FunctionMap = FunctionMap> {
   name: string;
+  metrics?: import("../metrics/declarations").MetricMap;
   access?: Access;
   schema?: Record<string, unknown>;
   queries?: Q;

@@ -138,12 +138,15 @@ export const daemonCommand = (async (parsed: Parsed, json: boolean, options: { o
         throw usageError(parsed.path, `Invalid value '${plain(String(since))}' for --since; use a positive s/m/h/d duration up to 365d.`);
     }
   }
+  if (command === "metrics" && positionals[1] && !flags["--custom"]) throw usageError(parsed.path, "A metric name requires --custom.");
   const path = `/api/pebbles/${encodeURIComponent(name!)}`;
   if (command === "metrics" || command === "logs" && !flags["--follow"] && (json || flags["--search"] || flags["--since"] || flags["--cursor"] || flags["--limit"])) {
     const query = new URLSearchParams({ format: "json" });
     for (const [flag, key] of [["--search", "q"], ["--since", "since"], ["--step", "step"], ["--cursor", "cursor"], ["--limit", "limit"]]) if (flags[flag!]) query.set(key!, flags[flag!] as string);
-    const result = await (await call(flags, `${path}/${command}?${query}`)).json();
-    return { command, name, ...result, ...(command === "logs" ? { logs: [...result.value.rows].reverse().map((row: { time: number; text: string }) => `${new Date(row.time).toISOString()} ${row.text}\n`).join("") } : {}) };
+    if (command === "metrics" && flags["--custom"] && positionals[1]) query.set("metric", positionals[1]);
+    const endpoint = command === "metrics" && flags["--custom"] ? "custom-metrics" : command;
+    const result = await (await call(flags, `${path}/${endpoint}?${query}`)).json();
+    return { command: flags["--custom"] ? "custom-metrics" : command, name, ...result, ...(command === "logs" ? { logs: [...result.value.rows].reverse().map((row: { time: number; text: string }) => `${new Date(row.time).toISOString()} ${row.text}\n`).join("") } : {}) };
   }
   if (command === "logs") {
     const conflict = ["--search", "--since", "--cursor", "--limit"].find(key => flags[key]);

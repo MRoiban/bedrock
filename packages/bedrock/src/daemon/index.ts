@@ -1,3 +1,4 @@
+import { ingestMetrics } from "./telemetry/custom-ingest";
 import { databaseReadable } from "../db/readable";
 import { Alerts } from "./alerts";
 import { ingestErrors } from "./errors/ingest";
@@ -104,7 +105,7 @@ export async function startDaemon(options: StartDaemonOptions = {}) {
           if (target === "auth" && host.split(":")[0] === `auth.${config.domain}`) return await auth.handle(request, origin);
           if (!target || ["auth", "www"].includes(target)) return notFound(request);
           if (url.pathname === "/_bedrock/session" && db.get(target)) return await links.handle(request, origin, target);
-          if (url.pathname === "/_bedrock/errors") {
+          if (["/_bedrock/errors", "/_bedrock/metrics"].includes(url.pathname)) {
             const record = db.get(target);
             const attached = options.devPebble?.name === target;
             if (!record && !attached) return notFound(request);
@@ -113,6 +114,10 @@ export async function startDaemon(options: StartDaemonOptions = {}) {
             const access = supervisor.child(target)?.access ?? (record ? (await Bun.file(join(record.release, ".bedrock-idle.json")).json().catch(() => null))?.access ?? "creators" : "public");
             enforceAccess(access, sessions.resolve(cookieToken(request))?.user ?? null, config.creators);
             request.headers.delete("cookie"); request.headers.delete("authorization");
+            if (url.pathname === "/_bedrock/metrics") {
+              const metrics = supervisor.child(target)?.metrics ?? (record ? (await Bun.file(join(record.release, ".bedrock-idle.json")).json().catch(() => null))?.metrics : {}) ?? {};
+              return await ingestMetrics(request, target, metrics, telemetry);
+            }
             return await ingestErrors(request, target, telemetry.errors);
           }
           if (telemetry.enabled && (supervisor.child(target) || db.get(target) || options.devPebble?.name === target)) observation = telemetry.begin(target, request.method, url.pathname, request.headers.get("upgrade")?.toLowerCase() === "websocket" ? "websocket" : url.pathname.startsWith("/_bedrock/") ? "control" : "ordinary");

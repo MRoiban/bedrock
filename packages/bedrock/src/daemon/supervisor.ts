@@ -1,3 +1,4 @@
+import { validateMetrics, type MetricMap } from "../metrics/declarations";
 import type { Alerts } from "./alerts";
 import type { JobSchedule, Readiness, JobEvent } from "./alerts/model";
 import type { Telemetry } from "./telemetry";
@@ -38,6 +39,7 @@ export interface Child {
   publicRoutes: string[];
   exclusiveServices: string[];
   jobSchedules?: JobSchedule[];
+  metrics?: MetricMap;
 }
 interface State { launching?: number; candidates?: Set<Child>; relaunch?: Promise<unknown>; nextRetryAt?: number; waking?: Promise<Child | undefined>; sleeping?: Promise<void>; child?: Child; timer?: ReturnType<typeof setTimeout>; failures: number; generation: number; retired: Promise<void> }
 
@@ -232,7 +234,8 @@ export class Supervisor {
     const readiness = new Promise<{ name: string; port: number; stopTimeout?: number }>((resolve, reject) => { ready = resolve; failed = reject; });
     const secretEnv = await createSecrets(this.home).env(name);
     logs.protect(Object.values(secretEnv));
-    const errors = this.telemetry?.errors;
+    const telemetry = this.telemetry;
+    const errors = telemetry?.errors;
     const requests = this.requests;
     const alerts = this.alerts;
     const activeJobs = new Map<string, JobEvent>();
@@ -248,6 +251,14 @@ export class Supervisor {
           BEDROCK_CRON: devSource && this.devOptions.cron === false ? "0" : "1",
           BEDROCK_DATA: devSource ? this.devOptions.dataDir ?? join(release, ".bedrock") : pebbleDataDir(this.dataRoot, name), BEDROCK_IDENTITY_SECRET: deriveIdentitySecret(this.master, name), BEDROCK_CREATORS: JSON.stringify(this.creators) }),
         ipc(message: unknown) {
+          if ((message as { op?: string })?.op === "metrics.capture") {
+            const m = message as { samples?: unknown; drops?: unknown; definitions?: MetricMap };
+            try {
+              validateMetrics(m.definitions);
+              telemetry?.custom.server(name, child?.metrics ?? m.definitions ?? {}, m.samples, m.drops);
+            } catch { telemetry?.drop(name, "custom_invalid"); }
+            return;
+          }
           if ((message as { op?: string })?.op === "error.capture") { errors?.server(name, (message as { event?: unknown }).event, releaseId); return; }
           const value = message as { requestId?: string; value?: unknown; op?: string; name: string; port: number; stopTimeout?: number; error?: { code: string; message: string; hint: string } };
           if (value.op === "job-event") {
@@ -311,10 +322,12 @@ export class Supervisor {
       child.exclusiveServices = exclusiveServices;
       child.jobSchedules = Array.isArray(info.job_schedules) ? info.job_schedules : [];
       child.publicRoutes = publicRoutes;
+      validateMetrics(info.metrics); child.metrics = info.metrics ?? {};
+      if (Object.keys(child.metrics!).length) void this.telemetry?.declareCustom(name, child.metrics!).catch(() => this.telemetry?.drop(name, "custom_declaration"));
       const declarations = { jobs: info.jobs, services: info.services };
       child.idleSafe = !this.dev && Object.values(declarations).every(names => Array.isArray(names) && names.length === 0) && await idleSourceSafe(release);
       if (!devSource) {
-        await Bun.write(join(release, ".bedrock-idle.json"), JSON.stringify({ ...declarations, safe: child.idleSafe, access }));
+        await Bun.write(join(release, ".bedrock-idle.json"), JSON.stringify({ ...declarations, metrics: child.metrics, safe: child.idleSafe, access }));
         await Bun.write(join(release, ".bedrock-public-routes.json"), JSON.stringify(publicRoutes));
         // Backups read this instead of importing pebble code into the daemon.
         await Bun.write(join(release, ".bedrock-backup.json"), JSON.stringify(info.backup ?? null));
