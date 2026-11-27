@@ -1725,7 +1725,10 @@ moves the fragment into a hidden POST field and removes it from browser history.
 JavaScript and a button press are required: GET link scanners cannot burn links.
 Fragments never enter HTTP request URLs or access logs, and Bedrock never logs
 the secret or forwards it to the pebble. The confirmation page and redemption
-response use `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+response use `Cache-Control: no-store`. The redemption response uses
+`Referrer-Policy: no-referrer`; the confirmation page uses `same-origin`, because
+under `no-referrer` browsers send `Origin: null` on its POST and the Origin check
+rejects it (Referer never carries the fragment).
 
 The daemon stores only a SHA-256 hash in `session_links`, bound to the user,
 pebble, and expiry. Redemption requires the exact pebble Origin, rechecks creator

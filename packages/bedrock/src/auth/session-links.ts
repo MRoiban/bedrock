@@ -32,7 +32,8 @@ export function createSessionLinks(db: DaemonDatabase, sessions: Sessions, confi
       const hash = new Bun.CryptoHasher("sha256").update(confirmScript).digest("base64");
       const response = authPage({ title: "Confirm sign-in", heading: `Sign in to ${escapeHtml(pebble)}`, body: `<p>This one-time link signs you in as a server creator until its expiry. Continue only if you requested it.</p><form method="post" action="${path}"><input type="hidden" name="token"><button class="primary" disabled>Sign in</button></form><noscript>Enable JavaScript to use this link.</noscript><script>${confirmScript}</script>` });
       response.headers.set("content-security-policy", `${response.headers.get("content-security-policy")}; script-src 'sha256-${hash}'`);
-      response.headers.set("referrer-policy", "no-referrer");
+      // Keep authPage's same-origin policy: under no-referrer browsers send `Origin: null` on the
+      // confirming POST, which requireOrigin rejects. The secret is in the fragment, never a Referer.
       return response;
     }
     if (request.method !== "POST") throw new BedrockError("NOT_FOUND", "Unknown session link method.", "Open the one-time URL and confirm sign-in.");

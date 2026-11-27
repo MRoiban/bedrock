@@ -63,7 +63,7 @@ test("session CLI produces scanner-safe, hashed, single-use, fixed-expiry links 
     expect(h.db.db.query("SELECT hash, user_id, pebble, expires_at FROM session_links").get()).toEqual({ hash: tokenHash(secret), user_id: h.user.id, pebble: "notes", expires_at: link.expiresAt });
     const page = await h.page("/_bedrock/session");
     expect(page.status).toBe(200);
-    expect(page.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(page.headers.get("referrer-policy")).toBe("same-origin");
     expect(page.headers.get("content-security-policy")).toContain("script-src 'sha256-");
     const html = await page.text();
     expect(html).toContain('method="post"');
