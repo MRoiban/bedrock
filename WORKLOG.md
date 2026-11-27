@@ -20,15 +20,19 @@ Owner decision 2026-11-08 (golem docs/design.md §7): pebbles get Golem's motion
 - Golem's runtime path needs the Golem *release* tarball (its `runtime/` folder); a pebble with Golem from a git checkout has no runtime and stays plain Onyx.
 
 ## Custom metrics (2026-11-27)
-Owner asked for pebble-defined monitors; decisions (binding, in `docs/design/observability/10-custom-metrics.md`): every pebble may use it (two-pebbles rule waived, recorded in ARCHITECTURE.md), Bedrock draws all UI, no alerting on custom metrics in v1. Branch `feat/custom-metrics` (one commit), monitor fork branch `pebble` (view + dogfood `first_open` timing).
+Owner asked for pebble-defined monitors; decisions (binding, in `docs/design/observability/10-custom-metrics.md`): every pebble may use it (two-pebbles rule waived, recorded in ARCHITECTURE.md), Bedrock draws all UI, no alerting on custom metrics in v1. Branch `feat/custom-metrics` (feature commit + a session-link fix), rebased on `b6318ec` (PR #10, Golem). Live since 2026-11-27: daemon `de32270`, DB copies `bedrock.sqlite.pre-16d751d` / `.pre-de32270`, previous live commit `b6318ec`. Monitor fork branch `pebble` (`cd27d0e`…`71841b5`, view + dogfood `first_open` timing) deployed; not pushed.
 - Shape: `metric.counter/gauge/timing` in `definePebble({ metrics })`; server reports via ctx (aggregated child IPC), browser via typed `client.metrics.*` → daemon-intercepted `POST /_bedrock/metrics` (no wake; declarations from live child or `.bedrock-idle.json`). The browser has no declarations: it checks shape locally and warns once when the 202 `accepted` count is short (a GET discovery endpoint was removed in review as extra surface).
 - Server ctx is only loosely typed unless annotated (`FunctionContext<Services, typeof metrics>` etc.); factories can't infer a sibling config field, same limitation as services.
 - Storage: record kind `custom`, versioned by kind+unit+label schema+source; 32 MiB custom (logs 256→224 MiB), 8 MiB per pebble.
 - Monitor timing charts use bucket positions, not a linear axis: one overflow sample otherwise flattens every band.
+- Verified live with headless Chromium: session link → monitor → `first_open` POST 202 → row in `bedrock metrics monitor --custom` and drawn in the monitor's detail page.
+- A `cond ? {…} : {}` field inside `definePebble({...})` widens the whole inferred config to `PebbleConfig` (it silently untyped the monitor's `typeof config`, hiding `client.metrics`). Use a spread: `jobs: { ...(cond && {…}) }`.
+- Session links never worked in a real browser before `de32270`: the confirm page's `Referrer-Policy: no-referrer` made Chromium send `Origin: null` on its POST. Agents can now sign in headlessly: `bedrock session create <pebble> --as <creator email>` → open the URL → click the form button.
+- Near the 248 MiB physical cap (live `observability.sqlite` sits at ~240 MiB), the first custom batch can be dropped as `physical_budget`; the next one reclaims and lands (checked on a copy).
 
 ## Open
 - Waiting on owner: boot-herd proposal (health grace or staggered starts — on a cold HDD, `newspaper-nightly` misses the 15 s health gate after daemon restarts and needs a manual restart); confirm the drill's ntfy push and issue email arrived.
-- Not yet observed: the monitor fetching live data with its token (needs a signed-in viewer); a real ntfy push from a Bedrock incident since the Poke→ntfy switch.
+- Not yet observed: a real ntfy push from a Bedrock incident since the Poke→ntfy switch.
 - Follow-ups, pre-existing and outside M5: requests during `supervisor.restore()` get 503 instead of joining the pebble's startup (restore is serial); a stop issued while restore is starting a pebble is undone when startup completes; daemon writes ~10 MiB/min while `observability.sqlite` stays tiny (telemetry write amplification, unmeasured); an undelivered "opened" page whose incident already resolved should become one "was down N min" note, not a late page + resolved pair.
 - Accepted risk: the monitor's DB+WAL can exceed its 64 MiB cap under a pinned reader (only avoidable by pausing all writes); Bedrock's own WAL backstop bounds it.
 
