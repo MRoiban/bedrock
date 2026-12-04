@@ -44,7 +44,7 @@ packages/
     src/
       config/         definePebble, query, mutation, bucket, types
       db/             open SQLite, apply migrations, table tracking
-      runtime/        runs ONE pebble: HTTP + WS server, functions, sync, storage
+      runtime/        runs ONE pebble: HTTP + WS server, functions, sync, storage, OAuth provider (runtime/oauth/)
       sync/           subscription registry, invalidation, diff push
       storage/        driver interface + fs driver, upload/download handlers
       auth/           Google OAuth, sessions, access policies (used by daemon)
@@ -354,6 +354,97 @@ that they cannot observe another slot's uncommitted changes.
 requests with `credentials: "omit"`. Bun supports bearer WS headers; browser
 WebSockets cannot supply them, so token clients in browsers use HTTP polling.
 CORS for cross-origin browser extensions is a follow-up.
+
+### OAuth provider
+
+`tokens: { oauth: true | string[] }` makes the pebble an OAuth 2.1 authorization
+server and protected resource for MCP clients and other apps (claude.ai and
+ChatGPT connectors, Claude Code, native apps). The issuer is the pebble origin
+`https://<pebble>.<domain>`; tokens it issues work only on that pebble. A list
+names configured token profiles offered as OAuth scopes; `true` grants `*` and
+advertises no scopes. A list entry that is not a configured profile, an empty or
+repeated list, or a pebble route under `/.well-known/oauth-` fails load with
+`INVALID_OAUTH_CONFIG`.
+
+Endpoints, served by the child:
+
+| Path | Purpose |
+|------|---------|
+| `GET /.well-known/oauth-protected-resource[/<path>]` | RFC 9728 metadata. `resource` is the origin plus `<path>` (or `/`), `authorization_servers` is the origin, `scopes_supported` the offered profiles. |
+| `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata: endpoints below, `code` only, `authorization_code`/`refresh_token`, `S256` only, auth methods `none`, `client_secret_post`, `client_secret_basic`, `authorization_response_iss_parameter_supported: true`. |
+| `POST /_bedrock/oauth/register` | RFC 7591 dynamic registration (JSON, ≤16 KB). |
+| `GET/POST /_bedrock/oauth/authorize` | Consent page / decision. |
+| `POST /_bedrock/oauth/token` | Code exchange and refresh (form, ≤16 KB). |
+| `POST /_bedrock/oauth/revoke` | RFC 7009 revocation; always 200 for well-formed requests from an authenticated client. |
+| `GET/POST /_bedrock/oauth/grants` | The signed-in person's grants, with revoke buttons. |
+
+Metadata, registration, token and revocation answer with RFC bodies
+(`{ error, error_description }`, `no-store`) instead of the Bedrock envelope, and
+allow any CORS origin. The daemon proxies them anonymously for OAuth pebbles:
+it strips cookies and `x-bedrock-*`, and keeps `Authorization` only when it is
+`Basic` (client authentication). Consent and the grants page need a signed daemon
+session identity, never a pebble token; on a `public` pebble they still redirect
+to sign-in. Their POSTs are Origin-checked by the daemon and the child. The
+pebble's access policy applies to the approving account.
+
+- **Registration.** `redirect_uris` (1–10): `https` URLs, `http` only on
+  `127.0.0.1`, `[::1]` or `localhost`, or a private scheme. Fragments,
+  credentials and `javascript:`, `data:`, `file:`, `blob:` and similar schemes are
+  refused with `invalid_redirect_uri`. `token_endpoint_auth_method` defaults to
+  `client_secret_basic` (RFC 7591); secret clients get a `brks_` secret shown once.
+  `client_name` is trimmed to 80 printable characters. Clients that never complete
+  an authorization are deleted after a day, and clients without a grant after 90
+  days of disuse. Registration answers 429 `temporarily_unavailable` at 200 pending
+  (never used) clients, at 1000 clients in all, or after 20 registrations from one
+  `cf-connecting-ip` address in 10 minutes (per child process).
+- **Authorization.** `response_type=code`, `code_challenge_method=S256` and a
+  43-character challenge are required; `redirect_uri` must equal a registered URI
+  (loopback `http` URIs match on any port, RFC 8252 §7.3) and may be omitted when
+  exactly one is registered. `resource` (RFC 8707) must be a URL on the pebble's
+  origin and defaults to `<origin>/`. `openid`, `profile`, `email` and
+  `offline_access` are dropped; with no other scope requested the grant gets every
+  offered profile, otherwise the offered ones requested, and a request naming only
+  unknown scopes fails with `invalid_scope`. Until client and
+  redirect URI are valid, errors render a page and never redirect; later errors
+  redirect with `error`, `state` and `iss`. Every authorization shows the consent
+  page (no silent re-approval); its CSP `form-action` admits the redirect URI's
+  origin or scheme. Approval redirects (303) with `code`, `state` and `iss`
+  (RFC 9207). Codes live 5 minutes.
+- **Tokens.** Codes are single use: the first presentation by the client they were
+  issued to consumes the code even when it fails, and a replay by that client
+  revokes the grant the code produced; other clients get `invalid_grant` and
+  change nothing. `code_verifier`
+  must match the challenge; `redirect_uri` and `resource`, when sent, must match
+  the authorization request. The response is `{ access_token, token_type: "Bearer",
+  expires_in: 3600, refresh_token, scope? }`. The access token is a pebble token
+  (`brk_`): one `_bedrock_tokens` row per grant, named after the client, with
+  permissions `profile:<scope>` per granted scope or `*`. A refresh token
+  (`brkr_<grant id>_<secret>`, 90 days sliding) rotates both tokens: the row's hash
+  and expiry change, the old access token stops working at once. Presenting any
+  earlier refresh token of a grant revokes it, except that for 30 seconds the
+  token just rotated returns the same answer again (concurrent refreshes and retries
+  after a lost response; per child process); `resource`, when sent, must equal
+  the original one (`invalid_target`). A refresh for an account the access policy no longer admits
+  revokes the grant. Confidential clients authenticate with Basic or
+  `client_secret_post`; public clients with `client_id` alone.
+- **Revocation.** Revoking an access or refresh token, the grant from the grants
+  page, or the token row through `ctx.tokens.revoke(id)` all end the grant.
+- **Resource side.** The audience is the pebble: OAuth access tokens authenticate
+  exactly like other pebble tokens (bearer path, access policy, profiles,
+  `ctx.token`) on any of its paths, and the granted profiles bound what they can do.
+  The recorded `resource` is not checked per path. For OAuth pebbles the daemon
+  enforces access before its Origin check, so an unauthenticated request gets the
+  401 challenge even with stray cookies and no Origin. On a public OAuth pebble a
+  request with neither a `Cookie` nor an `Authorization` header (it borrows no
+  identity) skips the Origin check and reaches the route. Every 401 gets
+  `WWW-Authenticate: Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource<path>"`,
+  with `error="invalid_token"` when a bearer was sent.
+- **Storage.** Reserved tables `_bedrock_oauth_clients`, `_bedrock_oauth_codes` and
+  `_bedrock_oauth_grants` in the pebble DB hold hashed secrets only (SHA-256);
+  all reads and writes run in executor slots, so consumption is atomic, and writes
+  invalidate `_bedrock_tokens` for live queries. Backups include them.
+- Not supported: client ID metadata documents (CIMD), OIDC (`id_token`,
+  `openid-configuration`), `insufficient_scope` step-up, sender-constrained tokens.
 
 ## 6. Sync (reactive queries)
 

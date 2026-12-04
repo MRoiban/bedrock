@@ -105,8 +105,9 @@ export interface PebbleConfig<Q extends FunctionMap = FunctionMap, M extends Fun
   mutations?: M;
   storage?: readonly Bucket[];
   sync?: boolean;
-  /** true, or named permission profiles that tokens reference as profile:<name>. */
-  tokens?: boolean | { profiles?: Record<string, readonly string[]> };
+  /** true, or named permission profiles that tokens reference as profile:<name>. `oauth` makes
+   * the pebble an OAuth 2.1 provider: true grants `*`, a list offers those profiles as scopes. */
+  tokens?: boolean | { profiles?: Record<string, readonly string[]>; oauth?: boolean | readonly string[] };
   backup?: import("./hosting").DirectoryBackup;
   /** HTTP body ceiling in bytes (default 90 MiB, maximum 1 TiB). Stream large custom bodies. */
   maxRequestBodySize?: number;

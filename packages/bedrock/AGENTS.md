@@ -505,6 +505,51 @@ headers; browser token clients use HTTP polling because browser WebSockets
 cannot set Authorization. `fileUrl()` returns a URL only; download it with a
 bearer-authenticated fetch rather than embedding it as a browser image URL.
 
+### OAuth for MCP connectors and other apps
+
+To let an outside app (a claude.ai or ChatGPT connector, Claude Code, a native app)
+act as a user on your pebble, make the pebble an OAuth 2.1 provider:
+
+```ts
+export default definePebble({
+  name: "notes-mcp", access: "creators",
+  tokens: { profiles: { mcp: ["route:POST /mcp"] }, oauth: ["mcp"] },
+  routes: { "POST /mcp": (request, _server, ctx) => handleMcp(request, ctx.user!) },
+});
+```
+
+Give people the URL of the endpoint (`https://notes-mcp.example.com/mcp`); the app
+discovers everything else. Bedrock serves the discovery documents and handles
+registration, PKCE, the consent screen (with the normal Bedrock sign-in), tokens,
+refresh and revocation. Your handler sees an ordinary pebble token:
+`ctx.user` is the person who approved, `ctx.token.name` is the app's name, and the
+token's permissions are the granted profiles, so the access policy and profile
+checks you already have apply unchanged.
+
+- `oauth: ["mcp", ...]` offers those token profiles as OAuth scopes (apps get all
+  of them unless they ask for fewer). `oauth: true` grants `*` instead (everything
+  the user could do).
+- An unauthenticated call gets `401` with `WWW-Authenticate: Bearer resource_metadata=...`,
+  which is how apps find the flow. On an `access: "public"` pebble Bedrock can't
+  tell that a route needs a user, so make it throw
+  `BedrockError("UNAUTHENTICATED", ...)` when `ctx.user` is null.
+- People see and revoke their grants at `/_bedrock/oauth/grants` on the pebble.
+  Grants also appear in `ctx.tokens.list()` and `ctx.tokens.revoke(id)` ends them.
+- For an app that wants manually entered client credentials, register one
+  yourself and paste the result into the app (finish signing in within a day, or
+  the unused registration is forgotten):
+
+```sh
+curl -X POST https://notes-mcp.example.com/_bedrock/oauth/register \
+  -H 'content-type: application/json' \
+  -d '{"client_name":"ChatGPT","redirect_uris":["https://chatgpt.com/connector_platform_oauth_redirect"],"token_endpoint_auth_method":"client_secret_post"}'
+```
+
+- `bedrock dev` signs in with the fake login, so agents can run the whole flow
+  locally against `http://<name>.localhost:<port>/mcp`.
+
+Exact endpoints and limits are in the reference (`docs/reference.md`, "OAuth provider").
+
 ## Live queries and explicit invalidation
 
 With `sync: true`, tracked Drizzle reads establish table read-sets. Committed writes

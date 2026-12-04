@@ -6,6 +6,7 @@ import { Telemetry, type RequestObservation } from "./telemetry";
 import { detectCgroups } from "./cgroups";
 import { createSessionLinks } from "../auth/session-links";
 import { matchesPublicRoute } from "./public-routes";
+import { isOAuthMachinePath, needsPerson, oauthChallenge } from "./oauth";
 import { buildInfo } from "../version";
 import { updateCheckout } from "../self-update";
 import { requireUpdateService, scheduleUpdateRestart } from "../service/update-restart";
@@ -144,6 +145,15 @@ export async function startDaemon(options: StartDaemonOptions = {}) {
             proxied = true;
             return await proxyHttp(request, child.port, child.releaseId, complete, { "x-forwarded-proto": new URL(origin).protocol.slice(0, -1) }, observation);
           }
+          if (child.oauth && !websocket && isOAuthMachinePath(url.pathname)) {
+            request.headers.delete("cookie");
+            // Confidential clients authenticate to the token endpoint with Basic; nothing else is a credential here.
+            if (!request.headers.get("authorization")?.startsWith("Basic ")) request.headers.delete("authorization");
+            for (const name of [...request.headers.keys()]) if (name.startsWith("x-bedrock-")) request.headers.delete(name);
+            const complete = supervisor.activity(child);
+            proxied = true;
+            return await proxyHttp(request, child.port, child.releaseId, complete, { "x-forwarded-proto": new URL(origin).protocol.slice(0, -1) }, observation);
+          }
           const hasSessionCookie = (request.headers.get("cookie") ?? "").split(";").some(part => part.trim().split("=", 1)[0] === "bedrock_session");
           const bearer = !hasSessionCookie && request.headers.get("authorization")?.startsWith("Bearer brk_") === true;
           const token = cookieToken(request);
@@ -157,18 +167,29 @@ export async function startDaemon(options: StartDaemonOptions = {}) {
           }
           // Without the ambient session cookie, a bearer must be supplied explicitly;
           // cross-site requests cannot borrow browser identity, so CSRF does not apply.
-          if (!bearer && (websocket || !["GET", "HEAD"].includes(request.method))) requireOrigin(request, origin);
-          try { if (!bearer) enforceAccess(child.access, session?.user ?? null, config.creators); }
+          const needsOrigin = !bearer && (websocket || !["GET", "HEAD"].includes(request.method));
+          // OAuth pebbles answer the access check first: the 401 challenge proxies nothing and is how clients find the flow.
+          if (needsOrigin && !child.oauth) requireOrigin(request, origin);
+          const consent = child.oauth === true && needsPerson(url.pathname);
+          try { if (!bearer) enforceAccess(consent && child.access === "public" ? "users" : child.access, session?.user ?? null, config.creators); }
           catch (error) {
-            const page = !websocket && ["GET", "HEAD"].includes(request.method) && request.headers.get("accept")?.includes("text/html") && !url.pathname.startsWith("/_bedrock/") && !url.pathname.startsWith("/api/");
+            const page = !websocket && ["GET", "HEAD"].includes(request.method) && request.headers.get("accept")?.includes("text/html") && (consent || !url.pathname.startsWith("/_bedrock/")) && !url.pathname.startsWith("/api/");
             if (page && error instanceof BedrockError && error.code === "UNAUTHENTICATED") {
               const returnTo = `${origin}${url.pathname}${url.search}`;
               const login = dev ? `${origin}/_bedrock/dev-login` : `https://auth.${config.domain}/login`;
               return Response.redirect(`${login}?return=${encodeURIComponent(returnTo)}`, 302);
             }
             if (page && session) return wrongAccountPage(session.user.email ?? "", target, "/_bedrock/sign-out");
+            if (child.oauth && error instanceof BedrockError && error.code === "UNAUTHENTICATED") {
+              const refused = daemonError(error, request);
+              refused.headers.set("www-authenticate", oauthChallenge(origin, url.pathname, request));
+              return refused;
+            }
             throw error;
           }
+          // On a public OAuth pebble a request with no cookie and no Authorization borrows nothing, so it may reach the
+          // route that answers its challenge. Any cookie counts: a pebble may run its own cookie auth.
+          if (needsOrigin && child.oauth && (request.headers.has("cookie") || request.headers.has("authorization"))) requireOrigin(request, origin);
           if (hasSessionCookie) request.headers.delete("authorization");
           const identity = { ...(session ? signIdentity(session.user, deriveIdentitySecret(master, target)) : {}), "x-forwarded-proto": new URL(origin).protocol.slice(0, -1) };
           if (websocket) {
@@ -187,6 +208,7 @@ export async function startDaemon(options: StartDaemonOptions = {}) {
           const complete = supervisor.activity(child);
           proxied = true;
           const response = await proxyHttp(request, child.port, child.releaseId, complete, identity, observation);
+          if (child.oauth && response.status === 401 && !response.headers.has("www-authenticate")) response.headers.set("www-authenticate", oauthChallenge(origin, url.pathname, request));
           if (session?.refreshed) response.headers.append("set-cookie", auth.cookie(token!, session.expiresAt));
           return response;
         } catch (error) { return daemonError(error, request); }

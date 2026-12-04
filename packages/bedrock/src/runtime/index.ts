@@ -18,6 +18,8 @@ import { loadWeb } from "./web";
 import { animaPrefix, createAnimaHandler } from "./anima";
 import { errorResponse, functionHandler } from "./http";
 import { loadPebble } from "./load";
+import { oauthMigration, oauthRoutes } from "./oauth";
+import { oauthScopes } from "../config/token-permissions";
 
 export type StartPebbleOptions = ({ dir: string; pebble?: never } | { pebble: PebbleConfig; dir?: string }) & {
   dataDir?: string;
@@ -39,6 +41,7 @@ export async function startPebble(options: StartPebbleOptions) {
   const services = createServices(pebble.services ?? {});
   let executor: ReturnType<typeof createExecutor> | undefined;
   try {
+    if (oauthScopes(pebble)) database.sqlite.exec(oauthMigration);
     await applyMigrations(database.sqlite, join(dir, "migrations"));
     database.refreshTracking();
     const execute = executor = createExecutor(pebble, database, services.values, slotOptions(pebble.name, options.strictSlots ?? true));
@@ -86,9 +89,10 @@ export async function startPebble(options: StartPebbleOptions) {
         routes[path].HEAD ??= web.staticResponse;
       }
     }
+    Object.assign(routes, oauthRoutes(pebble, execute));
     routes["/_bedrock/files/*"] = files.handle;
     routes[`${animaPrefix}*`] = createAnimaHandler(dir);
-    routes["/_bedrock/health"] = { GET: () => Response.json({ ok: true, metrics: pebble.metrics ?? {}, exclusive_services: services.exclusiveNames, name: pebble.name, access: pebble.access ?? "public", stopTimeout: services.stopTimeout, public_routes: publicRouteKeys(pebble.routes), backup: pebble.backup ?? null, jobs: Object.keys(pebble.jobs ?? {}), job_schedules: Object.entries(pebble.jobs ?? {}).map(([name, job]) => ({ name, cron: job.cron })), services: Object.keys(pebble.services ?? {}) }) };
+    routes["/_bedrock/health"] = { GET: () => Response.json({ ok: true, metrics: pebble.metrics ?? {}, exclusive_services: services.exclusiveNames, name: pebble.name, access: pebble.access ?? "public", stopTimeout: services.stopTimeout, public_routes: publicRouteKeys(pebble.routes), oauth: oauthScopes(pebble) !== null, backup: pebble.backup ?? null, jobs: Object.keys(pebble.jobs ?? {}), job_schedules: Object.entries(pebble.jobs ?? {}).map(([name, job]) => ({ name, cron: job.cron })), services: Object.keys(pebble.services ?? {}) }) };
     routes["/_bedrock/q/:name"] = { POST: functionHandler(execute, "query") };
     routes["/_bedrock/m/:name"] = { POST: functionHandler(execute, "mutation") };
     routes["/_bedrock/*"] = () => Response.json({ ok: false, error: new BedrockError("NOT_FOUND", "Unknown Bedrock endpoint.", "Use POST /_bedrock/q/<name> or /_bedrock/m/<name>.").toJSON() }, { status: 404 });

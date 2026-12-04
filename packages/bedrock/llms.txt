@@ -25,6 +25,7 @@ export default definePebble({
 - [Schema and migrations](AGENTS.md#schema-and-migrations): database changes, rollback and detached work.
 - [Public HTTP routes](AGENTS.md#public-http-routes): anonymous HTTP handlers on protected pebbles.
 - [Authentication, authorization and trust](AGENTS.md#authentication-authorization-and-trust): access policies and pebble tokens.
+- [OAuth for MCP connectors](AGENTS.md#oauth-for-mcp-connectors-and-other-apps): let claude.ai, ChatGPT and native apps act as a user.
 - [Live queries and explicit invalidation](AGENTS.md#live-queries-and-explicit-invalidation): subscriptions and write tracking.
 - [Storage](AGENTS.md#storage): buckets, uploads and file policies.
 - [Jobs](AGENTS.md#jobs): cron and manual runs.

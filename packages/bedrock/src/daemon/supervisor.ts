@@ -37,6 +37,8 @@ export interface Child {
   devSource?: boolean;
   access: Access;
   publicRoutes: string[];
+  /** The child is an OAuth provider (tokens.oauth): its metadata and token endpoints are anonymous. */
+  oauth?: boolean;
   exclusiveServices: string[];
   jobSchedules?: JobSchedule[];
   metrics?: MetricMap;
@@ -322,6 +324,7 @@ export class Supervisor {
       child.exclusiveServices = exclusiveServices;
       child.jobSchedules = Array.isArray(info.job_schedules) ? info.job_schedules : [];
       child.publicRoutes = publicRoutes;
+      child.oauth = info.oauth === true;
       validateMetrics(info.metrics); child.metrics = info.metrics ?? {};
       if (Object.keys(child.metrics!).length) void this.telemetry?.declareCustom(name, child.metrics!).catch(() => this.telemetry?.drop(name, "custom_declaration"));
       const declarations = { jobs: info.jobs, services: info.services };
