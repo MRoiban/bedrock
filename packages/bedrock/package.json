@@ -9,7 +9,8 @@
     "./client": "./src/client/index.ts",
     "./react": "./src/react/index.ts",
     "./bundler": "./src/runtime/bundler.ts",
-    "./testing": "./src/testing/index.ts"
+    "./testing": "./src/testing/index.ts",
+    "./agents": "./src/agents/index.ts"
   },
   "bin": {
     "bedrock": "./src/cli/index.ts"

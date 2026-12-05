@@ -747,6 +747,57 @@ Choose distinct map keys: later object spreads overwrite earlier keys before
 Bedrock sees them. Register each table once; duplicate SQL table names throw
 `DUPLICATE_TABLE` with a repair hint.
 
+### AI agents
+
+Never spawn `codex`, `claude` or another agent CLI from a pebble, and never read their login files. Ask the
+host's `agents` provider pebble:
+
+```ts
+import { definePebble, detached } from "bedrock";
+import { agents } from "bedrock/agents";
+
+routes: { "POST /api/rewrite": detached(async (request, _server, ctx) => {
+  const { text } = await request.json();
+  const answer = await agents.run({
+    prompt: `Rewrite this more plainly:\n\n${text}`,
+    user: ctx.user,                 // required: who asked. Pass null from a job.
+    schema: { type: "object", properties: { rewrite: { type: "string" } }, required: ["rewrite"], additionalProperties: false },
+    signal: request.signal,         // the run stops when the browser goes away
+  });
+  return Response.json(answer.value);  // validate it like any other input
+}) },
+```
+
+Options: `provider` (`"codex"` default, `"claude"`, `"antigravity"`), `profile` (`"text"` default: the agent sees
+only your prompt; `"web"`: it may also search the web; Antigravity has no `web`), `model`, `effort`
+(`low`–`xhigh`), `schema` (JSON Schema, answer returned parsed as `value`), `timeoutMs` (default 2 minutes, at
+most 45), `signal`, `onEvent` (`{ type: "text", text }` chunks and `{ type: "tool", name }`). The result is
+`{ text, value?, model }`. `agents.status()` tells you which providers can run and why not.
+
+Rules:
+
+- Call it from a detached route, a `{ transaction: false }` job, a socket or a service: a run takes seconds to
+  minutes and must never hold a database slot.
+- Runs use the host owner's AI subscriptions and only run for the owner. A run started by anyone else throws
+  `AGENT_ACTOR_NOT_OWNER`: hide AI features from other users rather than passing `user: null`.
+- There are no threads. Put the history you need in the prompt, and keep it in your own tables.
+- Agents get no tools from your pebble and cannot touch files. Fetch what the agent needs and put it in the prompt.
+- Errors are `BedrockError`s with codes such as `AGENT_BUSY`, `AGENT_TIMEOUT`, `AGENT_RATE_LIMITED`,
+  `AGENT_SIGNED_OUT`, `AGENT_UNAVAILABLE`, `AGENT_INTERRUPTED`, `AGENT_PROFILE_VIOLATION`; show the message, and
+  retry only `AGENT_BUSY` and `AGENT_INTERRUPTED`.
+
+Setup, once per pebble (the owner runs this on the host):
+
+```sh
+bedrock pebble-token create agents --name <pebble> --permissions profile:caller --as <owner email> --json
+printf '%s' "https://agents.<domain>" | bedrock secrets set <pebble> AGENTS_URL
+printf '%s' "<token>" | bedrock secrets set <pebble> AGENTS_TOKEN --restart
+```
+
+Tests: `const undo = agents.use(async run => ({ text: "stub", value: {...}, model: null }))` answers runs without
+the provider; call `undo()` afterwards. Under `bedrock dev`, set `AGENTS_URL` and `AGENTS_TOKEN` in your shell
+to use a real provider, or use `agents.use`.
+
 ## Application sockets and long-lived services
 
 Pebbles may declare application sockets independently of sync:

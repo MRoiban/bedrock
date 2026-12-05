@@ -1,0 +1,4 @@
+# The Claude Agent SDK ships a 400 MB copy of the Claude Code CLI as an optional dependency.
+# The provider uses the CLI already installed and signed in on the host instead.
+[install]
+optional = false

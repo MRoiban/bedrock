@@ -57,6 +57,7 @@ packages/
       cli/            the `bedrock` binary
     test/
   ui/                 "@bedrock/ui" — Onyx-based components (React only)
+  agents/             the `agents` provider pebble: runs Codex, Claude and Antigravity for other pebbles (§10)
 examples/
   notes/              reference pebble, used by e2e tests
 ```
@@ -1986,6 +1987,73 @@ Normal detached routes retain daemon and child access gating and signed user
 identity. Wrapping them in `publicRoute` uses the anonymous semantics in §5. Jobs keep `user: null` in every slot, process-local overlap
 protection, scheduling, and `bedrock jobs run`. Existing routes/jobs remain
 transactional by default.
+
+### Agents
+
+Pebbles do not start AI agent CLIs. They ask the `agents` provider pebble (`packages/agents`, deployed once per
+host) through `bedrock/agents`:
+
+```ts
+import { agents } from "bedrock/agents";
+
+const { text, value, model } = await agents.run({
+  prompt, user: ctx.user,          // null from a job
+  provider: "codex",               // "codex" (default) | "claude" | "antigravity"
+  profile: "text",                 // "text" (default): prompt only. "web": may search the web
+  model, effort,                   // optional; effort is low | medium | high | xhigh
+  schema,                          // optional JSON Schema; the parsed answer is `value`
+  timeoutMs: 120_000,              // default 2 min, 1 s – 45 min
+  signal: request.signal, onEvent, // cancel; { type: "text", text } and { type: "tool", name } while it runs
+});
+```
+
+`agents.status()` returns `{ codex, claude, antigravity }`, each `{ available, reason?, account?, version?,
+limits?, load }`. `agents.use(backend)` replaces the provider with a function for tests and returns an undo
+function. Call `run` from a detached route, a `{ transaction: false }` job, a socket or a service.
+
+**Configuration.** The caller reads two secrets: `AGENTS_URL` (`https://agents.<domain>`) and `AGENTS_TOKEN`, a
+pebble token on `agents` with `profile:caller` (`route:POST /v1/runs`, `route:GET /v1/status`), minted with
+`bedrock pebble-token create agents --name <caller> --permissions profile:caller --as <owner>`. The token's name
+is the caller name in the run log. When `BEDROCK_API_URL` is set (every deployed child), requests go to the
+daemon's loopback port with the provider's `Host`, never through the tunnel. Missing secrets throw
+`AGENTS_NOT_CONFIGURED`.
+
+**Wire format.** `POST /v1/runs` takes `{ prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor? }`
+(`actor` is `{ email }` or null). Rejections before the run are an ordinary error envelope (400
+`INVALID_AGENT_RUN`, 403 `AGENT_ACTOR_NOT_OWNER`). Otherwise the response is `application/x-ndjson`: zero or more
+`{ type: "text", text }` / `{ type: "tool", name }` lines, then exactly one `{ type: "done", text, value?, model }`
+or `{ type: "error", error: { code, message, hint } }`. Closing the request cancels the run. `GET /v1/status` returns
+the status envelope.
+
+**Errors** (`BedrockError` codes thrown by `agents.run`): `AGENT_ACTOR_NOT_OWNER`, `AGENT_BUSY` (16 runs already
+waiting for that provider), `AGENT_CANCELLED`, `AGENT_TIMEOUT`, `AGENT_SIGNED_OUT`, `AGENT_RATE_LIMITED`,
+`AGENT_UNAVAILABLE` (CLI missing or not answering), `AGENT_PROFILE_VIOLATION`, `AGENT_PROFILE_UNSUPPORTED`,
+`AGENT_BAD_OUTPUT` (schema answer was not JSON), `AGENT_INTERRUPTED` (runtime or provider stopped mid-run),
+`AGENT_FAILED`.
+
+**Provider behaviour.**
+
+- Owner only: the owner is the creator who minted the calling token. A run whose `actor.email` differs is refused;
+  `actor: null` (jobs) runs as the owner.
+- Vendors and how each is driven: Codex through `codex app-server` (one shared process, `clientInfo.name`
+  `bedrock`); Claude through Anthropic's Agent SDK with the `claude_code` preset (one CLI process per run);
+  Antigravity through ACP, `agy acp` (one process per run). The provider uses the logins already on the host
+  for the daemon user and never reads their token files.
+- Profiles: `text` disables every tool the vendor lets a client disable (Codex features and the login's MCP
+  servers per thread, read-only sandbox, approvals never; Claude `tools: []`, no settings, hooks or MCP servers,
+  `dontAsk`; ACP no file or terminal capability, permission requests refused). A run that still starts a
+  forbidden tool is stopped with `AGENT_PROFILE_VIOLATION`. `web` allows only web search (Codex live search;
+  Claude WebSearch and WebFetch); Antigravity refuses it.
+- Each run works in an empty temporary directory and gets the pebble's environment without `AGENTS_*` and `BEDROCK_*`.
+- Limits per provider: Codex 4, Claude 2, Antigravity 2 runs at once (`AGENTS_CODEX_RUNS`, `AGENTS_CLAUDE_RUNS`,
+  `AGENTS_ANTIGRAVITY_RUNS`, 1–16), 16 waiting. Runs with `timeoutMs` over 3 minutes may not take the last slot.
+- The Codex app-server is replaced after 200 threads and stopped after 10 idle minutes. Agent processes run in
+  their own process group and are killed as a group.
+- Secrets on the provider (all optional): `AGENTS_CODEX_BIN`, `AGENTS_CODEX_HOME`, `AGENTS_CLAUDE_BIN`,
+  `AGENTS_ANTIGRAVITY_BIN` (default: `codex`, `claude`, `agy` or `antigravity` on the daemon user's `PATH`).
+- The `runs` table records caller, provider, profile, model, outcome, wait and run time for 30 days; never
+  prompts or answers. `query recent` lists the last 100.
+- A provider deploy or restart ends in-flight runs (`AGENT_INTERRUPTED`). There is no conversation state.
 
 ## 11. Application sockets and long-lived services
 

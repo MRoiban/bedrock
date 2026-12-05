@@ -1,0 +1,118 @@
+import { BedrockError, lt, type DetachedContext } from "bedrock";
+import * as v from "valibot";
+import { Gate } from "./gate";
+import { runs } from "./schema";
+import { fail, PROVIDERS, type Adapter, type Provider, type ProviderStatus, type RunEvent, type RunRequest } from "./types";
+
+const MINUTE = 60_000;
+/** Runs allowed longer than this count as long (see Gate). */
+const LONG_MS = 3 * MINUTE;
+const KEEP_MS = 30 * 24 * 60 * MINUTE;
+
+const Body = v.object({
+  provider: v.optional(v.picklist(PROVIDERS), "codex"),
+  prompt: v.pipe(v.string(), v.minLength(1), v.maxLength(2_000_000)),
+  profile: v.optional(v.picklist(["text", "web"]), "text"),
+  model: v.optional(v.pipe(v.string(), v.maxLength(100))),
+  effort: v.optional(v.picklist(["low", "medium", "high", "xhigh"])),
+  schema: v.optional(v.record(v.string(), v.unknown())),
+  timeoutMs: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1000), v.maxValue(45 * MINUTE)), 2 * MINUTE),
+  /** The person whose action started the run, or null for a job. */
+  actor: v.optional(v.nullable(v.object({ email: v.string() })), null),
+});
+
+export type Caps = Record<Provider, number>;
+
+export class Runs {
+  private gates: Record<Provider, Gate>;
+  private statusCache?: { at: number; value: Promise<Record<Provider, ProviderStatus & { load: Gate["load"] }>> };
+
+  constructor(private adapters: Record<Provider, Adapter>, caps: Caps) {
+    this.gates = { codex: new Gate(caps.codex), claude: new Gate(caps.claude), antigravity: new Gate(caps.antigravity) };
+  }
+
+  /** Answers a run request with a stream of JSON lines: text and tool events, then exactly one `done` or `error`. */
+  async handle(request: Request, ctx: DetachedContext): Promise<Response> {
+    try {
+      const parsed = v.safeParse(Body, await request.json().catch(() => null));
+      if (!parsed.success) throw fail("INVALID_AGENT_RUN", `The run request is not valid: ${parsed.issues[0].message}`, "Send { prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor? }.");
+      const { actor, ...run } = parsed.output;
+      this.checkActor(ctx, actor);
+      return this.stream(run as RunRequest, ctx.token?.name ?? ctx.user?.email ?? "unknown", ctx, request.signal);
+    } catch (error) {
+      const known = error instanceof BedrockError ? error : fail("AGENT_FAILED", (error as Error).message, "Check `bedrock logs agents`.");
+      const status = known.code === "AGENT_ACTOR_NOT_OWNER" ? 403 : known.code === "INVALID_AGENT_RUN" ? 400 : 500;
+      return Response.json({ ok: false, error: known.toJSON() }, { status });
+    }
+  }
+
+  status() {
+    if (!this.statusCache || Date.now() - this.statusCache.at > MINUTE) {
+      const value = Promise.all(PROVIDERS.map(async name => [name, { ...await this.adapters[name].status(), load: this.gates[name].load }] as const))
+        .then(entries => Object.fromEntries(entries) as Record<Provider, ProviderStatus & { load: Gate["load"] }>);
+      this.statusCache = { at: Date.now(), value };
+    }
+    return this.statusCache.value;
+  }
+
+  async stop() { await Promise.all(Object.values(this.adapters).map(adapter => adapter.stop())); }
+
+  /**
+   * The vendors' subscription terms let a plan answer its owner's requests, not other people's. The owner is
+   * whoever minted the calling token, and jobs act for them.
+   */
+  private checkActor(ctx: DetachedContext, actor: { email: string } | null) {
+    const owner = ctx.user?.email;
+    if (actor && owner && actor.email.toLowerCase() !== owner.toLowerCase()) {
+      throw fail("AGENT_ACTOR_NOT_OWNER", "Agent runs use the host owner's AI subscriptions and only run for the owner.", "Sign in as the owner, or hide this feature from other users.");
+    }
+  }
+
+  private stream(run: RunRequest, caller: string, ctx: DetachedContext, gone: AbortSignal): Response {
+    const stop = new AbortController();
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start: controller => {
+        const send = (event: RunEvent) => { try { controller.enqueue(encoder.encode(JSON.stringify(event) + "\n")); } catch { /* reader left */ } };
+        void this.execute(run, caller, ctx, send, stop, gone).finally(() => { try { controller.close(); } catch { /* already closed */ } });
+      },
+      cancel: () => stop.abort(),
+    });
+    return new Response(body, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-store" } });
+  }
+
+  private async execute(run: RunRequest, caller: string, ctx: DetachedContext, send: (event: RunEvent) => void, stop: AbortController, gone: AbortSignal) {
+    const asked = Date.now();
+    let began = asked;
+    let outcome = "ok";
+    let model: string | null = run.model ?? null;
+    let timedOut = false;
+    const leave = () => stop.abort();
+    gone.addEventListener("abort", leave, { once: true });
+    let release: (() => void) | undefined;
+    let timer: Timer | undefined;
+    try {
+      release = await this.gates[run.provider].enter(run.timeoutMs > LONG_MS, stop.signal);
+      began = Date.now();
+      timer = setTimeout(() => { timedOut = true; stop.abort(); }, run.timeoutMs);
+      const result = await this.adapters[run.provider].run(run, send, stop.signal);
+      model = result.model;
+      send({ type: "done", ...result });
+    } catch (error) {
+      const known = timedOut ? fail("AGENT_TIMEOUT", `The run did not finish in ${Math.round(run.timeoutMs / 1000)} s.`, "Raise timeoutMs or shorten the task.")
+        : error instanceof BedrockError ? error : fail("AGENT_FAILED", (error as Error).message, "Check `bedrock logs agents`.");
+      outcome = known.code;
+      const { code, message, hint } = known;
+      send({ type: "error", error: { code, message, hint } });
+    } finally {
+      clearTimeout(timer);
+      gone.removeEventListener("abort", leave);
+      release?.();
+      const now = Date.now();
+      await ctx.write(({ db }) => {
+        db.insert(runs).values({ caller, provider: run.provider, profile: run.profile, model, outcome, waitMs: began - asked, runMs: now - began, createdAt: now }).run();
+        db.delete(runs).where(lt(runs.createdAt, now - KEEP_MS)).run();
+      }).catch(error => console.error("[agents] could not record run", error));
+    }
+  }
+}

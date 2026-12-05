@@ -1,0 +1,43 @@
+import { definePebble, desc, detached, query } from "bedrock";
+import { AcpAdapter } from "./src/acp";
+import { ClaudeAdapter } from "./src/claude";
+import { CodexAdapter } from "./src/codex";
+import { Runs, type Caps } from "./src/runs";
+import { runs, schema } from "./src/schema";
+import type { Adapter, Provider } from "./src/types";
+
+const VERSION = "0.1.0";
+const env = process.env;
+const count = (value: string | undefined, fallback: number) => Math.max(1, Math.min(16, Number(value) || fallback));
+
+/**
+ * Bedrock's agent provider. Other pebbles call it through `bedrock/agents`; it alone starts agent CLIs.
+ * Each vendor is driven through the interface that vendor gives to client apps, with the login already on
+ * this host: Codex's app-server, Anthropic's Agent SDK, and the Agent Client Protocol for Antigravity.
+ */
+export function createPebble(adapters?: Partial<Record<Provider, Adapter>>, caps?: Partial<Caps>) {
+  const antigravity = env.AGENTS_ANTIGRAVITY_BIN ?? Bun.which("agy") ?? Bun.which("antigravity") ?? undefined;
+  const all: Record<Provider, Adapter> = {
+    codex: new CodexAdapter({ version: VERSION, ...(env.AGENTS_CODEX_BIN ? { bin: env.AGENTS_CODEX_BIN } : {}), ...(env.AGENTS_CODEX_HOME ? { home: env.AGENTS_CODEX_HOME } : {}) }),
+    claude: new ClaudeAdapter(env.AGENTS_CLAUDE_BIN ? { bin: env.AGENTS_CLAUDE_BIN } : {}),
+    antigravity: new AcpAdapter({ provider: "antigravity", label: "Antigravity", command: antigravity, args: ["acp"], version: VERSION, signIn: "Run `agy` as the daemon user and sign in with Google, then retry." }),
+    ...adapters,
+  };
+  // Claude runs one CLI process (about 300 MB) per run; Codex shares one process between runs.
+  const engine = new Runs(all, { codex: count(env.AGENTS_CODEX_RUNS, 4), claude: count(env.AGENTS_CLAUDE_RUNS, 2), antigravity: count(env.AGENTS_ANTIGRAVITY_RUNS, 2), ...caps });
+  return definePebble({
+    name: "agents",
+    access: "creators",
+    schema,
+    tokens: { profiles: { caller: ["route:POST /v1/runs", "route:GET /v1/status"] } },
+    queries: {
+      recent: query(({ db }) => db.select().from(runs).orderBy(desc(runs.createdAt)).limit(100).all()),
+    },
+    routes: {
+      "POST /v1/runs": detached((request, _server, ctx) => engine.handle(request, ctx)),
+      "GET /v1/status": detached(async () => Response.json({ ok: true, value: await engine.status() }, { headers: { "cache-control": "no-store" } })),
+    },
+  });
+}
+
+export default createPebble();

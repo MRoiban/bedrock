@@ -1,0 +1,99 @@
+import { BedrockError } from "../error";
+
+/**
+ * Client for the `agents` provider pebble. A pebble asks for an agent run here and never starts an agent CLI
+ * itself: the provider owns the vendor logins, the lockdown, the limits and the cleanup.
+ */
+
+export type AgentProvider = "codex" | "claude" | "antigravity";
+export type AgentEvent = { type: "text"; text: string } | { type: "tool"; name: string };
+export type AgentResult = { text: string; value?: unknown; model: string | null };
+
+export type AgentRun = {
+  prompt: string;
+  /**
+   * The person whose action started this run: pass `ctx.user`. Pass null from a job. The provider refuses
+   * runs for anyone but the owner of the host's AI subscriptions.
+   */
+  user: { email: string } | null;
+  /** Defaults to "codex". */
+  provider?: AgentProvider;
+  /** "text" (default): the agent sees only the prompt. "web": it may also search the web. */
+  profile?: "text" | "web";
+  model?: string;
+  effort?: "low" | "medium" | "high" | "xhigh";
+  /** JSON Schema for the answer; the parsed answer is returned as `value`. Validate it as you would any input. */
+  schema?: Record<string, unknown>;
+  /** Default 2 minutes, at most 45. */
+  timeoutMs?: number;
+  /** Aborting cancels the run on the provider. */
+  signal?: AbortSignal;
+  onEvent?: (event: AgentEvent) => void;
+};
+
+export type AgentBackend = (run: AgentRun) => Promise<AgentResult>;
+
+let override: AgentBackend | undefined;
+
+function target(path: string) {
+  const url = process.env.AGENTS_URL;
+  const token = process.env.AGENTS_TOKEN;
+  if (!url || !token) throw new BedrockError("AGENTS_NOT_CONFIGURED", "This pebble has no access to the agents provider.",
+    "Create a token with `bedrock pebble-token create agents --name <this pebble> --permissions profile:caller --as <owner email>`, then set the secrets AGENTS_URL (https://agents.<domain>) and AGENTS_TOKEN.");
+  const provider = new URL(path, url);
+  const headers: Record<string, string> = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+  // On the host itself, go straight to the daemon instead of out through the tunnel and back.
+  const local = process.env.BEDROCK_API_URL;
+  if (!local) return { url: provider, headers };
+  return { url: new URL(path, local), headers: { ...headers, host: provider.host } };
+}
+
+function thrown(error: { code?: string; message?: string; hint?: string } | undefined, status?: number) {
+  return new BedrockError(error?.code ?? "AGENT_FAILED", error?.message ?? `The agents provider answered ${status ?? "with an error"}.`, error?.hint ?? "Check `bedrock status agents` and `bedrock logs agents`.");
+}
+
+async function remote(run: AgentRun): Promise<AgentResult> {
+  const { signal, onEvent, user, ...body } = run;
+  const { url, headers } = target("/v1/runs");
+  const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...body, actor: user ? { email: user.email } : null }), ...(signal ? { signal } : {}) });
+  if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("ndjson")) {
+    const answer = await response.json().catch(() => null) as { error?: { code?: string; message?: string; hint?: string } } | null;
+    throw thrown(answer?.error, response.status);
+  }
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+    buffer += decoder.decode(chunk, { stream: true });
+    for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
+      const line = buffer.slice(0, end);
+      buffer = buffer.slice(end + 1);
+      if (!line.trim()) continue;
+      const event = JSON.parse(line) as AgentEvent | ({ type: "done" } & AgentResult) | { type: "error"; error: { code: string; message: string; hint: string } };
+      if (event.type === "done") { const { type: _type, ...result } = event; return result; }
+      if (event.type === "error") throw thrown(event.error);
+      onEvent?.(event);
+    }
+  }
+  throw new BedrockError("AGENT_INTERRUPTED", "The agents provider stopped before the run finished.", "Retry the run; the provider may have been restarted.");
+}
+
+export const agents = {
+  /** Runs one prompt and resolves with the agent's answer. Call it from a detached route, a non-transactional job or a service, never inside a database slot. */
+  run(run: AgentRun): Promise<AgentResult> { return (override ?? remote)(run); },
+
+  /** Which providers can run right now, and why not. */
+  async status(): Promise<Record<AgentProvider, { available: boolean; reason?: string }>> {
+    const { url, headers } = target("/v1/status");
+    const response = await fetch(url, { headers });
+    const answer = await response.json().catch(() => null) as { ok?: boolean; value?: Record<AgentProvider, { available: boolean; reason?: string }>; error?: { code?: string } } | null;
+    if (!response.ok || !answer?.value) throw thrown(answer?.error, response.status);
+    return answer.value;
+  },
+
+  /** For tests: answer runs with `backend` instead of calling the provider. Returns a function that undoes it. */
+  use(backend: AgentBackend): () => void {
+    const previous = override;
+    override = backend;
+    return () => { override = previous; };
+  },
+};

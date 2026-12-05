@@ -29,6 +29,7 @@ export default definePebble({
 - [Live queries and explicit invalidation](AGENTS.md#live-queries-and-explicit-invalidation): subscriptions and write tracking.
 - [Storage](AGENTS.md#storage): buckets, uploads and file policies.
 - [Jobs](AGENTS.md#jobs): cron and manual runs.
+- [AI agents](AGENTS.md#ai-agents): run Codex, Claude or Antigravity through the provider pebble.
 - [Composition](AGENTS.md#composition): share schema/routes/jobs/sockets/services maps.
 - [Application sockets and long-lived services](AGENTS.md#application-sockets-and-long-lived-services): protocols and lifecycle.
 - [Browser client and React](AGENTS.md#browser-client-and-react): client, hooks, UI and release freshness.
