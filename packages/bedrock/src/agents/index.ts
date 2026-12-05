@@ -13,9 +13,9 @@ export type AgentRun = {
   prompt: string;
   /**
    * The person whose action started this run: pass `ctx.user`. Pass null from a job. The provider refuses
-   * runs for anyone but the owner of the host's AI subscriptions.
+   * runs for anyone but the owner of the host's AI subscriptions, including users without an email.
    */
-  user: { email: string } | null;
+  user: { email?: string | undefined } | null;
   /** Defaults to "codex". */
   provider?: AgentProvider;
   /** "text" (default): the agent sees only the prompt. "web": it may also search the web. */
@@ -55,7 +55,7 @@ function thrown(error: { code?: string; message?: string; hint?: string } | unde
 async function remote(run: AgentRun): Promise<AgentResult> {
   const { signal, onEvent, user, ...body } = run;
   const { url, headers } = target("/v1/runs");
-  const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...body, actor: user ? { email: user.email } : null }), ...(signal ? { signal } : {}) });
+  const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...body, actor: user ? { email: user.email ?? "" } : null }), ...(signal ? { signal } : {}) });
   if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("ndjson")) {
     const answer = await response.json().catch(() => null) as { error?: { code?: string; message?: string; hint?: string } } | null;
     throw thrown(answer?.error, response.status);
