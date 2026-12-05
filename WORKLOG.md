@@ -82,3 +82,5 @@ Owner chose the provider pebble, for OpenAI, Anthropic and Google, driven the wa
 
 ## History
 Detailed per-step log up to 2026-11-08 is in this file's git history (`git log -p WORKLOG.md`); outcomes are in PR #8 and the commit messages.
+- Follow-up `78e78f2` (live, `agents` redeployed from it): a `runtime` service aborts in-flight runs and stops the agent processes on stop/deploy; secret `AGENTS_OWNER` pins the one email runs are for (set live to the second configured creator, who minted typewriter's token; owner still has to confirm that is the right address). Restart drill with one real Codex and one real Claude run in flight: both callers got `AGENT_INTERRUPTED`, the Codex app-server was gone at once, the Claude CLI exited by itself a few seconds later. Never put a token in a `curl` argument during drills: it shows in `ps`.
+- Still open: Antigravity needs `agy` installed and signed in for the daemon user (untested against the real CLI); rosenquartz not migrated, so `bedrock/agents` has one caller (ARCHITECTURE.md §3 says so); no multi-day soak; Codex shares `~/.codex` with T3 and the terminal.
