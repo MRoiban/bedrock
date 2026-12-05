@@ -86,7 +86,8 @@ export class CodexAdapter implements Adapter {
           ...(request.effort ? { effort: request.effort } : {}), ...(request.schema ? { outputSchema: request.schema } : {}),
         });
         turn.turnId = begun.turn.id;
-        if (turn.error) rpc.call("turn/interrupt", { threadId, turnId: turn.turnId }).catch(() => {});
+        // A stop that arrived before the turn had an id could not interrupt it then.
+        if (turn.error || signal.aborted) rpc.call("turn/interrupt", { threadId, turnId: turn.turnId }).catch(() => {});
         await done;
       } finally { signal.removeEventListener("abort", interrupt); }
       if (!turn.text.trim()) throw fail("AGENT_FAILED", "Codex returned an empty answer.", "Retry the run.");

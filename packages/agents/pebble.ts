@@ -1,4 +1,4 @@
-import { definePebble, desc, detached, query } from "bedrock";
+import { definePebble, desc, detached, query, service } from "bedrock";
 import { AcpAdapter } from "./src/acp";
 import { ClaudeAdapter } from "./src/claude";
 import { CodexAdapter } from "./src/codex";
@@ -24,12 +24,14 @@ export function createPebble(adapters?: Partial<Record<Provider, Adapter>>, caps
     ...adapters,
   };
   // Claude runs one CLI process (about 300 MB) per run; Codex shares one process between runs.
-  const engine = new Runs(all, { codex: count(env.AGENTS_CODEX_RUNS, 4), claude: count(env.AGENTS_CLAUDE_RUNS, 2), antigravity: count(env.AGENTS_ANTIGRAVITY_RUNS, 2), ...caps });
+  const engine = new Runs(all, { codex: count(env.AGENTS_CODEX_RUNS, 4), claude: count(env.AGENTS_CLAUDE_RUNS, 2), antigravity: count(env.AGENTS_ANTIGRAVITY_RUNS, 2), ...caps }, env.AGENTS_OWNER);
   return definePebble({
     name: "agents",
     access: "creators",
     schema,
     tokens: { profiles: { caller: ["route:POST /v1/runs", "route:GET /v1/status"] } },
+    // Owns the agent processes' lifetime: a stop or deploy ends runs cleanly and leaves no CLI behind.
+    services: { runtime: service({ stopTimeout: 10_000, start: () => engine, stop: () => engine.stop() }) },
     queries: {
       recent: query(({ db }) => db.select().from(runs).orderBy(desc(runs.createdAt)).limit(100).all()),
     },

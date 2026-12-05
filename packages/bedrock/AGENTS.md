@@ -778,7 +778,7 @@ Rules:
 
 - Call it from a detached route, a `{ transaction: false }` job, a socket or a service: a run takes seconds to
   minutes and must never hold a database slot.
-- Runs use the host owner's AI subscriptions and only run for the owner. A run started by anyone else throws
+- Runs use the host owner's AI subscriptions and only run for the owner (the provider's `AGENTS_OWNER`). A run started by anyone else throws
   `AGENT_ACTOR_NOT_OWNER`: hide AI features from other users rather than passing `user: null`.
 - There are no threads. Put the history you need in the prompt, and keep it in your own tables.
 - Agents get no tools from your pebble and cannot touch files. Fetch what the agent needs and put it in the prompt.

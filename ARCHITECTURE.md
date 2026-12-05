@@ -58,8 +58,9 @@ Accepted with one pebble (Chrono), by owner decision, because most future pebble
 are expected to need them: token profiles, mutation idempotency keys, and
 structured error `data`. Rule 5 still applies if none do.
 Metrics were accepted for all pebbles by owner decision (2026-11-27).
-Agents were accepted by owner decision (2026-12-05): five pebbles each started agent CLIs themselves. The
-provider is a pebble shipped in this repository, so the non-goal above stands.
+The owner chose an agents provider pebble (2026-12-05): five pebbles each started agent CLIs themselves. It is a
+pebble shipped in this repository, so the non-goal above stands. Its client, `bedrock/agents`, has one caller so
+far (typewriter); rule 5 applies until a second pebble uses it.
 
 ## 4. Stack
 

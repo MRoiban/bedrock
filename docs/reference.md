@@ -2033,8 +2033,9 @@ waiting for that provider), `AGENT_CANCELLED`, `AGENT_TIMEOUT`, `AGENT_SIGNED_OU
 
 **Provider behaviour.**
 
-- Owner only: the owner is the creator who minted the calling token. A run whose `actor.email` differs is refused;
-  `actor: null` (jobs) runs as the owner.
+- Owner only: the owner is the email in the provider's `AGENTS_OWNER` secret. The calling token's user and
+  `actor.email` must both be that email; `actor: null` (jobs) runs as the token's user. Without the secret the
+  owner is whoever minted the calling token, so any creator's token is accepted.
 - Vendors and how each is driven: Codex through `codex app-server` (one shared process, `clientInfo.name`
   `bedrock`); Claude through Anthropic's Agent SDK with the `claude_code` preset (one CLI process per run);
   Antigravity through ACP, `agy acp` (one process per run). The provider uses the logins already on the host
@@ -2042,18 +2043,21 @@ waiting for that provider), `AGENT_CANCELLED`, `AGENT_TIMEOUT`, `AGENT_SIGNED_OU
 - Profiles: `text` disables every tool the vendor lets a client disable (Codex features and the login's MCP
   servers per thread, read-only sandbox, approvals never; Claude `tools: []`, no settings, hooks or MCP servers,
   `dontAsk`; ACP no file or terminal capability, permission requests refused). A run that still starts a
-  forbidden tool is stopped with `AGENT_PROFILE_VIOLATION`. `web` allows only web search (Codex live search;
+  forbidden tool is stopped with `AGENT_PROFILE_VIOLATION`. Antigravity has no switch for its built-in tools, so
+  its `text` profile relies on that stop alone: a read-only tool may have run before the stop. `web` allows only web search (Codex live search;
   Claude WebSearch and WebFetch); Antigravity refuses it.
 - Each run works in an empty temporary directory and gets the pebble's environment without `AGENTS_*` and `BEDROCK_*`.
 - Limits per provider: Codex 4, Claude 2, Antigravity 2 runs at once (`AGENTS_CODEX_RUNS`, `AGENTS_CLAUDE_RUNS`,
   `AGENTS_ANTIGRAVITY_RUNS`, 1–16), 16 waiting. Runs with `timeoutMs` over 3 minutes may not take the last slot.
-- The Codex app-server is replaced after 200 threads and stopped after 10 idle minutes. Agent processes run in
-  their own process group and are killed as a group.
-- Secrets on the provider (all optional): `AGENTS_CODEX_BIN`, `AGENTS_CODEX_HOME`, `AGENTS_CLAUDE_BIN`,
+- The Codex app-server is replaced after 200 threads and stopped after 10 idle minutes. The Codex and
+  Antigravity processes run in their own process group and are killed as a group; the Agent SDK owns and stops
+  the Claude process.
+- Secrets on the provider (all optional): `AGENTS_OWNER`, `AGENTS_CODEX_BIN`, `AGENTS_CODEX_HOME`, `AGENTS_CLAUDE_BIN`,
   `AGENTS_ANTIGRAVITY_BIN` (default: `codex`, `claude`, `agy` or `antigravity` on the daemon user's `PATH`).
 - The `runs` table records caller, provider, profile, model, outcome, wait and run time for 30 days; never
   prompts or answers. `query recent` lists the last 100.
-- A provider deploy or restart ends in-flight runs (`AGENT_INTERRUPTED`). There is no conversation state.
+- A provider deploy or restart ends in-flight runs (`AGENT_INTERRUPTED`): the `runtime` service aborts them and
+  stops the agent processes. There is no conversation state.
 
 ## 11. Application sockets and long-lived services
 

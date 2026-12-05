@@ -25,9 +25,11 @@ export type Caps = Record<Provider, number>;
 
 export class Runs {
   private gates: Record<Provider, Gate>;
+  private live = new Set<AbortController>();
+  private stopping = false;
   private statusCache?: { at: number; value: Promise<Record<Provider, ProviderStatus & { load: Gate["load"] }>> };
 
-  constructor(private adapters: Record<Provider, Adapter>, caps: Caps) {
+  constructor(private adapters: Record<Provider, Adapter>, caps: Caps, private owner?: string) {
     this.gates = { codex: new Gate(caps.codex), claude: new Gate(caps.claude), antigravity: new Gate(caps.antigravity) };
   }
 
@@ -55,15 +57,23 @@ export class Runs {
     return this.statusCache.value;
   }
 
-  async stop() { await Promise.all(Object.values(this.adapters).map(adapter => adapter.stop())); }
+  /** Ends every run in flight (callers get AGENT_INTERRUPTED) and stops the agent processes. */
+  async stop() {
+    this.stopping = true;
+    for (const run of this.live) run.abort();
+    for (let i = 0; i < 100 && this.live.size > 0; i++) await Bun.sleep(20);
+    await Promise.all(Object.values(this.adapters).map(adapter => adapter.stop()));
+  }
 
   /**
    * The vendors' subscription terms let a plan answer its owner's requests, not other people's. The owner is
-   * whoever minted the calling token, and jobs act for them.
+   * the AGENTS_OWNER email; without it, whoever minted the calling token. Both the token's user and the person
+   * who started the run must be the owner. Jobs (no actor) act for the token's user.
    */
   private checkActor(ctx: DetachedContext, actor: { email: string } | null) {
-    const owner = ctx.user?.email;
-    if (actor && owner && actor.email.toLowerCase() !== owner.toLowerCase()) {
+    const same = (a: string | undefined, b: string | undefined) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
+    const owner = this.owner ?? ctx.user?.email;
+    if (!same(ctx.user?.email, owner) || (actor && !same(actor.email, owner))) {
       throw fail("AGENT_ACTOR_NOT_OWNER", "Agent runs use the host owner's AI subscriptions and only run for the owner.", "Sign in as the owner, or hide this feature from other users.");
     }
   }
@@ -89,6 +99,7 @@ export class Runs {
     let timedOut = false;
     const leave = () => stop.abort();
     gone.addEventListener("abort", leave, { once: true });
+    this.live.add(stop);
     let release: (() => void) | undefined;
     let timer: Timer | undefined;
     try {
@@ -99,13 +110,15 @@ export class Runs {
       model = result.model;
       send({ type: "done", ...result });
     } catch (error) {
-      const known = timedOut ? fail("AGENT_TIMEOUT", `The run did not finish in ${Math.round(run.timeoutMs / 1000)} s.`, "Raise timeoutMs or shorten the task.")
+      const known = this.stopping ? fail("AGENT_INTERRUPTED", "The agents provider restarted during the run.", "Retry the run; nothing was saved.")
+        : timedOut ? fail("AGENT_TIMEOUT", `The run did not finish in ${Math.round(run.timeoutMs / 1000)} s.`, "Raise timeoutMs or shorten the task.")
         : error instanceof BedrockError ? error : fail("AGENT_FAILED", (error as Error).message, "Check `bedrock logs agents`.");
       outcome = known.code;
       const { code, message, hint } = known;
       send({ type: "error", error: { code, message, hint } });
     } finally {
       clearTimeout(timer);
+      this.live.delete(stop);
       gone.removeEventListener("abort", leave);
       release?.();
       const now = Date.now();

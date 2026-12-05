@@ -8,6 +8,7 @@ import { startPebble } from "bedrock/server";
 import { agents } from "bedrock/agents";
 import { createPebble } from "../pebble";
 import { Gate } from "../src/gate";
+import { Runs } from "../src/runs";
 import { fail, type Adapter, type RunEvent } from "../src/types";
 
 const owner = { id: "owner", email: "owner@example.test", name: "Owner" };
@@ -125,4 +126,27 @@ test("the fake backend replaces the provider in a pebble's own tests", async () 
   const undo = agents.use(async run => ({ text: run.prompt.toUpperCase(), model: null }));
   try { expect(await agents.run({ prompt: "abc", user: null })).toEqual({ text: "ABC", model: null }); } finally { undo(); }
   expect((await agents.run({ prompt: "abc", user: null })).text).toBe("codex:text:abc");
+});
+
+const direct = (runs: Runs, email: string, body: unknown) =>
+  runs.handle(new Request("http://agents.test/v1/runs", { method: "POST", body: JSON.stringify(body) }), { user: { email }, token: { name: "t" }, write: async () => {} } as never);
+
+test("a pinned owner refuses tokens and sessions of every other creator", async () => {
+  const runs = new Runs({ codex: fake, claude: fake, antigravity: fake }, { codex: 2, claude: 2, antigravity: 2 }, "owner@example.test");
+  expect((await direct(runs, "other@example.test", { prompt: "x" })).status).toBe(403);
+  expect((await direct(runs, "other@example.test", { prompt: "x", actor: { email: "owner@example.test" } })).status).toBe(403);
+  expect((await direct(runs, "Owner@example.test", { prompt: "x", actor: { email: "guest@example.test" } })).status).toBe(403);
+  expect((await lines(await direct(runs, "Owner@example.test", { prompt: "x" }))).at(-1)).toMatchObject({ type: "done" });
+});
+
+test("stopping ends runs in flight as interrupted and stops the adapters", async () => {
+  let stopped = 0;
+  const adapter = { ...fake, stop: async () => { stopped++; } };
+  const runs = new Runs({ codex: adapter, claude: adapter, antigravity: adapter }, { codex: 2, claude: 2, antigravity: 2 });
+  const response = await direct(runs, owner.email, { prompt: "slow" });
+  const events = lines(response);
+  await Bun.sleep(50);
+  await runs.stop();
+  expect((await events).at(-1)).toMatchObject({ type: "error", error: { code: "AGENT_INTERRUPTED" } });
+  expect(stopped).toBe(3);
 });
