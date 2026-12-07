@@ -30,6 +30,14 @@ Decisions made while building, open to change:
 - **The Codex runtime is shared and replaced.** One app-server serves all Codex runs (one process refreshes the
   login), is replaced after 200 threads (it keeps about 0.6 MB per thread) and stops after 10 idle minutes.
   Claude and Antigravity use one process per run.
-- **Left out of v1:** tools a caller gives to a run (MCP), images, approvals, per-caller quotas, a status page.
+- **Left out of v1:** tools a caller gives to a run (MCP), approvals, per-caller quotas, a status page.
+- **Images, reasoning and model lists (2026-12-07).** Added for Einstein, a chat pebble. A run may carry
+  pictures; each vendor gets them in its own client shape. Visible reasoning streams as its own event. `GET
+  /v1/models` lists models through each vendor's client interface. All three are additive: old callers send
+  and receive what they did.
+- **ChatGPT Web models (2026-12-07).** `chatgpt-web/...` models run in a second Codex app-server on the home
+  that codex-chatgpt-web manages (`AGENTS_CODEX_WEB_HOME`). That runtime keeps its threads, because the bridge
+  checks each turn against Codex's stored record of it; measured 2026-12-07, an ephemeral thread is refused with
+  "missing network access in trusted Codex environment context".
 
 Research behind this: `reports/Bedrock as the provider of agents.md` and `research_notes/Bedrock agent provider/` (both untracked).

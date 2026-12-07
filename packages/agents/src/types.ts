@@ -14,19 +14,33 @@ export type RunRequest = {
   /** JSON Schema for the answer. The caller still validates the parsed value. */
   schema?: Record<string, unknown>;
   timeoutMs: number;
+  /** Pictures the agent looks at along with the prompt, in order. */
+  images?: RunImage[];
 };
+
+/** One picture for a run: base64 bytes (no data: prefix) and their type. */
+export type RunImage = { mime: ImageMime; data: string };
+export const IMAGE_MIMES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
+export type ImageMime = (typeof IMAGE_MIMES)[number];
 
 export type RunResult = { text: string; value?: unknown; model: string | null };
 export type RunEvent =
   | { type: "text"; text: string }
   | { type: "tool"; name: string }
+  /** What the model shows of its thinking (a summary on most vendors), when it shows any. */
+  | { type: "reasoning"; text: string }
   | ({ type: "done" } & RunResult)
   | { type: "error"; error: { code: string; message: string; hint: string } };
 
 export type ProviderStatus = { available: boolean; reason?: string; version?: string; account?: string; limits?: unknown };
 
+/** A model a caller may name in `model`. `efforts` lists the efforts it accepts; empty when it has no effort setting. */
+export type ModelInfo = { id: string; name: string; description?: string; efforts: string[]; defaultEffort?: string; images: boolean; default?: boolean };
+
 export interface Adapter {
   status(): Promise<ProviderStatus>;
+  /** The models this vendor's login offers right now. */
+  models(): Promise<ModelInfo[]>;
   /** Resolves with the final answer; `emit` receives text and tool events on the way. Must stop work when `signal` aborts. */
   run(request: RunRequest, emit: (event: RunEvent) => void, signal: AbortSignal): Promise<RunResult>;
   stop(): Promise<void>;

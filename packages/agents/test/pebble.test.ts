@@ -21,12 +21,14 @@ const active = { now: 0, peak: 0 };
 const fake: Adapter = {
   status: async () => ({ available: true, account: "owner@example.test" }),
   stop: async () => {},
+  models: async () => [{ id: "m", name: "M", efforts: ["low"], images: true, default: true }],
   async run(request, emit, signal) {
     active.peak = Math.max(active.peak, ++active.now);
     try {
       if (request.prompt === "boom") throw fail("AGENT_RATE_LIMITED", "Limit reached.", "Wait.");
       if (request.prompt.startsWith("slow")) await new Promise((_, reject) => signal.addEventListener("abort", () => reject(fail("AGENT_CANCELLED", "Cancelled.", "Retry."))));
       if (request.prompt.startsWith("brief")) await Bun.sleep(150);
+      if (request.prompt === "look") { emit({ type: "reasoning", text: "hm" }); return { text: (request.images ?? []).map(image => `${image.mime}:${image.data}`).join("|") || "none", model: "m" }; }
       emit({ type: "text", text: "he" });
       return { text: `${request.provider}:${request.profile}:${request.prompt}`, model: request.model ?? "m", ...(request.schema ? { value: { ok: true } } : {}) };
     } finally { active.now--; }
@@ -149,4 +151,21 @@ test("stopping ends runs in flight as interrupted and stops the adapters", async
   await runs.stop();
   expect((await events).at(-1)).toMatchObject({ type: "error", error: { code: "AGENT_INTERRUPTED" } });
   expect(stopped).toBe(3);
+});
+
+test("images travel with a run and are checked first", async () => {
+  const events: unknown[] = [];
+  const png = { mime: "image/png" as const, data: "iVBORw0KGgo=" };
+  expect(await agents.run({ prompt: "look", user: owner, images: [png], onEvent: event => events.push(event) })).toEqual({ text: "image/png:iVBORw0KGgo=", model: "m" });
+  expect(events).toEqual([{ type: "reasoning", text: "hm" }]);
+  expect((await agents.run({ prompt: "look", user: owner, images: [] })).text).toBe("none");
+  expect(await code(agents.run({ prompt: "look", user: owner, images: [{ mime: "image/png", data: "data:image/png;base64,AAAA" }] }))).toBe("INVALID_AGENT_RUN");
+  expect(await code(agents.run({ prompt: "look", user: owner, images: [{ mime: "image/svg+xml" as never, data: "AAAA" }] }))).toBe("INVALID_AGENT_RUN");
+  expect(await code(agents.run({ prompt: "look", user: owner, images: Array.from({ length: 17 }, () => png) }))).toBe("INVALID_AGENT_RUN");
+});
+
+test("callers can list each provider's models", async () => {
+  const models = await agents.models();
+  expect(Object.keys(models).sort()).toEqual(["antigravity", "claude", "codex"]);
+  expect(models.codex).toEqual([{ id: "m", name: "M", efforts: ["low"], images: true, default: true }]);
 });

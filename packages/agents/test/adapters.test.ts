@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { AcpAdapter } from "../src/acp";
 import { ClaudeAdapter } from "../src/claude";
-import { CodexAdapter, DISABLED_FEATURES, threadConfig } from "../src/codex";
+import { CodexAdapter, CodexRoutes, DISABLED_FEATURES, threadConfig } from "../src/codex";
 import type { Adapter, Provider, RunEvent, RunRequest } from "../src/types";
 
 const fake = (name: string) => [join(import.meta.dir, name)];
@@ -114,4 +114,71 @@ test("claude: runs through the Agent SDK with no tools, settings or MCP servers"
   expect(seen.tools).toEqual(["WebSearch", "WebFetch"]);
   const failed = new ClaudeAdapter({ bin: "/bin/true", query: messages([{ type: "result", subtype: "error_during_execution", is_error: true }]) });
   expect((await run(failed, "claude", {})).error?.code).toBe("AGENT_FAILED");
+});
+
+const PNG = { mime: "image/png" as const, data: "iVBORw0KGgo=" };
+const JPEG = { mime: "image/jpeg" as const, data: "/9j/4AAQ" };
+
+test("images reach every vendor in its own shape, and reasoning streams as its own event", async () => {
+  const codex = fakeCodex();
+  try {
+    const seen = await run(codex, "codex", { prompt: "PICTURE", images: [PNG, JPEG] });
+    expect(seen.result?.text).toBe("data:image/png;base64|data:image/jpeg;base64");
+    expect(seen.events).toContainEqual({ type: "reasoning", text: "looking" });
+  } finally { await codex.stop(); }
+
+  expect((await run(acp(), "antigravity", { prompt: "PICTURE", images: [PNG, JPEG] })).result?.text).toBe("image:image/png|image:image/jpeg");
+  try {
+    expect((await run(acp({ FAKE_NO_IMAGES: "1" }), "antigravity", { prompt: "PICTURE", images: [PNG] })).error?.code).toBe("AGENT_IMAGES_UNSUPPORTED");
+  } finally { delete process.env.FAKE_NO_IMAGES; }
+
+  let prompt: any;
+  const claude = new ClaudeAdapter({ bin: "/bin/true", query: ((input: any) => { prompt = input.prompt; return (async function* () {
+    yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "hmm" } } };
+    yield { type: "result", subtype: "success", is_error: false, result: "a cat" };
+  })(); }) as any });
+  const described = await run(claude, "claude", { prompt: "what is this?", images: [PNG] });
+  expect(described.result?.text).toBe("a cat");
+  expect(described.events).toEqual([{ type: "reasoning", text: "hmm" }]);
+  const sent: any[] = [];
+  for await (const message of prompt) sent.push(message);
+  expect(sent).toHaveLength(1);
+  expect(sent[0].message.content).toEqual([
+    { type: "image", source: { type: "base64", media_type: "image/png", data: PNG.data } },
+    { type: "text", text: "what is this?" },
+  ]);
+  await run(claude, "claude", { prompt: "plain" });
+  expect(prompt).toBe("plain");
+}, 30_000);
+
+test("codex lists visible models, and chatgpt-web models run in the Web home, which keeps its threads", async () => {
+  const webBin = join(import.meta.dir, "fake-codex-web.sh");
+  await Bun.write(webBin, `#!/bin/sh\nFAKE_WEB=1 exec "${process.execPath}" "${join(import.meta.dir, "fake-codex.ts")}"\n`);
+  await Bun.spawn(["chmod", "+x", webBin]).exited;
+  const routes = new CodexRoutes(fakeCodex(), new CodexAdapter({ bin: webBin, version: "test", keepThreads: true }));
+  try {
+    expect(await routes.models()).toEqual([
+      { id: "gpt-test", name: "Test", efforts: ["low", "high"], defaultEffort: "low", images: true, default: true },
+      { id: "chatgpt-web/sol", name: "Test", efforts: ["low", "high"], defaultEffort: "low", images: true, default: false },
+    ]);
+    expect((await run(routes, "codex", { prompt: "WHERE" })).result?.text).toBe("main:ephemeral=true");
+    expect((await run(routes, "codex", { prompt: "WHERE", model: "chatgpt-web/sol" })).result?.text).toBe("web:ephemeral=false");
+    expect((await run(new CodexRoutes(fakeCodex()), "codex", { prompt: "WHERE", model: "chatgpt-web/sol" })).error?.code).toBe("AGENT_MODEL_UNAVAILABLE");
+  } finally { await routes.stop(); }
+}, 30_000);
+
+test("claude lists models from a session that is never prompted", async () => {
+  let prompted = false;
+  const adapter = new ClaudeAdapter({ bin: "/bin/true", query: ((input: any) => {
+    void (async () => { for await (const _ of input.prompt) prompted = true; })();
+    return { supportedModels: async () => [
+      { value: "default", displayName: "Default", description: "Recommended", supportsEffort: true, supportedEffortLevels: ["low", "high"] },
+      { value: "haiku", displayName: "Haiku", description: "Fast" },
+    ] };
+  }) as any });
+  expect(await adapter.models()).toEqual([
+    { id: "default", name: "Default", description: "Recommended", efforts: ["low", "high"], images: true, default: true },
+    { id: "haiku", name: "Haiku", description: "Fast", efforts: [], images: true },
+  ]);
+  expect(prompted).toBe(false);
 });

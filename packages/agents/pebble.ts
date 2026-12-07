@@ -1,7 +1,7 @@
 import { definePebble, desc, detached, query, service } from "bedrock";
 import { AcpAdapter } from "./src/acp";
 import { ClaudeAdapter } from "./src/claude";
-import { CodexAdapter } from "./src/codex";
+import { CodexAdapter, CodexRoutes } from "./src/codex";
 import { Runs, type Caps } from "./src/runs";
 import { runs, schema } from "./src/schema";
 import type { Adapter, Provider } from "./src/types";
@@ -18,7 +18,11 @@ const count = (value: string | undefined, fallback: number) => Math.max(1, Math.
 export function createPebble(adapters?: Partial<Record<Provider, Adapter>>, caps?: Partial<Caps>) {
   const antigravity = env.AGENTS_ANTIGRAVITY_BIN ?? Bun.which("agy") ?? Bun.which("antigravity") ?? undefined;
   const all: Record<Provider, Adapter> = {
-    codex: new CodexAdapter({ version: VERSION, ...(env.AGENTS_CODEX_BIN ? { bin: env.AGENTS_CODEX_BIN } : {}), ...(env.AGENTS_CODEX_HOME ? { home: env.AGENTS_CODEX_HOME } : {}) }),
+    codex: new CodexRoutes(
+      new CodexAdapter({ version: VERSION, ...(env.AGENTS_CODEX_BIN ? { bin: env.AGENTS_CODEX_BIN } : {}), ...(env.AGENTS_CODEX_HOME ? { home: env.AGENTS_CODEX_HOME } : {}) }),
+      // ChatGPT Web models (codex-chatgpt-web) live in their own Codex home, which must keep its threads.
+      env.AGENTS_CODEX_WEB_HOME ? new CodexAdapter({ version: VERSION, home: env.AGENTS_CODEX_WEB_HOME, keepThreads: true, ...(env.AGENTS_CODEX_BIN ? { bin: env.AGENTS_CODEX_BIN } : {}) }) : undefined,
+    ),
     claude: new ClaudeAdapter(env.AGENTS_CLAUDE_BIN ? { bin: env.AGENTS_CLAUDE_BIN } : {}),
     antigravity: new AcpAdapter({ provider: "antigravity", label: "Antigravity", command: antigravity, args: ["acp"], version: VERSION, signIn: "Run `agy` as the daemon user and sign in with Google, then retry." }),
     ...adapters,
@@ -29,7 +33,7 @@ export function createPebble(adapters?: Partial<Record<Provider, Adapter>>, caps
     name: "agents",
     access: "creators",
     schema,
-    tokens: { profiles: { caller: ["route:POST /v1/runs", "route:GET /v1/status"] } },
+    tokens: { profiles: { caller: ["route:POST /v1/runs", "route:GET /v1/status", "route:GET /v1/models"] } },
     // Owns the agent processes' lifetime: a stop or deploy ends runs cleanly and leaves no CLI behind.
     services: { runtime: service({ stopTimeout: 10_000, start: () => engine, stop: () => engine.stop() }) },
     queries: {
@@ -37,6 +41,7 @@ export function createPebble(adapters?: Partial<Record<Provider, Adapter>>, caps
     },
     routes: {
       "POST /v1/runs": detached((request, _server, ctx) => engine.handle(request, ctx)),
+      "GET /v1/models": detached(async () => Response.json({ ok: true, value: await engine.models() }, { headers: { "cache-control": "no-store" } })),
       "GET /v1/status": detached(async () => Response.json({ ok: true, value: await engine.status() }, { headers: { "cache-control": "no-store" } })),
     },
   });

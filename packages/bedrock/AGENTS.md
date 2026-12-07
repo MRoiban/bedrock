@@ -770,9 +770,13 @@ routes: { "POST /api/rewrite": detached(async (request, _server, ctx) => {
 
 Options: `provider` (`"codex"` default, `"claude"`, `"antigravity"`), `profile` (`"text"` default: the agent sees
 only your prompt; `"web"`: it may also search the web; Antigravity has no `web`), `model`, `effort`
-(`low`–`xhigh`), `schema` (JSON Schema, answer returned parsed as `value`), `timeoutMs` (default 2 minutes, at
-most 45), `signal`, `onEvent` (`{ type: "text", text }` chunks and `{ type: "tool", name }`). The result is
-`{ text, value?, model }`. `agents.status()` tells you which providers can run and why not.
+(`low`–`max`), `schema` (JSON Schema, answer returned parsed as `value`), `timeoutMs` (default 2 minutes, at
+most 45), `images` (up to 16 `{ mime, data }`: base64 PNG/JPEG/WebP/GIF without a `data:` prefix, 20 MB each,
+50 MB in all), `signal`, `onEvent` (`{ type: "text", text }` chunks, `{ type: "tool", name }` and
+`{ type: "reasoning", text }` for the model's visible reasoning). The result is `{ text, value?, model }`.
+`agents.status()` tells you which providers can run and why not; `agents.models()` lists each provider's models
+(`{ id, name, description?, efforts, defaultEffort?, images, default? }`) for a picker. Codex also lists ChatGPT
+Web models (`chatgpt-web/...`) when the provider has `AGENTS_CODEX_WEB_HOME` set.
 
 Rules:
 
@@ -780,7 +784,7 @@ Rules:
   minutes and must never hold a database slot.
 - Runs use the host owner's AI subscriptions and only run for the owner (the provider's `AGENTS_OWNER`). A run started by anyone else throws
   `AGENT_ACTOR_NOT_OWNER`: hide AI features from other users rather than passing `user: null`.
-- There are no threads. Put the history you need in the prompt, and keep it in your own tables.
+- There are no threads. Put the history you need in the prompt (and its pictures in `images`), and keep it in your own tables.
 - Agents get no tools from your pebble and cannot touch files. Fetch what the agent needs and put it in the prompt.
 - Errors are `BedrockError`s with codes such as `AGENT_BUSY`, `AGENT_TIMEOUT`, `AGENT_RATE_LIMITED`,
   `AGENT_SIGNED_OUT`, `AGENT_UNAVAILABLE`, `AGENT_INTERRUPTED`, `AGENT_PROFILE_VIOLATION`; show the message, and

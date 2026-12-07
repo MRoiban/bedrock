@@ -6,7 +6,9 @@ import { BedrockError } from "../error";
  */
 
 export type AgentProvider = "codex" | "claude" | "antigravity";
-export type AgentEvent = { type: "text"; text: string } | { type: "tool"; name: string };
+export type AgentEvent = { type: "text"; text: string } | { type: "tool"; name: string } | { type: "reasoning"; text: string };
+/** A picture for the agent: base64 bytes without a `data:` prefix. */
+export type AgentImage = { mime: "image/png" | "image/jpeg" | "image/webp" | "image/gif"; data: string };
 export type AgentResult = { text: string; value?: unknown; model: string | null };
 
 export type AgentRun = {
@@ -21,15 +23,24 @@ export type AgentRun = {
   /** "text" (default): the agent sees only the prompt. "web": it may also search the web. */
   profile?: "text" | "web";
   model?: string;
-  effort?: "low" | "medium" | "high" | "xhigh";
+  effort?: "low" | "medium" | "high" | "xhigh" | "max";
   /** JSON Schema for the answer; the parsed answer is returned as `value`. Validate it as you would any input. */
   schema?: Record<string, unknown>;
   /** Default 2 minutes, at most 45. */
   timeoutMs?: number;
   /** Aborting cancels the run on the provider. */
   signal?: AbortSignal;
+  /**
+   * Pictures the agent looks at along with the prompt: at most 16, 20 MB each and 50 MB together. Antigravity
+   * refuses them when its CLI does not accept images (`AGENT_IMAGES_UNSUPPORTED`).
+   */
+  images?: AgentImage[];
+  /** Text chunks, tools the agent used, and its visible reasoning (a summary on most vendors). */
   onEvent?: (event: AgentEvent) => void;
 };
+
+/** A model to name in `model`. `efforts` is empty for a model without an effort setting. */
+export type AgentModel = { id: string; name: string; description?: string; efforts: string[]; defaultEffort?: string; images: boolean; default?: boolean };
 
 export type AgentBackend = (run: AgentRun) => Promise<AgentResult>;
 
@@ -86,6 +97,18 @@ export const agents = {
     const { url, headers } = target("/v1/status");
     const response = await fetch(url, { headers });
     const answer = await response.json().catch(() => null) as { ok?: boolean; value?: Record<AgentProvider, { available: boolean; reason?: string }>; error?: { code?: string } } | null;
+    if (!response.ok || !answer?.value) throw thrown(answer?.error, response.status);
+    return answer.value;
+  },
+
+  /**
+   * The models each provider's login offers, for a model picker. Codex lists ChatGPT Web models (`chatgpt-web/...`)
+   * too when the provider has them set up. Answers are cached for ten minutes on the provider.
+   */
+  async models(): Promise<Record<AgentProvider, AgentModel[]>> {
+    const { url, headers } = target("/v1/models");
+    const response = await fetch(url, { headers });
+    const answer = await response.json().catch(() => null) as { ok?: boolean; value?: Record<AgentProvider, AgentModel[]>; error?: { code?: string } } | null;
     if (!response.ok || !answer?.value) throw thrown(answer?.error, response.status);
     return answer.value;
   },

@@ -2,23 +2,32 @@ import { BedrockError, lt, type DetachedContext } from "bedrock";
 import * as v from "valibot";
 import { Gate } from "./gate";
 import { runs } from "./schema";
-import { fail, PROVIDERS, type Adapter, type Provider, type ProviderStatus, type RunEvent, type RunRequest } from "./types";
+import { fail, IMAGE_MIMES, PROVIDERS, type Adapter, type ModelInfo, type Provider, type ProviderStatus, type RunEvent, type RunRequest } from "./types";
 
 const MINUTE = 60_000;
 /** Runs allowed longer than this count as long (see Gate). */
 const LONG_MS = 3 * MINUTE;
 const KEEP_MS = 30 * 24 * 60 * MINUTE;
+/** Base64 characters: 20 MB of picture per image and 50 MB per run, before encoding. */
+const IMAGE_CHARS = Math.ceil(20_000_000 / 3) * 4;
+const IMAGES_CHARS = Math.ceil(50_000_000 / 3) * 4;
+const MAX_IMAGES = 16;
 
 const Body = v.object({
   provider: v.optional(v.picklist(PROVIDERS), "codex"),
   prompt: v.pipe(v.string(), v.minLength(1), v.maxLength(2_000_000)),
   profile: v.optional(v.picklist(["text", "web"]), "text"),
   model: v.optional(v.pipe(v.string(), v.maxLength(100))),
-  effort: v.optional(v.picklist(["low", "medium", "high", "xhigh"])),
+  effort: v.optional(v.picklist(["low", "medium", "high", "xhigh", "max"])),
   schema: v.optional(v.record(v.string(), v.unknown())),
   timeoutMs: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1000), v.maxValue(45 * MINUTE)), 2 * MINUTE),
   /** The person whose action started the run, or null for a job. */
   actor: v.optional(v.nullable(v.object({ email: v.string() })), null),
+  images: v.optional(v.pipe(
+    v.array(v.object({ mime: v.picklist(IMAGE_MIMES), data: v.pipe(v.string(), v.minLength(1), v.maxLength(IMAGE_CHARS), v.regex(/^[A-Za-z0-9+/]+={0,2}$/, "Image data must be base64 without a data: prefix.")) })),
+    v.maxLength(MAX_IMAGES, `A run takes at most ${MAX_IMAGES} images.`),
+    v.check(images => images.reduce((sum, image) => sum + image.data.length, 0) <= IMAGES_CHARS, "The images of one run may total at most 50 MB."),
+  )),
 });
 
 export type Caps = Record<Provider, number>;
@@ -27,6 +36,7 @@ export class Runs {
   private gates: Record<Provider, Gate>;
   private live = new Set<AbortController>();
   private stopping = false;
+  private modelsCache: { at: number; value: Promise<Record<Provider, ModelInfo[]>> } | undefined;
   private statusCache?: { at: number; value: Promise<Record<Provider, ProviderStatus & { load: Gate["load"] }>> };
 
   constructor(private adapters: Record<Provider, Adapter>, caps: Caps, private owner?: string) {
@@ -37,8 +47,9 @@ export class Runs {
   async handle(request: Request, ctx: DetachedContext): Promise<Response> {
     try {
       const parsed = v.safeParse(Body, await request.json().catch(() => null));
-      if (!parsed.success) throw fail("INVALID_AGENT_RUN", `The run request is not valid: ${parsed.issues[0].message}`, "Send { prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor? }.");
-      const { actor, ...run } = parsed.output;
+      if (!parsed.success) throw fail("INVALID_AGENT_RUN", `The run request is not valid: ${parsed.issues[0].message}`, "Send { prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor?, images? }.");
+      const { actor, images, ...rest } = parsed.output;
+      const run = images?.length ? { ...rest, images } : rest;
       this.checkActor(ctx, actor);
       return this.stream(run as RunRequest, ctx.token?.name ?? ctx.user?.email ?? "unknown", ctx, request.signal);
     } catch (error) {
@@ -55,6 +66,20 @@ export class Runs {
       this.statusCache = { at: Date.now(), value };
     }
     return this.statusCache.value;
+  }
+
+  /** The models each vendor offers, cached for ten minutes. A vendor that cannot list them offers none. */
+  models() {
+    if (!this.modelsCache || Date.now() - this.modelsCache.at > 10 * MINUTE) {
+      const value = Promise.all(PROVIDERS.map(async name => [name, await this.adapters[name].models().catch(error => {
+        console.error(`[agents] could not list ${name} models`, (error as Error).message);
+        return [] as ModelInfo[];
+      })] as const)).then(entries => Object.fromEntries(entries) as Record<Provider, ModelInfo[]>);
+      this.modelsCache = { at: Date.now(), value };
+      // An empty answer is retried on the next call, not kept for ten minutes.
+      void value.then(found => { if (Object.values(found).every(list => list.length === 0) && this.modelsCache?.value === value) this.modelsCache = undefined; });
+    }
+    return this.modelsCache.value;
   }
 
   /** Ends every run in flight (callers get AGENT_INTERRUPTED) and stops the agent processes. */

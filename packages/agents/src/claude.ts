@@ -1,9 +1,9 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { query as sdkQuery } from "@anthropic-ai/claude-agent-sdk";
+import { query as sdkQuery, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { agentEnv } from "./proc";
-import { fail, violation, type Adapter, type Profile, type ProviderStatus, type RunEvent, type RunRequest, type RunResult } from "./types";
+import { fail, violation, type Adapter, type ModelInfo, type Profile, type ProviderStatus, type RunEvent, type RunRequest, type RunResult } from "./types";
 
 /**
  * Claude through Anthropic's Agent SDK, which runs the Claude Code CLI with the login already on this host.
@@ -34,6 +34,29 @@ export class ClaudeAdapter implements Adapter {
     } catch { return { available: false, reason: "Could not read Claude's sign-in status." }; }
   }
 
+  /** Asks a session that never receives a prompt, so no model is called. */
+  async models(): Promise<ModelInfo[]> {
+    const bin = this.options.bin ?? Bun.which("claude");
+    if (!bin) return [];
+    const abort = new AbortController();
+    const cwd = await mkdtemp(join(tmpdir(), "bedrock-agent-"));
+    try {
+      const idle = (async function* (): AsyncGenerator<SDKUserMessage> { await new Promise(resolve => abort.signal.addEventListener("abort", resolve)); })();
+      const session = (this.options.query ?? sdkQuery)({ prompt: idle, options: {
+        abortController: abort, cwd, env: agentEnv(), settingSources: [], mcpServers: {}, strictMcpConfig: true, tools: [], persistSession: false, pathToClaudeCodeExecutable: bin,
+      } });
+      const models = await Promise.race([session.supportedModels(), Bun.sleep(20_000).then(() => { throw new Error("Claude did not list its models in time."); })]);
+      return models.map(model => ({
+        id: model.value, name: model.displayName, ...(model.description ? { description: model.description } : {}),
+        efforts: model.supportsEffort ? model.supportedEffortLevels ?? ["low", "medium", "high"] : [], images: true,
+        ...(model.value === "default" ? { default: true } : {}),
+      }));
+    } finally {
+      abort.abort();
+      await rm(cwd, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
   async run(request: RunRequest, emit: (event: RunEvent) => void, signal: AbortSignal): Promise<RunResult> {
     const allowed = TOOLS[request.profile];
     const abort = new AbortController();
@@ -45,7 +68,7 @@ export class ClaudeAdapter implements Adapter {
     let model: string | null = request.model ?? null;
     let broke: Error | undefined;
     try {
-      const messages = (this.options.query ?? sdkQuery)({ prompt: request.prompt, options: {
+      const messages = (this.options.query ?? sdkQuery)({ prompt: claudePrompt(request), options: {
         abortController: abort, cwd, env: agentEnv(),
         // Same harness identity a person gets in Claude Code; no settings, hooks or MCP servers of theirs.
         systemPrompt: { type: "preset", preset: "claude_code", append: allowed.length ? WEB_ONLY : NO_TOOLS }, settingSources: [], mcpServers: {}, strictMcpConfig: true,
@@ -54,7 +77,7 @@ export class ClaudeAdapter implements Adapter {
         persistSession: false, includePartialMessages: true,
         pathToClaudeCodeExecutable: bin,
         ...(request.model ? { model: request.model } : {}),
-        ...(request.effort ? { effort: request.effort as "low" | "medium" | "high" } : {}),
+        ...(request.effort ? { effort: request.effort as "low" | "medium" | "high" | "xhigh" | "max" } : {}),
         ...(request.schema ? { outputFormat: { type: "json_schema", schema: request.schema } } : {}),
       } });
       for await (const message of messages) {
@@ -62,6 +85,7 @@ export class ClaudeAdapter implements Adapter {
         else if (message.type === "stream_event") {
           const event = message.event;
           if (message.parent_tool_use_id === null && event.type === "content_block_delta" && event.delta.type === "text_delta") emit({ type: "text", text: event.delta.text });
+          else if (message.parent_tool_use_id === null && event.type === "content_block_delta" && event.delta.type === "thinking_delta") emit({ type: "reasoning", text: event.delta.thinking });
         } else if (message.type === "assistant") {
           for (const block of message.message.content) {
             if (block.type !== "tool_use" && block.type !== "server_tool_use") continue;
@@ -88,6 +112,16 @@ export class ClaudeAdapter implements Adapter {
   }
 
   async stop() {}
+}
+
+/** A plain prompt, or one user message whose pictures come before its text (Anthropic's advice for image prompts). */
+function claudePrompt(request: RunRequest): string | AsyncIterable<SDKUserMessage> {
+  if (!request.images?.length) return request.prompt;
+  const content = [
+    ...request.images.map(image => ({ type: "image" as const, source: { type: "base64" as const, media_type: image.mime, data: image.data } })),
+    { type: "text" as const, text: request.prompt },
+  ];
+  return (async function* () { yield { type: "user", message: { role: "user", content }, parent_tool_use_id: null, session_id: "" } satisfies SDKUserMessage; })();
 }
 
 function resultError(kind: string, detail: string) {

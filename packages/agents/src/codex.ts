@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentEnv } from "./proc";
 import { RpcChild } from "./rpc";
-import { fail, parseAnswer, violation, type Adapter, type Profile, type ProviderStatus, type RunEvent, type RunRequest, type RunResult } from "./types";
+import { fail, parseAnswer, violation, type Adapter, type ModelInfo, type Profile, type ProviderStatus, type RunEvent, type RunRequest, type RunResult } from "./types";
 
 /**
  * Codex through its app-server, the interface OpenAI gives clients that embed Codex. One process serves every
@@ -43,13 +43,41 @@ function turnError(info: unknown, message: string) {
   return fail("AGENT_FAILED", `Codex could not finish the run: ${message}`, "Retry; if it persists, check `bedrock logs agents`.");
 }
 
+type CodexModel = { model: string; displayName: string; description?: string; hidden: boolean; isDefault?: boolean; inputModalities: string[]; supportedReasoningEfforts: { reasoningEffort: string }[]; defaultReasoningEffort: string };
+
+/** Model ids the ChatGPT Web bridge adds to Codex (https://github.com/MRoiban/codex-chatgpt-web). */
+export const WEB_PREFIX = "chatgpt-web/";
+
+/**
+ * Codex with an optional second home wired to the ChatGPT Web bridge. Models named `chatgpt-web/...` run in that
+ * home; every other model runs in the usual one, so callers that never name a Web model are unaffected.
+ */
+export class CodexRoutes implements Adapter {
+  constructor(private main: Adapter, private web?: Adapter) {}
+  status() { return this.main.status(); }
+  async models() {
+    const [main, web] = await Promise.all([this.main.models(), this.web?.models().catch(() => []) ?? []]);
+    return [...main, ...web.filter(model => model.id.startsWith(WEB_PREFIX)).map(model => ({ ...model, default: false }))];
+  }
+  run(request: RunRequest, emit: (event: RunEvent) => void, signal: AbortSignal) {
+    if (!request.model?.startsWith(WEB_PREFIX)) return this.main.run(request, emit, signal);
+    if (!this.web) throw fail("AGENT_MODEL_UNAVAILABLE", "ChatGPT Web models are not set up on this provider.", "Set AGENTS_CODEX_WEB_HOME to the Codex home that codex-chatgpt-web manages, then restart agents.");
+    return this.web.run(request, emit, signal);
+  }
+  async stop() { await Promise.all([this.main.stop(), this.web?.stop()]); }
+}
+
 export class CodexAdapter implements Adapter {
   private runtime: Promise<{ rpc: RpcChild; mcpServers: string[] }> | undefined;
   private turns = new Map<string, Turn>();
   private threads = 0;
   private idle?: Timer;
 
-  constructor(private options: { bin?: string; home?: string; extraArgs?: string[]; version: string }) {}
+  /**
+   * `keepThreads` stores each thread in the Codex home instead of keeping it in memory. The ChatGPT Web bridge
+   * (codex-chatgpt-web) reads a turn's sandbox from that record and refuses turns it cannot find.
+   */
+  constructor(private options: { bin?: string; home?: string; extraArgs?: string[]; version: string; keepThreads?: boolean }) {}
 
   async status(): Promise<ProviderStatus> {
     try {
@@ -61,6 +89,26 @@ export class CodexAdapter implements Adapter {
     } catch (error) { return { available: false, reason: (error as Error).message }; }
   }
 
+  async models(): Promise<ModelInfo[]> {
+    const { rpc } = await this.start();
+    const found: ModelInfo[] = [];
+    let cursor: string | null = null;
+    do {
+      const page: { data: CodexModel[]; nextCursor: string | null } = await rpc.call("model/list", { limit: 100, ...(cursor ? { cursor } : {}) }, 15_000);
+      for (const model of page.data) {
+        if (model.hidden) continue;
+        found.push({
+          id: model.model, name: model.displayName, ...(model.description ? { description: model.description } : {}),
+          efforts: model.supportedReasoningEfforts.map(option => option.reasoningEffort), defaultEffort: model.defaultReasoningEffort,
+          images: model.inputModalities.includes("image"), ...(model.isDefault ? { default: true } : {}),
+        });
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+    this.settle();
+    return found;
+  }
+
   async run(request: RunRequest, emit: (event: RunEvent) => void, signal: AbortSignal): Promise<RunResult> {
     const { rpc, mcpServers } = await this.start();
     clearTimeout(this.idle);
@@ -68,7 +116,7 @@ export class CodexAdapter implements Adapter {
     let threadId: string | undefined;
     try {
       const started = await rpc.call<{ thread: { id: string }; model?: string }>("thread/start", {
-        cwd, ephemeral: true, approvalPolicy: "never", sandbox: "read-only", config: threadConfig(request.profile, mcpServers),
+        cwd, ephemeral: !this.options.keepThreads, approvalPolicy: "never", sandbox: "read-only", config: threadConfig(request.profile, mcpServers),
         ...(request.model ? { model: request.model } : {}),
       });
       threadId = started.thread.id;
@@ -82,7 +130,7 @@ export class CodexAdapter implements Adapter {
       if (signal.aborted) interrupt(); else signal.addEventListener("abort", interrupt, { once: true });
       try {
         const begun = await rpc.call<{ turn: { id: string } }>("turn/start", {
-          threadId, input: [{ type: "text", text: request.prompt, text_elements: [] }],
+          threadId, input: [{ type: "text", text: request.prompt, text_elements: [] }, ...(request.images ?? []).map(image => ({ type: "image", url: `data:${image.mime};base64,${image.data}` }))],
           ...(request.effort ? { effort: request.effort } : {}), ...(request.schema ? { outputSchema: request.schema } : {}),
         });
         turn.turnId = begun.turn.id;
@@ -136,6 +184,8 @@ export class CodexAdapter implements Adapter {
     const turn = this.turns.get(params.threadId);
     if (!turn) return;
     if (method === "item/agentMessage/delta") turn.emit({ type: "text", text: params.delta });
+    else if (method === "item/reasoning/summaryTextDelta") turn.emit({ type: "reasoning", text: params.delta });
+    else if (method === "item/reasoning/summaryPartAdded") turn.emit({ type: "reasoning", text: "\n\n" });
     else if (method === "item/started" && TOOL_ITEMS.has(params.item?.type)) {
       if (ALLOWED[turn.profile].has(params.item.type)) turn.emit({ type: "tool", name: params.item.type });
       else this.stopTurn(rpc, params.threadId, turn, violation("codex", params.item.type));
