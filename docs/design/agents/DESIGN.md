@@ -42,5 +42,11 @@ Decisions made while building, open to change:
   when its run ends. On this host the Web home's `auth.json` is a symlink to `~/.codex/auth.json`, so this second
   app-server shares the main Codex login: "one process refreshes the login" no longer holds when both are running,
   and a refresh race like the one between T3 Code and terminal sessions becomes possible.
+- **Effort is judged by the vendor's model list (2026-12-07).** The run schema had a fixed list of levels. It
+  needed an edit for each level a vendor added (`max`, then `ultra`, on one day) and let a level only Codex has
+  reach Claude. The provider now holds no list: a run's effort is checked against what its vendor lists for the
+  model (`Runs.effortFor`; the cases are in the reference). It fails open when the list is missing, so a vendor
+  that cannot list its models still runs. Model lists are kept per vendor, so the check never starts another
+  vendor's CLI.
 
 Research behind this: `reports/Bedrock as the provider of agents.md` and `research_notes/Bedrock agent provider/` (both untracked).

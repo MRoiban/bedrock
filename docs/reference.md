@@ -2000,7 +2000,7 @@ const { text, value, model } = await agents.run({
   prompt, user: ctx.user,          // null from a job
   provider: "codex",               // "codex" (default) | "claude" | "antigravity"
   profile: "text",                 // "text" (default): prompt only. "web": may search the web
-  model, effort,                   // optional; effort is low | medium | high | xhigh | max | ultra, as the model lists
+  model, effort,                   // optional; effort is one of the levels agents.models() lists for the model
   images,                          // optional [{ mime, data }]: base64 PNG, JPEG, WebP or GIF the agent looks at
   schema,                          // optional JSON Schema; the parsed answer is `value`
   timeoutMs: 120_000,              // default 2 min, 1 s – 45 min
@@ -2014,7 +2014,22 @@ summaries, Claude thinking, ACP thought chunks), when the vendor shows any. `age
 `{ codex, claude, antigravity }`, each a list of `{ id, name, description?, efforts, defaultEffort?, images,
 default? }` from the vendor's own client interface (Codex `model/list`, the Agent SDK's `supportedModels()`
 on a session that is never prompted, ACP's session model list), cached ten minutes; a vendor that cannot list
-its models gives an empty list.
+its models gives an empty list and is asked again after a minute.
+
+**Effort.** The provider keeps no list of effort levels: the vendor's model list is the only source, so a level a
+vendor adds works without a provider change. Before a run starts, its `effort` is judged by the list of the run's
+own vendor (no other vendor is asked, and a run without `effort` asks nobody):
+
+| The vendor's list says | What happens |
+| --- | --- |
+| the model lists the level | passed to the vendor |
+| the model lists other levels | 400 `AGENT_EFFORT_UNSUPPORTED`, naming the levels it accepts |
+| the model has no effort setting (`efforts: []`) | the run goes ahead without an effort |
+| the model is not in the list (a full id, a hidden model) | the level must be one the vendor lists for some model |
+| the list is empty, failed, or took over 5 s | passed to the vendor, which decides |
+
+A run that names no model is judged by the vendor's default model. `effort` itself must be a lower-case name of
+at most 32 characters (`INVALID_AGENT_RUN` otherwise).
 
 `agents.status()` returns `{ codex, claude, antigravity }`, each `{ available, reason?, account?, version?,
 limits?, load }`. `agents.use(backend)` replaces the provider with a function for tests and returns an undo
@@ -2027,10 +2042,10 @@ is the caller name in the run log. When `BEDROCK_API_URL` is set (every deployed
 daemon's loopback port with the provider's `Host`, never through the tunnel. Missing secrets throw
 `AGENTS_NOT_CONFIGURED`.
 
-**Wire format.** `POST /v1/runs` takes `{ prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor?, images? }`
+**Wire format.** `POST /v1/runs` takes `{ prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor?, images?, reasoning? }`
 (`actor` is `{ email }` or null; `images` is at most 16 `{ mime, data }` with base64 `data` and no `data:` prefix,
 20 MB each and 50 MB together before encoding). Rejections before the run are an ordinary error envelope (400
-`INVALID_AGENT_RUN`, 403 `AGENT_ACTOR_NOT_OWNER`). Otherwise the response is `application/x-ndjson`: zero or more
+`INVALID_AGENT_RUN`, 400 `AGENT_EFFORT_UNSUPPORTED`, 403 `AGENT_ACTOR_NOT_OWNER`). Otherwise the response is `application/x-ndjson`: zero or more
 `{ type: "text", text }` / `{ type: "tool", name }` / `{ type: "reasoning", text }` lines, then exactly one `{ type: "done", text, value?, model }`
 or `{ type: "error", error: { code, message, hint } }`. Closing the request cancels the run. `GET /v1/status` returns
 the status envelope, `GET /v1/models` the models envelope.
@@ -2039,7 +2054,7 @@ the status envelope, `GET /v1/models` the models envelope.
 waiting for that provider), `AGENT_CANCELLED`, `AGENT_TIMEOUT`, `AGENT_SIGNED_OUT`, `AGENT_RATE_LIMITED`,
 `AGENT_UNAVAILABLE` (CLI missing or not answering), `AGENT_PROFILE_VIOLATION`, `AGENT_PROFILE_UNSUPPORTED`,
 `AGENT_BAD_OUTPUT` (schema answer was not JSON), `AGENT_IMAGES_UNSUPPORTED` (the ACP agent does not accept
-images), `AGENT_MODEL_UNAVAILABLE` (a `chatgpt-web/` model without `AGENTS_CODEX_WEB_HOME`), `AGENT_INTERRUPTED` (runtime or provider stopped mid-run),
+images), `AGENT_MODEL_UNAVAILABLE` (a `chatgpt-web/` model without `AGENTS_CODEX_WEB_HOME`), `AGENT_EFFORT_UNSUPPORTED` (the model does not list that effort), `AGENT_INTERRUPTED` (runtime or provider stopped mid-run),
 `AGENT_FAILED`.
 
 **Provider behaviour.**

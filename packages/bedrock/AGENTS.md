@@ -770,7 +770,8 @@ routes: { "POST /api/rewrite": detached(async (request, _server, ctx) => {
 
 Options: `provider` (`"codex"` default, `"claude"`, `"antigravity"`), `profile` (`"text"` default: the agent sees
 only your prompt; `"web"`: it may also search the web; Antigravity has no `web`), `model`, `effort`
-(`low`–`max`), `schema` (JSON Schema, answer returned parsed as `value`), `timeoutMs` (default 2 minutes, at
+(one of the `efforts` that `agents.models()` lists for the model; any other throws `AGENT_EFFORT_UNSUPPORTED`,
+and a model with no `efforts` runs without one), `schema` (JSON Schema, answer returned parsed as `value`), `timeoutMs` (default 2 minutes, at
 most 45), `images` (up to 16 `{ mime, data }`: base64 PNG/JPEG/WebP/GIF without a `data:` prefix, 20 MB each,
 50 MB in all), `signal`, `onEvent` (`{ type: "text", text }` chunks, `{ type: "tool", name }` and
 `{ type: "reasoning", text }` for the model's visible reasoning). The result is `{ text, value?, model }`.

@@ -176,3 +176,11 @@ test("mcpServers are validated (loopback http or https only) and forwarded", asy
   expect(await code(agents.run({ prompt: "ok", user: owner, mcpServers: { bad: { url: "http://example.com/mcp" } } }))).toBe("INVALID_AGENT_RUN");
   expect(await code(agents.run({ prompt: "ok", user: owner, mcpServers: { "bad name": { url: "http://127.0.0.1:9999/mcp" } } }))).toBe("INVALID_AGENT_RUN");
 });
+
+test("a caller is told when the model does not list the effort it asked for", async () => {
+  expect((await agents.run({ prompt: "x", user: owner, effort: "low" })).text).toBe("codex:text:x");
+  const refused = await agents.run({ prompt: "x", user: owner, effort: "high" }).then(() => null, error => error as { code: string; message: string });
+  expect(refused?.code).toBe("AGENT_EFFORT_UNSUPPORTED");
+  expect(refused?.message).toContain("It accepts: low.");
+  expect((await post({ prompt: "x", effort: "high" })).status).toBe(400);
+});

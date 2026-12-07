@@ -31,13 +31,19 @@ const McpServer = v.object({
     v.check(headers => Object.keys(headers).length <= 16, "At most 16 MCP headers per server."),
   )),
 });
+/** How long a model list is kept, and how soon a vendor whose listing failed is asked again. */
+const MODELS_KEEP_MS = 10 * MINUTE;
+const MODELS_RETRY_MS = MINUTE;
+/** A run waits this long for its vendor's model list before it goes ahead unchecked. */
+const EFFORT_WAIT_MS = 5000;
 
 const Body = v.object({
   provider: v.optional(v.picklist(PROVIDERS), "codex"),
   prompt: v.pipe(v.string(), v.minLength(1), v.maxLength(2_000_000)),
   profile: v.optional(v.picklist(["text", "web"]), "text"),
   model: v.optional(v.pipe(v.string(), v.maxLength(100))),
-  effort: v.optional(v.picklist(["low", "medium", "high", "xhigh", "max", "ultra"])),
+  /** Any level name: which ones a model accepts comes from the vendor's model list (see `effortFor`), not from a list here. */
+  effort: v.optional(v.pipe(v.string(), v.regex(/^[a-z][a-z0-9_-]{0,31}$/, "Effort must be a level name such as low or high."))),
   schema: v.optional(v.record(v.string(), v.unknown())),
   timeoutMs: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1000), v.maxValue(45 * MINUTE)), 2 * MINUTE),
   /** The person whose action started the run, or null for a job. */
@@ -60,10 +66,10 @@ export class Runs {
   private gates: Record<Provider, Gate>;
   private live = new Set<AbortController>();
   private stopping = false;
-  private modelsCache: { at: number; value: Promise<Record<Provider, ModelInfo[]>> } | undefined;
+  private listed: Partial<Record<Provider, { until: number; value: Promise<ModelInfo[]> }>> = {};
   private statusCache?: { at: number; value: Promise<Record<Provider, ProviderStatus & { load: Gate["load"] }>> };
 
-  constructor(private adapters: Record<Provider, Adapter>, caps: Caps, private owner?: string) {
+  constructor(private adapters: Record<Provider, Adapter>, caps: Caps, private owner?: string, private effortWaitMs = EFFORT_WAIT_MS) {
     this.gates = { codex: new Gate(caps.codex), claude: new Gate(caps.claude), antigravity: new Gate(caps.antigravity) };
   }
 
@@ -73,16 +79,19 @@ export class Runs {
       const parsed = v.safeParse(Body, await request.json().catch(() => null));
       if (!parsed.success) throw fail("INVALID_AGENT_RUN", `The run request is not valid: ${parsed.issues[0].message}`, "Send { prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor?, images?, reasoning? }.");
       const { actor, images, mcpServers, ...rest } = parsed.output;
+      this.checkActor(ctx, actor);
+      const { effort: asked, ...plain } = rest;
+      const effort = asked === undefined ? undefined : await this.effortFor(rest.provider, rest.model, asked);
       const run = {
-        ...rest,
+        ...plain,
+        ...(effort ? { effort } : {}),
         ...(images?.length ? { images } : {}),
         ...(mcpServers && Object.keys(mcpServers).length ? { mcpServers } : {}),
       };
-      this.checkActor(ctx, actor);
       return this.stream(run as RunRequest, ctx.token?.name ?? ctx.user?.email ?? "unknown", ctx, request.signal);
     } catch (error) {
       const known = error instanceof BedrockError ? error : fail("AGENT_FAILED", (error as Error).message, "Check `bedrock logs agents`.");
-      const status = known.code === "AGENT_ACTOR_NOT_OWNER" ? 403 : known.code === "INVALID_AGENT_RUN" ? 400 : 500;
+      const status = known.code === "AGENT_ACTOR_NOT_OWNER" ? 403 : known.code === "INVALID_AGENT_RUN" || known.code === "AGENT_EFFORT_UNSUPPORTED" ? 400 : 500;
       return Response.json({ ok: false, error: known.toJSON() }, { status });
     }
   }
@@ -96,18 +105,49 @@ export class Runs {
     return this.statusCache.value;
   }
 
-  /** The models each vendor offers, cached for ten minutes. A vendor that cannot list them offers none. */
-  models() {
-    if (!this.modelsCache || Date.now() - this.modelsCache.at > 10 * MINUTE) {
-      const value = Promise.all(PROVIDERS.map(async name => [name, await this.adapters[name].models().catch(error => {
-        console.error(`[agents] could not list ${name} models`, (error as Error).message);
-        return [] as ModelInfo[];
-      })] as const)).then(entries => Object.fromEntries(entries) as Record<Provider, ModelInfo[]>);
-      this.modelsCache = { at: Date.now(), value };
-      // An empty answer is retried on the next call, not kept for ten minutes.
-      void value.then(found => { if (Object.values(found).every(list => list.length === 0) && this.modelsCache?.value === value) this.modelsCache = undefined; });
-    }
-    return this.modelsCache.value;
+  /** The models each vendor offers, kept for ten minutes. A vendor that cannot list them offers none. */
+  async models() {
+    const lists = await Promise.all(PROVIDERS.map(async name => [name, await this.list(name)] as const));
+    return Object.fromEntries(lists) as Record<Provider, ModelInfo[]>;
+  }
+
+  /**
+   * One vendor's models. Callers at the same moment share one request to the vendor. A vendor whose listing fails
+   * is asked again after a minute, not on every call: listing can mean starting its CLI.
+   */
+  private list(name: Provider): Promise<ModelInfo[]> {
+    const kept = this.listed[name];
+    if (kept && Date.now() < kept.until) return kept.value;
+    const entry = { until: Date.now() + MODELS_KEEP_MS, value: Promise.resolve([] as ModelInfo[]) };
+    entry.value = this.adapters[name].models().catch(error => {
+      console.error(`[agents] could not list ${name} models`, (error as Error).message);
+      entry.until = Date.now() + MODELS_RETRY_MS;
+      return [];
+    });
+    this.listed[name] = entry;
+    return entry.value;
+  }
+
+  /**
+   * The effort to give the vendor, judged by the vendor's own model list:
+   * - the model lists the level: it is passed on;
+   * - the model lists other levels: the run is refused, naming them;
+   * - the model has no effort setting: the run goes ahead without one, as there is nothing to set;
+   * - the list does not name the model (a full id, a hidden model): the level must be one the vendor lists for some model;
+   * - the vendor cannot list its models, or takes too long: the level is passed on and the vendor decides.
+   * A run that names no model is judged by the vendor's default model.
+   */
+  private async effortFor(provider: Provider, named: string | undefined, effort: string): Promise<string | undefined> {
+    let waiting: Timer | undefined;
+    const models = await Promise.race([this.list(provider), new Promise<ModelInfo[]>(resolve => { waiting = setTimeout(() => resolve([]), this.effortWaitMs); })]);
+    clearTimeout(waiting);
+    if (models.length === 0) return effort;
+    const model = models.find(entry => named ? entry.id === named : entry.default);
+    const accepted = model ? model.efforts : [...new Set(models.flatMap(entry => entry.efforts))];
+    if (accepted.includes(effort)) return effort;
+    if (accepted.length === 0) return model ? undefined : effort;
+    const subject = model ? `${model.name} (${model.id})` : `The ${provider} model ${named ?? "used by default"}`;
+    throw fail("AGENT_EFFORT_UNSUPPORTED", `${subject} does not accept the effort "${effort}". It accepts: ${accepted.join(", ")}.`, "Send one of the efforts that agents.models() lists for the model, or leave effort out.");
   }
 
   /** Ends every run in flight (callers get AGENT_INTERRUPTED) and stops the agent processes. */

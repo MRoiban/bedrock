@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { query as sdkQuery, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { query as sdkQuery, type Options, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { agentEnv } from "./proc";
 import { fail, violation, type Adapter, type ModelInfo, type Profile, type ProviderStatus, type RunEvent, type RunRequest, type RunResult } from "./types";
 
@@ -93,7 +93,8 @@ export class ClaudeAdapter implements Adapter {
         persistSession: false, includePartialMessages: true,
         pathToClaudeCodeExecutable: bin,
         ...(request.model ? { model: request.model } : {}),
-        ...(request.effort ? { effort: request.effort as "low" | "medium" | "high" | "xhigh" | "max" } : {}),
+        // Checked against Claude's own model list before the run (Runs.effortFor), so this is a level Claude named.
+        ...(request.effort ? { effort: request.effort as NonNullable<Options["effort"]> } : {}),
         ...(request.reasoning ? { thinking: { type: "adaptive" as const, display: "summarized" as const } } : {}),
         ...(request.schema ? { outputFormat: { type: "json_schema", schema: request.schema } } : {}),
       } });

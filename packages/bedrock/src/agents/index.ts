@@ -11,6 +11,8 @@ export type AgentEvent = { type: "text"; text: string } | { type: "tool"; name: 
 export type AgentImage = { mime: "image/png" | "image/jpeg" | "image/webp" | "image/gif"; data: string };
 /** A pebble-owned Streamable HTTP MCP server attached for the duration of one run (Codex and Claude). */
 export type AgentMcpServer = { url: string; headers?: Record<string, string> };
+/** Common effort levels, for completion. Any level a model lists is valid. */
+export type AgentEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | (string & {});
 export type AgentResult = { text: string; value?: unknown; model: string | null };
 
 export type AgentRun = {
@@ -25,7 +27,12 @@ export type AgentRun = {
   /** "text" (default): the agent sees only the prompt. "web": it may also search the web. */
   profile?: "text" | "web";
   model?: string;
-  effort?: "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+  /**
+   * One of the efforts `agents.models()` lists for the model. Levels differ per model and vendors add new ones, so
+   * any name is allowed here; the provider refuses one the model does not list (`AGENT_EFFORT_UNSUPPORTED`). A
+   * model without an effort setting runs without one.
+   */
+  effort?: AgentEffort;
   /** JSON Schema for the answer; the parsed answer is returned as `value`. Validate it as you would any input. */
   schema?: Record<string, unknown>;
   /** Default 2 minutes, at most 45. */
