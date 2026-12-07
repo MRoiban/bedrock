@@ -17,6 +17,12 @@ const INTERNAL_TOOLS = new Set(["StructuredOutput"]);
 // The preset describes tools this run does not have; without this the model writes out pretend tool calls.
 const NO_TOOLS = "You have no tools in this session: no shell, files or web. Answer directly from the prompt, with only the answer.";
 const WEB_ONLY = "Your only tools in this session are web search and web fetch. Reply with only the answer.";
+const MCP_ONLY = "Your only tools in this session are the configured MCP tools (no shell, files or web). Reply with only the answer.";
+const WEB_AND_MCP = "Your only tools in this session are web search, web fetch, and the configured MCP tools. Reply with only the answer.";
+
+function isAllowedTool(name: string, builtIn: string[], mcpNames: string[]) {
+  return builtIn.includes(name) || mcpNames.some(server => name.startsWith(`mcp__${server}__`));
+}
 
 type Query = typeof sdkQuery;
 
@@ -59,6 +65,16 @@ export class ClaudeAdapter implements Adapter {
 
   async run(request: RunRequest, emit: (event: RunEvent) => void, signal: AbortSignal): Promise<RunResult> {
     const allowed = TOOLS[request.profile];
+    const mcpEntries = Object.entries(request.mcpServers ?? {});
+    const mcpNames = mcpEntries.map(([name]) => name);
+    const mcpServers = Object.fromEntries(mcpEntries.map(([name, server]) => [
+      name,
+      { type: "http" as const, url: server.url, ...(server.headers && Object.keys(server.headers).length ? { headers: server.headers } : {}) },
+    ]));
+    const allowedTools = [...allowed, ...mcpNames.map(name => `mcp__${name}__*`)];
+    const append = allowed.length
+      ? (mcpNames.length ? WEB_AND_MCP : WEB_ONLY)
+      : (mcpNames.length ? MCP_ONLY : NO_TOOLS);
     const abort = new AbortController();
     const cancel = () => abort.abort();
     if (signal.aborted) cancel(); else signal.addEventListener("abort", cancel, { once: true });
@@ -70,10 +86,10 @@ export class ClaudeAdapter implements Adapter {
     try {
       const messages = (this.options.query ?? sdkQuery)({ prompt: claudePrompt(request), options: {
         abortController: abort, cwd, env: agentEnv(),
-        // Same harness identity a person gets in Claude Code; no settings, hooks or MCP servers of theirs.
-        systemPrompt: { type: "preset", preset: "claude_code", append: allowed.length ? WEB_ONLY : NO_TOOLS }, settingSources: [], mcpServers: {}, strictMcpConfig: true,
-        tools: allowed, allowedTools: allowed, permissionMode: "dontAsk",
-        canUseTool: async name => allowed.includes(name) ? { behavior: "allow" } : { behavior: "deny", message: "This run's profile forbids tools." },
+        // Same harness identity a person gets in Claude Code; no personal settings, hooks or MCP servers.
+        systemPrompt: { type: "preset", preset: "claude_code", append }, settingSources: [], mcpServers, strictMcpConfig: true,
+        tools: allowed, allowedTools, permissionMode: "dontAsk",
+        canUseTool: async name => isAllowedTool(name, allowed, mcpNames) ? { behavior: "allow" } : { behavior: "deny", message: "This run's profile forbids tools." },
         persistSession: false, includePartialMessages: true,
         pathToClaudeCodeExecutable: bin,
         ...(request.model ? { model: request.model } : {}),
@@ -91,7 +107,7 @@ export class ClaudeAdapter implements Adapter {
           for (const block of message.message.content) {
             if (block.type !== "tool_use" && block.type !== "server_tool_use") continue;
             if (INTERNAL_TOOLS.has(block.name)) continue;
-            if (allowed.includes(block.name)) emit({ type: "tool", name: block.name });
+            if (isAllowedTool(block.name, allowed, mcpNames)) emit({ type: "tool", name: block.name });
             else { broke = violation("claude", block.name); abort.abort(); }
           }
         } else if (message.type === "result") {

@@ -9,6 +9,8 @@ export type AgentProvider = "codex" | "claude" | "antigravity";
 export type AgentEvent = { type: "text"; text: string } | { type: "tool"; name: string } | { type: "reasoning"; text: string };
 /** A picture for the agent: base64 bytes without a `data:` prefix. */
 export type AgentImage = { mime: "image/png" | "image/jpeg" | "image/webp" | "image/gif"; data: string };
+/** A pebble-owned Streamable HTTP MCP server attached for the duration of one run (Codex and Claude). */
+export type AgentMcpServer = { url: string; headers?: Record<string, string> };
 export type AgentResult = { text: string; value?: unknown; model: string | null };
 
 export type AgentRun = {
@@ -40,6 +42,11 @@ export type AgentRun = {
    * `reasoning` events. Off by default: it costs a little time and tokens.
    */
   reasoning?: boolean;
+  /**
+   * Optional HTTP MCP servers scoped to this single run (e.g. tools owned by the calling pebble).
+   * Loopback `http://` or `https://` URLs only; ignored on `chatgpt-web/*` models.
+   */
+  mcpServers?: Record<string, AgentMcpServer>;
   /** Text chunks, tools the agent used, and its visible reasoning when `reasoning` is on. */
   onEvent?: (event: AgentEvent) => void;
 };

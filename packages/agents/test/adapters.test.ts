@@ -63,6 +63,36 @@ test("codex: thread config turns off every tool feature and the login's own MCP 
   expect(Object.values(text.features).every(value => value === false)).toBe(true);
   expect(text.mcp_servers).toEqual({ personal: { enabled: false } });
   expect(threadConfig("web", []).web_search).toBe("live");
+  const withMcp = threadConfig("text", ["personal"], { einstein: { url: "http://127.0.0.1:4321/mcp", headers: { Authorization: "Bearer tok" } } });
+  expect(withMcp.mcp_servers).toEqual({
+    personal: { enabled: false },
+    einstein: { url: "http://127.0.0.1:4321/mcp", http_headers: { Authorization: "Bearer tok" }, enabled: true },
+  });
+});
+
+test("claude: forwards per-run HTTP mcpServers and only allows tools from those servers", async () => {
+  let seen: any;
+  const messages = (list: object[]) => ((input: any) => { seen = input.options; return (async function* () { yield* list; })(); }) as any;
+  const adapter = new ClaudeAdapter({ bin: "/bin/true", query: messages([
+    { type: "assistant", message: { content: [{ type: "tool_use", name: "mcp__einstein__html_render" }] } },
+    { type: "result", subtype: "success", is_error: false, result: "done" },
+  ]) });
+  const res = await run(adapter, "claude", {
+    mcpServers: { einstein: { url: "http://127.0.0.1:4321/mcp", headers: { Authorization: "Bearer tok" } } },
+  });
+  expect(res.result?.text).toBe("done");
+  expect(res.events).toEqual([{ type: "tool", name: "mcp__einstein__html_render" }]);
+  expect(seen.mcpServers).toEqual({ einstein: { type: "http", url: "http://127.0.0.1:4321/mcp", headers: { Authorization: "Bearer tok" } } });
+  expect(seen.allowedTools).toEqual(["mcp__einstein__*"]);
+  expect(await seen.canUseTool("mcp__einstein__html_preview")).toMatchObject({ behavior: "allow" });
+  expect(await seen.canUseTool("mcp__other__tool")).toMatchObject({ behavior: "deny" });
+  expect(await seen.canUseTool("Bash")).toMatchObject({ behavior: "deny" });
+
+  const foreign = new ClaudeAdapter({ bin: "/bin/true", query: messages([
+    { type: "assistant", message: { content: [{ type: "tool_use", name: "mcp__other__tool" }] } },
+    { type: "result", subtype: "success", is_error: false, result: "nope" },
+  ]) });
+  expect((await run(foreign, "claude", { mcpServers: { einstein: { url: "http://127.0.0.1:4321/mcp" } } })).error?.code).toBe("AGENT_PROFILE_VIOLATION");
 });
 
 test("acp: answers, schema answers, sign-in and the limits of the text profile", async () => {

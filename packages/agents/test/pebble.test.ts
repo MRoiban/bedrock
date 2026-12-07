@@ -169,3 +169,10 @@ test("callers can list each provider's models", async () => {
   expect(Object.keys(models).sort()).toEqual(["antigravity", "claude", "codex"]);
   expect(models.codex).toEqual([{ id: "m", name: "M", efforts: ["low"], images: true, default: true }]);
 });
+
+test("mcpServers are validated (loopback http or https only) and forwarded", async () => {
+  expect((await agents.run({ prompt: "ok", user: owner, mcpServers: { einstein: { url: "http://127.0.0.1:9999/mcp", headers: { Authorization: "Bearer x" } } } })).text).toBe("codex:text:ok");
+  expect((await agents.run({ prompt: "ok", user: owner, mcpServers: { remote: { url: "https://mcp.example.test/mcp" } } })).text).toBe("codex:text:ok");
+  expect(await code(agents.run({ prompt: "ok", user: owner, mcpServers: { bad: { url: "http://example.com/mcp" } } }))).toBe("INVALID_AGENT_RUN");
+  expect(await code(agents.run({ prompt: "ok", user: owner, mcpServers: { "bad name": { url: "http://127.0.0.1:9999/mcp" } } }))).toBe("INVALID_AGENT_RUN");
+});

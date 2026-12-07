@@ -12,6 +12,25 @@ const KEEP_MS = 30 * 24 * 60 * MINUTE;
 const IMAGE_CHARS = Math.ceil(20_000_000 / 3) * 4;
 const IMAGES_CHARS = Math.ceil(50_000_000 / 3) * 4;
 const MAX_IMAGES = 16;
+const MAX_MCP_SERVERS = 4;
+const MCP_NAME = /^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+
+function isAllowedMcpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "https:") return true;
+    return parsed.protocol === "http:" && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch { return false; }
+}
+
+const McpServer = v.object({
+  url: v.pipe(v.string(), v.maxLength(2048), v.check(isAllowedMcpUrl, "MCP server URL must use https:// or loopback http://.")),
+  headers: v.optional(v.pipe(
+    v.record(v.pipe(v.string(), v.minLength(1), v.maxLength(128)), v.pipe(v.string(), v.maxLength(4096))),
+    v.check(headers => Object.keys(headers).length <= 16, "At most 16 MCP headers per server."),
+  )),
+});
 
 const Body = v.object({
   provider: v.optional(v.picklist(PROVIDERS), "codex"),
@@ -28,6 +47,10 @@ const Body = v.object({
     v.array(v.object({ mime: v.picklist(IMAGE_MIMES), data: v.pipe(v.string(), v.minLength(1), v.maxLength(IMAGE_CHARS), v.regex(/^[A-Za-z0-9+/]+={0,2}$/, "Image data must be base64 without a data: prefix.")) })),
     v.maxLength(MAX_IMAGES, `A run takes at most ${MAX_IMAGES} images.`),
     v.check(images => images.reduce((sum, image) => sum + image.data.length, 0) <= IMAGES_CHARS, "The images of one run may total at most 50 MB."),
+  )),
+  mcpServers: v.optional(v.pipe(
+    v.record(v.pipe(v.string(), v.regex(MCP_NAME, "MCP server name must be alphanumeric, hyphen or underscore.")), McpServer),
+    v.check(servers => Object.keys(servers).length <= MAX_MCP_SERVERS, `At most ${MAX_MCP_SERVERS} MCP servers per run.`),
   )),
 });
 
@@ -49,8 +72,12 @@ export class Runs {
     try {
       const parsed = v.safeParse(Body, await request.json().catch(() => null));
       if (!parsed.success) throw fail("INVALID_AGENT_RUN", `The run request is not valid: ${parsed.issues[0].message}`, "Send { prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor?, images?, reasoning? }.");
-      const { actor, images, ...rest } = parsed.output;
-      const run = images?.length ? { ...rest, images } : rest;
+      const { actor, images, mcpServers, ...rest } = parsed.output;
+      const run = {
+        ...rest,
+        ...(images?.length ? { images } : {}),
+        ...(mcpServers && Object.keys(mcpServers).length ? { mcpServers } : {}),
+      };
       this.checkActor(ctx, actor);
       return this.stream(run as RunRequest, ctx.token?.name ?? ctx.user?.email ?? "unknown", ctx, request.signal);
     } catch (error) {

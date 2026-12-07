@@ -18,7 +18,11 @@ export type RunRequest = {
   reasoning?: boolean;
   /** Pictures the agent looks at along with the prompt, in order. */
   images?: RunImage[];
+  /** Pebble-owned Streamable HTTP MCP servers scoped to this single run. */
+  mcpServers?: Record<string, RunMcpServer>;
 };
+
+export type RunMcpServer = { url: string; headers?: Record<string, string> };
 
 /** One picture for a run: base64 bytes (no data: prefix) and their type. */
 export type RunImage = { mime: ImageMime; data: string };

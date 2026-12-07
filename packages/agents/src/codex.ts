@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentEnv } from "./proc";
 import { RpcChild } from "./rpc";
-import { fail, parseAnswer, violation, type Adapter, type ModelInfo, type Profile, type ProviderStatus, type RunEvent, type RunRequest, type RunResult } from "./types";
+import { fail, parseAnswer, violation, type Adapter, type ModelInfo, type Profile, type ProviderStatus, type RunEvent, type RunMcpServer, type RunRequest, type RunResult } from "./types";
 
 /**
  * Codex through its app-server, the interface OpenAI gives clients that embed Codex. One process serves every
@@ -25,14 +25,22 @@ const ALLOWED: Record<Profile, Set<string>> = { text: new Set(), web: new Set(["
 const RECYCLE_AFTER_THREADS = 200;
 const IDLE_STOP_MS = 10 * 60_000;
 
-type Turn = { emit(event: RunEvent): void; profile: Profile; text: string; error?: Error; turnId?: string; finish(error?: Error): void };
+type Turn = { emit(event: RunEvent): void; profile: Profile; mcpServers: Set<string>; text: string; error?: Error; turnId?: string; finish(error?: Error): void };
 
-export function threadConfig(profile: Profile, mcpServers: string[]) {
+export function threadConfig(profile: Profile, personalMcpServers: string[], runMcpServers?: Record<string, RunMcpServer>) {
+  const mcp_servers: Record<string, unknown> = Object.fromEntries(personalMcpServers.map(name => [name, { enabled: false }]));
+  for (const [name, server] of Object.entries(runMcpServers ?? {})) {
+    mcp_servers[name] = {
+      url: server.url,
+      ...(server.headers && Object.keys(server.headers).length ? { http_headers: server.headers } : {}),
+      enabled: true,
+    };
+  }
   return {
     web_search: profile === "web" ? "live" : "disabled",
     features: Object.fromEntries(DISABLED_FEATURES.map(name => [name, false])),
-    // The login's own MCP servers belong to the person, not to pebble runs.
-    mcp_servers: Object.fromEntries(mcpServers.map(name => [name, { enabled: false }])),
+    // The login's own MCP servers belong to the person, not to pebble runs; only caller-supplied HTTP servers run.
+    mcp_servers,
   };
 }
 
@@ -62,7 +70,9 @@ export class CodexRoutes implements Adapter {
   run(request: RunRequest, emit: (event: RunEvent) => void, signal: AbortSignal) {
     if (!request.model?.startsWith(WEB_PREFIX)) return this.main.run(request, emit, signal);
     if (!this.web) throw fail("AGENT_MODEL_UNAVAILABLE", "ChatGPT Web models are not set up on this provider.", "Set AGENTS_CODEX_WEB_HOME to the Codex home that codex-chatgpt-web manages, then restart agents.");
-    return this.web.run(request, emit, signal);
+    // ChatGPT Web models execute on the ChatGPT website and cannot call local HTTP MCP servers.
+    const { mcpServers: _ignored, ...rest } = request;
+    return this.web.run(rest, emit, signal);
   }
   async stop() { await Promise.all([this.main.stop(), this.web?.stop()]); }
 }
@@ -117,13 +127,14 @@ export class CodexAdapter implements Adapter {
     let threadId: string | undefined;
     try {
       const started = await rpc.call<{ thread: { id: string }; model?: string }>("thread/start", {
-        cwd, ephemeral: !this.options.keepThreads, approvalPolicy: "never", sandbox: "read-only", config: threadConfig(request.profile, mcpServers),
+        cwd, ephemeral: !this.options.keepThreads, approvalPolicy: "never", sandbox: "read-only", config: threadConfig(request.profile, mcpServers, request.mcpServers),
         ...(request.model ? { model: request.model } : {}),
       });
       threadId = started.thread.id;
       this.threads++;
+      const allowedMcp = new Set(Object.keys(request.mcpServers ?? {}));
       const done = new Promise<void>((resolve, reject) => {
-        this.turns.set(threadId!, { emit, profile: request.profile, text: "", finish: error => error ? reject(error) : resolve() });
+        this.turns.set(threadId!, { emit, profile: request.profile, mcpServers: allowedMcp, text: "", finish: error => error ? reject(error) : resolve() });
       });
       done.catch(() => {}); // awaited below; this only keeps an early failure from counting as unhandled
       const turn = this.turns.get(threadId)!;
@@ -191,8 +202,13 @@ export class CodexAdapter implements Adapter {
     else if (method === "item/reasoning/summaryTextDelta") turn.emit({ type: "reasoning", text: params.delta });
     else if (method === "item/reasoning/summaryPartAdded") turn.emit({ type: "reasoning", text: "\n\n" });
     else if (method === "item/started" && TOOL_ITEMS.has(params.item?.type)) {
-      if (ALLOWED[turn.profile].has(params.item.type)) turn.emit({ type: "tool", name: params.item.type });
-      else this.stopTurn(rpc, params.threadId, turn, violation("codex", params.item.type));
+      if (params.item.type === "mcpToolCall" && typeof params.item.server === "string" && turn.mcpServers.has(params.item.server)) {
+        turn.emit({ type: "tool", name: `${params.item.server}:${params.item.tool ?? "mcp"}` });
+      } else if (ALLOWED[turn.profile].has(params.item.type)) {
+        turn.emit({ type: "tool", name: params.item.type });
+      } else {
+        this.stopTurn(rpc, params.threadId, turn, violation("codex", params.item.type));
+      }
     } else if (method === "item/completed" && params.item?.type === "agentMessage") turn.text = params.item.text ?? turn.text;
     else if (method === "error" && params.willRetry === false) turn.error ??= turnError(params.error?.codexErrorInfo, params.error?.message ?? "unknown error");
     else if (method === "turn/completed") {
