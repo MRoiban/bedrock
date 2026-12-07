@@ -38,6 +38,9 @@ Decisions made while building, open to change:
 - **ChatGPT Web models (2026-12-07).** `chatgpt-web/...` models run in a second Codex app-server on the home
   that codex-chatgpt-web manages (`AGENTS_CODEX_WEB_HOME`). That runtime keeps its threads, because the bridge
   checks each turn against Codex's stored record of it; measured 2026-12-07, an ephemeral thread is refused with
-  "missing network access in trusted Codex environment context".
+  "missing network access in trusted Codex environment context". Each kept thread is deleted (`thread/delete`)
+  when its run ends. On this host the Web home's `auth.json` is a symlink to `~/.codex/auth.json`, so this second
+  app-server shares the main Codex login: "one process refreshes the login" no longer holds when both are running,
+  and a refresh race like the one between T3 Code and terminal sessions becomes possible.
 
 Research behind this: `reports/Bedrock as the provider of agents.md` and `research_notes/Bedrock agent provider/` (both untracked).

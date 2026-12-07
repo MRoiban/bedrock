@@ -2063,8 +2063,8 @@ images), `AGENT_MODEL_UNAVAILABLE` (a `chatgpt-web/` model without `AGENTS_CODEX
 - ChatGPT Web models: with `AGENTS_CODEX_WEB_HOME` set to the Codex home that
   [codex-chatgpt-web](https://github.com/MRoiban/codex-chatgpt-web) manages, models named `chatgpt-web/...` run
   in a second Codex app-server on that home, and `models()` lists them under `codex`. That home keeps its
-  threads (not ephemeral): the bridge reads each turn's sandbox from Codex's own record and refuses turns it
-  cannot find. Every other model runs in the usual home, so callers that never name a Web model are unaffected.
+  threads (not ephemeral) while they run: the bridge reads each turn's sandbox from Codex's own record and refuses
+  turns it cannot find. Each is deleted (`thread/delete`) when its run ends. Every other model runs in the usual home, so callers that never name a Web model are unaffected.
 - Each run works in an empty temporary directory and gets the pebble's environment without `AGENTS_*` and `BEDROCK_*`.
 - Limits per provider: Codex 4, Claude 2, Antigravity 2 runs at once (`AGENTS_CODEX_RUNS`, `AGENTS_CLAUDE_RUNS`,
   `AGENTS_ANTIGRAVITY_RUNS`, 1–16), 16 waiting. Runs with `timeoutMs` over 3 minutes may not take the last slot.

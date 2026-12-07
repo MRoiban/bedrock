@@ -14,6 +14,8 @@ export type RunRequest = {
   /** JSON Schema for the answer. The caller still validates the parsed value. */
   schema?: Record<string, unknown>;
   timeoutMs: number;
+  /** Ask the vendor to show its reasoning (Codex summaries, Claude summarized thinking) as `reasoning` events. */
+  reasoning?: boolean;
   /** Pictures the agent looks at along with the prompt, in order. */
   images?: RunImage[];
 };

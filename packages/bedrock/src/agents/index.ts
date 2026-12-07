@@ -35,7 +35,12 @@ export type AgentRun = {
    * refuses them when its CLI does not accept images (`AGENT_IMAGES_UNSUPPORTED`).
    */
   images?: AgentImage[];
-  /** Text chunks, tools the agent used, and its visible reasoning (a summary on most vendors). */
+  /**
+   * Ask for the model's visible reasoning (Codex reasoning summaries, Claude summarized thinking), delivered as
+   * `reasoning` events. Off by default: it costs a little time and tokens.
+   */
+  reasoning?: boolean;
+  /** Text chunks, tools the agent used, and its visible reasoning when `reasoning` is on. */
   onEvent?: (event: AgentEvent) => void;
 };
 

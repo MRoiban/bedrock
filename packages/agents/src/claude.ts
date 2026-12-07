@@ -78,6 +78,7 @@ export class ClaudeAdapter implements Adapter {
         pathToClaudeCodeExecutable: bin,
         ...(request.model ? { model: request.model } : {}),
         ...(request.effort ? { effort: request.effort as "low" | "medium" | "high" | "xhigh" | "max" } : {}),
+        ...(request.reasoning ? { thinking: { type: "adaptive" as const, display: "summarized" as const } } : {}),
         ...(request.schema ? { outputFormat: { type: "json_schema", schema: request.schema } } : {}),
       } });
       for await (const message of messages) {

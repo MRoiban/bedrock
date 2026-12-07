@@ -75,7 +75,8 @@ export class CodexAdapter implements Adapter {
 
   /**
    * `keepThreads` stores each thread in the Codex home instead of keeping it in memory. The ChatGPT Web bridge
-   * (codex-chatgpt-web) reads a turn's sandbox from that record and refuses turns it cannot find.
+   * (codex-chatgpt-web) reads a turn's sandbox from that record and refuses turns it cannot find. The thread is
+   * deleted when its run ends.
    */
   constructor(private options: { bin?: string; home?: string; extraArgs?: string[]; version: string; keepThreads?: boolean }) {}
 
@@ -132,6 +133,7 @@ export class CodexAdapter implements Adapter {
         const begun = await rpc.call<{ turn: { id: string } }>("turn/start", {
           threadId, input: [{ type: "text", text: request.prompt, text_elements: [] }, ...(request.images ?? []).map(image => ({ type: "image", url: `data:${image.mime};base64,${image.data}` }))],
           ...(request.effort ? { effort: request.effort } : {}), ...(request.schema ? { outputSchema: request.schema } : {}),
+          ...(request.reasoning ? { summary: "auto" } : {}),
         });
         turn.turnId = begun.turn.id;
         // A stop that arrived before the turn had an id could not interrupt it then.
@@ -142,6 +144,8 @@ export class CodexAdapter implements Adapter {
       return { text: turn.text, model: started.model ?? request.model ?? null, ...(request.schema ? { value: parseAnswer(turn.text) } : {}) };
     } finally {
       if (threadId) this.turns.delete(threadId);
+      // A kept thread was only needed while its turn ran (the bridge checks it then); it must not pile up with its pictures.
+      if (threadId && this.options.keepThreads) await rpc.call("thread/delete", { threadId }, 10_000).catch(() => {});
       await rm(cwd, { recursive: true, force: true }).catch(() => {});
       this.settle();
     }

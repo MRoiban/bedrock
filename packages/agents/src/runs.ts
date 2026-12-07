@@ -23,6 +23,7 @@ const Body = v.object({
   timeoutMs: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1000), v.maxValue(45 * MINUTE)), 2 * MINUTE),
   /** The person whose action started the run, or null for a job. */
   actor: v.optional(v.nullable(v.object({ email: v.string() })), null),
+  reasoning: v.optional(v.boolean()),
   images: v.optional(v.pipe(
     v.array(v.object({ mime: v.picklist(IMAGE_MIMES), data: v.pipe(v.string(), v.minLength(1), v.maxLength(IMAGE_CHARS), v.regex(/^[A-Za-z0-9+/]+={0,2}$/, "Image data must be base64 without a data: prefix.")) })),
     v.maxLength(MAX_IMAGES, `A run takes at most ${MAX_IMAGES} images.`),
@@ -47,7 +48,7 @@ export class Runs {
   async handle(request: Request, ctx: DetachedContext): Promise<Response> {
     try {
       const parsed = v.safeParse(Body, await request.json().catch(() => null));
-      if (!parsed.success) throw fail("INVALID_AGENT_RUN", `The run request is not valid: ${parsed.issues[0].message}`, "Send { prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor?, images? }.");
+      if (!parsed.success) throw fail("INVALID_AGENT_RUN", `The run request is not valid: ${parsed.issues[0].message}`, "Send { prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor?, images?, reasoning? }.");
       const { actor, images, ...rest } = parsed.output;
       const run = images?.length ? { ...rest, images } : rest;
       this.checkActor(ctx, actor);

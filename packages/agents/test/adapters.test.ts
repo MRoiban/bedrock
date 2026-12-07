@@ -122,9 +122,10 @@ const JPEG = { mime: "image/jpeg" as const, data: "/9j/4AAQ" };
 test("images reach every vendor in its own shape, and reasoning streams as its own event", async () => {
   const codex = fakeCodex();
   try {
-    const seen = await run(codex, "codex", { prompt: "PICTURE", images: [PNG, JPEG] });
+    const seen = await run(codex, "codex", { prompt: "PICTURE", images: [PNG, JPEG], reasoning: true });
     expect(seen.result?.text).toBe("data:image/png;base64|data:image/jpeg;base64");
-    expect(seen.events).toContainEqual({ type: "reasoning", text: "looking" });
+    expect(seen.events).toContainEqual({ type: "reasoning", text: "looking:auto" });
+    expect((await run(codex, "codex", { prompt: "PICTURE" })).events).toContainEqual({ type: "reasoning", text: "looking:none" });
   } finally { await codex.stop(); }
 
   expect((await run(acp(), "antigravity", { prompt: "PICTURE", images: [PNG, JPEG] })).result?.text).toBe("image:image/png|image:image/jpeg");
@@ -133,7 +134,8 @@ test("images reach every vendor in its own shape, and reasoning streams as its o
   } finally { delete process.env.FAKE_NO_IMAGES; }
 
   let prompt: any;
-  const claude = new ClaudeAdapter({ bin: "/bin/true", query: ((input: any) => { prompt = input.prompt; return (async function* () {
+  let options: any;
+  const claude = new ClaudeAdapter({ bin: "/bin/true", query: ((input: any) => { prompt = input.prompt; options = input.options; return (async function* () {
     yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "hmm" } } };
     yield { type: "result", subtype: "success", is_error: false, result: "a cat" };
   })(); }) as any });
@@ -147,8 +149,10 @@ test("images reach every vendor in its own shape, and reasoning streams as its o
     { type: "image", source: { type: "base64", media_type: "image/png", data: PNG.data } },
     { type: "text", text: "what is this?" },
   ]);
-  await run(claude, "claude", { prompt: "plain" });
+  expect(options.thinking).toBeUndefined();
+  await run(claude, "claude", { prompt: "plain", reasoning: true });
   expect(prompt).toBe("plain");
+  expect(options.thinking).toEqual({ type: "adaptive", display: "summarized" });
 }, 30_000);
 
 test("codex lists visible models, and chatgpt-web models run in the Web home, which keeps its threads", async () => {
@@ -161,8 +165,10 @@ test("codex lists visible models, and chatgpt-web models run in the Web home, wh
       { id: "gpt-test", name: "Test", efforts: ["low", "high"], defaultEffort: "low", images: true, default: true },
       { id: "chatgpt-web/sol", name: "Test", efforts: ["low", "high"], defaultEffort: "low", images: true, default: false },
     ]);
-    expect((await run(routes, "codex", { prompt: "WHERE" })).result?.text).toBe("main:ephemeral=true");
-    expect((await run(routes, "codex", { prompt: "WHERE", model: "chatgpt-web/sol" })).result?.text).toBe("web:ephemeral=false");
+    expect((await run(routes, "codex", { prompt: "WHERE" })).result?.text).toBe("main:ephemeral=true:deleted=0");
+    expect((await run(routes, "codex", { prompt: "WHERE", model: "chatgpt-web/sol" })).result?.text).toBe("web:ephemeral=false:deleted=0");
+    // The kept thread is deleted after its run: the next run sees one deletion.
+    expect((await run(routes, "codex", { prompt: "WHERE", model: "chatgpt-web/sol" })).result?.text).toBe("web:ephemeral=false:deleted=1");
     expect((await run(new CodexRoutes(fakeCodex()), "codex", { prompt: "WHERE", model: "chatgpt-web/sol" })).error?.code).toBe("AGENT_MODEL_UNAVAILABLE");
   } finally { await routes.stop(); }
 }, 30_000);
