@@ -23,7 +23,7 @@ export type AgentRun = {
   /** "text" (default): the agent sees only the prompt. "web": it may also search the web. */
   profile?: "text" | "web";
   model?: string;
-  effort?: "low" | "medium" | "high" | "xhigh" | "max";
+  effort?: "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
   /** JSON Schema for the answer; the parsed answer is returned as `value`. Validate it as you would any input. */
   schema?: Record<string, unknown>;
   /** Default 2 minutes, at most 45. */

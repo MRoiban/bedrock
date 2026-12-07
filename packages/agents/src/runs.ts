@@ -18,7 +18,7 @@ const Body = v.object({
   prompt: v.pipe(v.string(), v.minLength(1), v.maxLength(2_000_000)),
   profile: v.optional(v.picklist(["text", "web"]), "text"),
   model: v.optional(v.pipe(v.string(), v.maxLength(100))),
-  effort: v.optional(v.picklist(["low", "medium", "high", "xhigh", "max"])),
+  effort: v.optional(v.picklist(["low", "medium", "high", "xhigh", "max", "ultra"])),
   schema: v.optional(v.record(v.string(), v.unknown())),
   timeoutMs: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1000), v.maxValue(45 * MINUTE)), 2 * MINUTE),
   /** The person whose action started the run, or null for a job. */

@@ -2000,7 +2000,7 @@ const { text, value, model } = await agents.run({
   prompt, user: ctx.user,          // null from a job
   provider: "codex",               // "codex" (default) | "claude" | "antigravity"
   profile: "text",                 // "text" (default): prompt only. "web": may search the web
-  model, effort,                   // optional; effort is low | medium | high | xhigh | max
+  model, effort,                   // optional; effort is low | medium | high | xhigh | max | ultra, as the model lists
   images,                          // optional [{ mime, data }]: base64 PNG, JPEG, WebP or GIF the agent looks at
   schema,                          // optional JSON Schema; the parsed answer is `value`
   timeoutMs: 120_000,              // default 2 min, 1 s – 45 min
