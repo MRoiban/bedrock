@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentEnv } from "./proc";
 import { RpcChild } from "./rpc";
-import { fail, parseAnswer, violation, type Adapter, type ModelInfo, type Profile, type ProviderStatus, type RunEvent, type RunMcpServer, type RunRequest, type RunResult } from "./types";
+import { stat } from "node:fs/promises";
+import { cleanSources, codexWebInput, commandInput, failureSummary, fileInput, mcpInput } from "./tool-events";
+import { fail, parseAnswer, violation, type Adapter, type ModelInfo, type PlanStep, type Profile, type ProviderStatus, type RunEvent, type RunMcpServer, type RunRequest, type RunResult, type ToolInput } from "./types";
 
 /**
  * Codex through its app-server, the interface OpenAI gives clients that embed Codex. One process serves every
@@ -19,15 +21,30 @@ export const DISABLED_FEATURES = [
 ];
 /** Item types that mean the model used a tool. A `text` run that produces one is stopped. */
 const TOOL_ITEMS = new Set(["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall", "subAgentActivity", "webSearch", "imageView", "imageGeneration", "sleep"]);
-const ALLOWED: Record<Profile, Set<string>> = { text: new Set(), web: new Set(["webSearch"]) };
+const ALLOWED: Record<Profile, Set<string>> = { text: new Set(), web: new Set(["webSearch"]), agent: TOOL_ITEMS };
+/**
+ * The agent profile keeps Codex's own harness (shell, file edits, helpers, plan, image viewing) and turns off what
+ * reaches past the run: image generation (not asked for), the login's apps, plugins and skills, desktop browser and
+ * computer use, hooks, goals, and sleeping (a chat run has nothing to wait for).
+ */
+export const AGENT_DISABLED_FEATURES = [
+  "image_generation", "apps", "plugins", "remote_plugin", "plugin_sharing", "browser_use", "browser_use_external", "in_app_browser",
+  "computer_use", "skill_search", "skill_mcp_dependency_install", "hooks", "tool_suggest", "goals", "sleep_tool",
+];
 
 // The app-server keeps about 0.6 MB per finished thread (measured 2026-12-05), so it is replaced now and then.
 const RECYCLE_AFTER_THREADS = 200;
 const IDLE_STOP_MS = 10 * 60_000;
 
-type Turn = { emit(event: RunEvent): void; profile: Profile; mcpServers: Set<string>; text: string; error?: Error; turnId?: string; finish(error?: Error): void };
+type Turn = {
+  emit(event: RunEvent): void; profile: Profile; mcpServers: Set<string>; text: string; error?: Error; turnId?: string; finish(error?: Error): void;
+  /** Tool items this run may use, by item id, with when they started: only these get a `tool_done`. */
+  tools: Map<string, number>;
+  /** Messages Codex marked as commentary (on its way to the answer), by item id; the last one's text is kept apart. */
+  commentary: Set<string>; lastCommentary: string;
+};
 
-export function threadConfig(profile: Profile, personalMcpServers: string[], runMcpServers?: Record<string, RunMcpServer>) {
+export function threadConfig(profile: Profile, personalMcpServers: string[], runMcpServers?: Record<string, RunMcpServer>, web = false) {
   const mcp_servers: Record<string, unknown> = Object.fromEntries(personalMcpServers.map(name => [name, { enabled: false }]));
   for (const [name, server] of Object.entries(runMcpServers ?? {})) {
     mcp_servers[name] = {
@@ -37,11 +54,19 @@ export function threadConfig(profile: Profile, personalMcpServers: string[], run
     };
   }
   return {
-    web_search: profile === "web" ? "live" : "disabled",
-    features: Object.fromEntries(DISABLED_FEATURES.map(name => [name, false])),
+    web_search: profile === "web" || (profile === "agent" && web) ? "live" : "disabled",
+    features: Object.fromEntries((profile === "agent" ? AGENT_DISABLED_FEATURES : DISABLED_FEATURES).map(name => [name, false])),
     // The login's own MCP servers belong to the person, not to pebble runs; only caller-supplied HTTP servers run.
     mcp_servers,
+    ...(profile === "agent" ? { "tools.update_plan.enabled": true } : {}),
   };
+}
+
+/** `/bin/bash -lc "python …"` → `python …`: the command the model wrote, not the wrapper Codex runs it in. */
+export function unwrapCommand(command: unknown) {
+  if (typeof command !== "string") return command;
+  const wrapped = /^\/bin\/(?:ba|z)?sh -l?c (['"])([\s\S]*)\1$/.exec(command.trim());
+  return wrapped ? wrapped[2]!.replace(/\\(["\\$`])/g, "$1") : command;
 }
 
 function turnError(info: unknown, message: string) {
@@ -123,18 +148,26 @@ export class CodexAdapter implements Adapter {
   async run(request: RunRequest, emit: (event: RunEvent) => void, signal: AbortSignal): Promise<RunResult> {
     const { rpc, mcpServers } = await this.start();
     clearTimeout(this.idle);
-    const cwd = await mkdtemp(join(tmpdir(), "bedrock-agent-"));
+    const agent = request.profile === "agent";
+    const cwd = agent ? await workspace(request.workspace) : await mkdtemp(join(tmpdir(), "bedrock-agent-"));
     let threadId: string | undefined;
     try {
-      const started = await rpc.call<{ thread: { id: string }; model?: string }>("thread/start", {
-        cwd, ephemeral: !this.options.keepThreads, approvalPolicy: "never", sandbox: "read-only", config: threadConfig(request.profile, mcpServers, request.mcpServers),
-        ...(request.model ? { model: request.model } : {}),
-      });
+      const config = threadConfig(request.profile, mcpServers, request.mcpServers, request.web);
+      // An agent run continues a session by forking it, so the session it came from stays as it was.
+      const started = agent && request.session
+        ? await rpc.call<{ thread: { id: string }; model?: string }>("thread/fork", {
+          threadId: request.session, cwd, ephemeral: false, approvalPolicy: "never", sandbox: "danger-full-access", config, ...(request.model ? { model: request.model } : {}),
+        }).catch(error => { throw /not found|no such|unknown|missing|does not exist/i.test((error as Error).message) ? sessionGone() : error; })
+        : await rpc.call<{ thread: { id: string }; model?: string }>("thread/start", {
+          cwd, ephemeral: agent ? false : !this.options.keepThreads, approvalPolicy: "never", sandbox: agent ? "danger-full-access" : "read-only", config,
+          ...(request.model ? { model: request.model } : {}),
+        });
       threadId = started.thread.id;
+      if (agent) emit({ type: "session", id: threadId });
       this.threads++;
       const allowedMcp = new Set(Object.keys(request.mcpServers ?? {}));
       const done = new Promise<void>((resolve, reject) => {
-        this.turns.set(threadId!, { emit, profile: request.profile, mcpServers: allowedMcp, text: "", finish: error => error ? reject(error) : resolve() });
+        this.turns.set(threadId!, { emit, profile: request.profile, mcpServers: allowedMcp, text: "", tools: new Map(), commentary: new Set(), lastCommentary: "", finish: error => error ? reject(error) : resolve() });
       });
       done.catch(() => {}); // awaited below; this only keeps an early failure from counting as unhandled
       const turn = this.turns.get(threadId)!;
@@ -151,13 +184,16 @@ export class CodexAdapter implements Adapter {
         if (turn.error || signal.aborted) rpc.call("turn/interrupt", { threadId, turnId: turn.turnId }).catch(() => {});
         await done;
       } finally { signal.removeEventListener("abort", interrupt); }
-      if (!turn.text.trim()) throw fail("AGENT_FAILED", "Codex returned an empty answer.", "Retry the run.");
-      return { text: turn.text, model: started.model ?? request.model ?? null, ...(request.schema ? { value: parseAnswer(turn.text) } : {}) };
+      // A turn that only ever commented (no final message) still answered with that.
+      const text = turn.text.trim() ? turn.text : turn.lastCommentary;
+      if (!text.trim()) throw fail("AGENT_FAILED", "Codex returned an empty answer.", "Retry the run.");
+      return { text, model: started.model ?? request.model ?? null, ...(request.schema ? { value: parseAnswer(text) } : {}), ...(agent ? { session: threadId } : {}) };
     } finally {
       if (threadId) this.turns.delete(threadId);
       // A kept thread was only needed while its turn ran (the bridge checks it then); it must not pile up with its pictures.
-      if (threadId && this.options.keepThreads) await rpc.call("thread/delete", { threadId }, 10_000).catch(() => {});
-      await rm(cwd, { recursive: true, force: true }).catch(() => {});
+      if (threadId && this.options.keepThreads && !agent) await rpc.call("thread/delete", { threadId }, 10_000).catch(() => {});
+      // The workspace is the caller's; only a run's own temporary folder is removed.
+      if (!agent) await rm(cwd, { recursive: true, force: true }).catch(() => {});
       this.settle();
     }
   }
@@ -198,18 +234,36 @@ export class CodexAdapter implements Adapter {
     }
     const turn = this.turns.get(params.threadId);
     if (!turn) return;
-    if (method === "item/agentMessage/delta") turn.emit({ type: "text", text: params.delta });
+    if (method === "item/agentMessage/delta") turn.emit({ type: "text", text: params.delta, ...(turn.commentary.has(params.itemId) ? { commentary: true as const } : {}) });
+    else if (method === "item/started" && params.item?.type === "agentMessage" && params.item.phase === "commentary") turn.commentary.add(params.item.id);
     else if (method === "item/reasoning/summaryTextDelta") turn.emit({ type: "reasoning", text: params.delta });
     else if (method === "item/reasoning/summaryPartAdded") turn.emit({ type: "reasoning", text: "\n\n" });
     else if (method === "item/started" && TOOL_ITEMS.has(params.item?.type)) {
-      if (params.item.type === "mcpToolCall" && typeof params.item.server === "string" && turn.mcpServers.has(params.item.server)) {
-        turn.emit({ type: "tool", name: `${params.item.server}:${params.item.tool ?? "mcp"}` });
-      } else if (ALLOWED[turn.profile].has(params.item.type)) {
-        turn.emit({ type: "tool", name: params.item.type });
+      const item = params.item;
+      const id = typeof item.id === "string" ? item.id : undefined;
+      if (id) turn.tools.set(id, typeof item.startedAtMs === "number" ? item.startedAtMs : Date.now());
+      if (item.type === "mcpToolCall" && typeof item.server === "string" && turn.mcpServers.has(item.server)) {
+        const tool = item.tool ?? "mcp";
+        turn.emit({ type: "tool", name: `${item.server}:${tool}`, ...(id ? { id, input: mcpInput(item.server, tool, item.arguments) } : {}) });
+      } else if (turn.profile === "agent" && item.type !== "mcpToolCall") {
+        const input = agentItemInput(item);
+        turn.emit({ type: "tool", name: item.type, ...(id ? { id } : {}), ...(input ? { input } : {}) });
+      } else if (ALLOWED[turn.profile].has(item.type) && item.type !== "mcpToolCall") {
+        // Codex fills in a search's query only when it completes; the `tool_done` carries it.
+        turn.emit({ type: "tool", name: item.type, ...(id ? { id } : {}) });
       } else {
+        if (id) turn.tools.delete(id);
         this.stopTurn(rpc, params.threadId, turn, violation("codex", params.item.type));
       }
-    } else if (method === "item/completed" && params.item?.type === "agentMessage") turn.text = params.item.text ?? turn.text;
+    } else if (method === "item/completed" && params.item?.type === "agentMessage") {
+      // The answer is the last message that is not commentary.
+      if (turn.commentary.has(params.item.id)) turn.lastCommentary = params.item.text ?? turn.lastCommentary;
+      else turn.text = params.item.text ?? turn.text;
+    } else if (method === "item/completed" && typeof params.item?.id === "string" && turn.tools.has(params.item.id)) turn.emit(toolDone(params.item, turn.tools));
+    else if (method === "turn/plan/updated" && turn.profile === "agent" && Array.isArray(params.plan)) {
+      const steps = params.plan.filter((entry: any) => typeof entry?.step === "string").map((entry: any) => ({ step: entry.step.slice(0, 300), status: planStatus(entry.status) }));
+      turn.emit({ type: "plan", steps, ...(typeof params.explanation === "string" && params.explanation.trim() ? { explanation: params.explanation.slice(0, 1000) } : {}) });
+    }
     else if (method === "error" && params.willRetry === false) turn.error ??= turnError(params.error?.codexErrorInfo, params.error?.message ?? "unknown error");
     else if (method === "turn/completed") {
       const { status, error } = params.turn ?? {};
@@ -217,11 +271,22 @@ export class CodexAdapter implements Adapter {
     }
   }
 
-  /** Approvals and questions only arise when the model reached for a tool; nobody is there to answer, so the run ends. */
+  /**
+   * Approvals and questions only arise when the model reached for a tool; nobody is there to answer, so the run ends.
+   * An agent run never asks for approval (it has full access); anything else it asks for is declined and it goes on.
+   */
   private requested(method: string, params: any) {
     const turn = this.turns.get(params?.threadId);
+    if (turn?.profile === "agent") return method.includes("requestUserInput") ? { answers: {} } : method.includes("elicitation") ? { action: "decline" } : { decision: "decline" };
     if (turn) void this.runtime?.then(({ rpc }) => this.stopTurn(rpc, params.threadId, turn, violation("codex", method)));
     return { decision: "decline" };
+  }
+
+  /** Deletes an agent session. Codex refuses while a fork still refers to it; the caller tries again later. */
+  async forget(session: string) {
+    const { rpc } = await this.start();
+    await rpc.call("thread/delete", { threadId: session }, 10_000);
+    this.settle();
   }
 
   private stopTurn(rpc: RpcChild, threadId: string, turn: Turn, error: Error) {
@@ -238,4 +303,46 @@ export class CodexAdapter implements Adapter {
     this.idle = setTimeout(() => { if (this.turns.size === 0) void this.stop(); }, IDLE_STOP_MS);
     this.idle.unref?.();
   }
+}
+
+/** The end of a tool item this run was allowed: how it went and, for web search, what it did and found. */
+function toolDone(item: any, started: Map<string, number>): RunEvent {
+  const startedAt = started.get(item.id)!;
+  started.delete(item.id);
+  const durationMs = typeof item.durationMs === "number" ? item.durationMs
+    : typeof item.completedAtMs === "number" ? Math.max(0, item.completedAtMs - startedAt) : Math.max(0, Date.now() - startedAt);
+  const exited = item.type === "commandExecution" && typeof item.exitCode === "number" ? item.exitCode : undefined;
+  const ok = (item.status === undefined || (item.status === "completed" && !item.error)) && (exited === undefined || exited === 0);
+  // A command's output stays behind; only how it ended is told.
+  const summary = exited !== undefined && exited !== 0 ? `exit code ${exited}` : !ok ? failureSummary(item.error?.message ?? `${item.type} ${item.status}`) : undefined;
+  if (item.type === "webSearch") {
+    const input = codexWebInput(item);
+    const sources = cleanSources(item.results);
+    return { type: "tool_done", id: item.id, ok, durationMs, ...(input ? { input } : {}), ...(sources ? { sources, summary: `${sources.length} result${sources.length === 1 ? "" : "s"}` } : {}), ...(summary ? { summary } : {}) };
+  }
+  return { type: "tool_done", id: item.id, ok, durationMs, ...(summary ? { summary } : {}) };
+}
+
+const sessionGone = () => fail("AGENT_SESSION_GONE", "That agent session no longer exists.", "Start a new session: send the conversation again without `session`.");
+
+/** An agent run's folder: the caller's, and it must already exist. */
+export async function workspace(path: string | undefined) {
+  if (!path) throw fail("INVALID_AGENT_RUN", "An agent run needs a workspace folder.", "Pass `workspace`: an existing directory your pebble owns.");
+  const info = await stat(path).catch(() => null);
+  if (!info?.isDirectory()) throw fail("INVALID_AGENT_RUN", "The agent workspace does not exist.", "Create the directory before the run.");
+  return path;
+}
+
+const planStatus = (status: unknown): PlanStep["status"] => status === "completed" ? "completed" : status === "inProgress" || status === "in_progress" ? "inProgress" : "pending";
+
+/** What an agent's own tool item was given: the command, the file, the helper's task. */
+function agentItemInput(item: any): ToolInput | undefined {
+  if (item.type === "commandExecution") return commandInput(unwrapCommand(item.command));
+  if (item.type === "fileChange") return fileInput(Array.isArray(item.changes) ? item.changes[0]?.path : undefined, "edit");
+  if (item.type === "imageView") return fileInput(item.path, "read");
+  if (item.type === "collabAgentToolCall" || item.type === "subAgentActivity") {
+    const description = typeof item.prompt === "string" ? item.prompt : typeof item.description === "string" ? item.description : undefined;
+    return description ? { kind: "agent", description: description.replace(/\s+/g, " ").slice(0, 240) } : undefined;
+  }
+  return undefined;
 }

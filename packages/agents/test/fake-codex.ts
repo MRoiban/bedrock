@@ -28,6 +28,24 @@ for await (const line of console) {
     if (text.includes("DIE")) process.exit(1);
     else if (text.includes("HANG")) hanging.set(threadId, turnId);
     else if (text.includes("TOOL")) { send({ method: "item/started", params: { threadId, turnId, item: { type: "commandExecution" } } }); hanging.set(threadId, turnId); }
+    else if (text.includes("BROWSE")) {
+      // Shapes recorded from Codex 0.174.0 (gpt-6.2-sol, 2026-12-08): the query and results arrive on completion.
+      send({ method: "item/started", params: { threadId, turnId, item: { type: "agentMessage", id: "m1", text: "", phase: "commentary" } } });
+      send({ method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "m1", delta: "Checking." } });
+      send({ method: "item/completed", params: { threadId, item: { type: "agentMessage", id: "m1", text: "Checking.", phase: "commentary" } } });
+      send({ method: "item/started", params: { threadId, turnId, item: { type: "webSearch", id: "ws1", query: "", action: null, results: null, startedAtMs: 1000 } } });
+      send({ method: "item/completed", params: { threadId, item: { type: "webSearch", id: "ws1", query: "otters", action: { type: "search", query: "otters", queries: null },
+        results: [{ type: "text_result", title: "Otter", url: "https://en.wikipedia.org/wiki/Otter", snippet: "page text" }, { title: "Dup", url: "https://en.wikipedia.org/wiki/Otter" }, { title: "Bad", url: "javascript:alert(1)" }],
+        startedAtMs: 1000, completedAtMs: 1450 } } });
+      send({ method: "item/started", params: { threadId, turnId, item: { type: "webSearch", id: "ws2", query: "", action: null, results: null, startedAtMs: 2000 } } });
+      send({ method: "item/completed", params: { threadId, item: { type: "webSearch", id: "ws2", query: "", action: { type: "findInPage", url: null, pattern: "80 072" }, results: null, startedAtMs: 2000, completedAtMs: 2100 } } });
+      if (params.input[0].text.includes("MCP")) {
+        send({ method: "item/started", params: { threadId, turnId, item: { type: "mcpToolCall", id: "mcp1", server: "einstein", tool: "html_render", status: "inProgress", arguments: { title: "Chart", height: 300, html: "<div>".repeat(500), apiKey: "sk-secret" } } } });
+        send({ method: "item/completed", params: { threadId, item: { type: "mcpToolCall", id: "mcp1", server: "einstein", tool: "html_render", status: "failed", error: { message: "Bad HTML\nstack…" }, durationMs: 80 } } });
+      }
+      send({ method: "item/completed", params: { threadId, item: { type: "agentMessage", id: "m2", text: "found", phase: "final_answer" } } });
+      complete();
+    }
     else if (text.includes("SEARCH")) { send({ method: "item/started", params: { threadId, turnId, item: { type: "webSearch" } } }); send({ method: "item/completed", params: { threadId, item: { type: "agentMessage", text: "found" } } }); complete(); }
     else if (text.includes("ASK")) { send({ id: "srv-1", method: "item/tool/requestUserInput", params: { threadId, turnId } }); hanging.set(threadId, turnId); }
     else if (text.includes("PICTURE")) {

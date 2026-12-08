@@ -22,9 +22,14 @@ const fake: Adapter = {
   status: async () => ({ available: true, account: "owner@example.test" }),
   stop: async () => {},
   models: async () => [{ id: "m", name: "M", efforts: ["low"], images: true, default: true }],
-  async run(request, emit, signal) {
+  async run(request, emit, signal, hooks) {
     active.peak = Math.max(active.peak, ++active.now);
     try {
+      if (request.profile === "agent") {
+        emit({ type: "session", id: `s-${request.session ?? "new"}` });
+        if (request.prompt === "ask") return { text: JSON.stringify(await hooks?.ask?.([{ id: "q1", question: "Units?", options: [{ label: "Metric" }] }])), model: "m", session: "s-new" };
+        return { text: `${request.workspace}:${request.web}:${request.session ?? ""}`, model: "m", session: `s-${request.session ?? "new"}` };
+      }
       if (request.prompt === "boom") throw fail("AGENT_RATE_LIMITED", "Limit reached.", "Wait.");
       if (request.prompt.startsWith("slow")) await new Promise((_, reject) => signal.addEventListener("abort", () => reject(fail("AGENT_CANCELLED", "Cancelled.", "Retry."))));
       if (request.prompt.startsWith("brief")) await Bun.sleep(150);
@@ -40,9 +45,13 @@ beforeAll(async () => {
   process.env.BEDROCK_HOME = home;
   process.env.BEDROCK_IDENTITY_SECRET = "test-secret";
   process.env.BEDROCK_CREATORS = JSON.stringify([owner.email]);
+  process.env.AGENTS_AGENT_CALLERS = "typewriter, einstein";
   const pebble = createPebble({ codex: fake, claude: fake, antigravity: fake }, { codex: 2 });
   runtime = await startPebble({ dir: join(import.meta.dir, ".."), dataDir: join(home, "data"), port: 0,
-    pebble: { ...pebble, mutations: { key: mutation(ctx => ctx.tokens.create({ name: "typewriter", permissions: ["profile:caller"] })) } } });
+    pebble: { ...pebble, mutations: {
+      key: mutation(ctx => ctx.tokens.create({ name: "typewriter", permissions: ["profile:caller"] })),
+      other: mutation(ctx => ctx.tokens.create({ name: "notes", permissions: ["profile:caller"] })),
+    } } });
   token = ((await runtime.execute("mutation", "key", undefined, new Request(runtime.server.url), { user: owner })).value as { token: string }).token;
   process.env.AGENTS_URL = String(runtime.server.url);
   process.env.AGENTS_TOKEN = token;
@@ -51,7 +60,7 @@ afterAll(async () => { await runtime.stop(); await rm(home, { recursive: true, f
 
 const post = (body: unknown, headers: Record<string, string> = { authorization: `Bearer ${token}` }) =>
   fetch(new URL("/v1/runs", runtime.server.url), { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
-const lines = async (response: Response) => (await response.text()).trim().split("\n").map(line => JSON.parse(line) as RunEvent);
+const lines = async (response: Response) => (await response.text()).split("\n").filter(line => line.trim()).map(line => JSON.parse(line) as RunEvent);
 const code = (promise: Promise<unknown>) => promise.then(() => "ok", error => (error as { code: string }).code);
 
 test("a caller's run streams events and ends with one result", async () => {
@@ -141,6 +150,14 @@ test("a pinned owner refuses tokens and sessions of every other creator", async 
   expect((await lines(await direct(runs, "Owner@example.test", { prompt: "x" }))).at(-1)).toMatchObject({ type: "done" });
 });
 
+test("a quiet run's stream sends blank lines so nothing on the way times it out", async () => {
+  const runs = new Runs({ codex: fake, claude: fake, antigravity: fake }, { codex: 2, claude: 2, antigravity: 2 });
+  runs.keepAliveMs = 30;
+  const text = await (await direct(runs, "owner@example.test", { prompt: "brief pause" })).text();
+  expect(text.split("\n").filter(line => line === "").length).toBeGreaterThanOrEqual(3);
+  expect(JSON.parse(text.trim().split("\n").at(-1)!)).toMatchObject({ type: "done" });
+});
+
 test("stopping ends runs in flight as interrupted and stops the adapters", async () => {
   let stopped = 0;
   const adapter = { ...fake, stop: async () => { stopped++; } };
@@ -183,4 +200,62 @@ test("a caller is told when the model does not list the effort it asked for", as
   expect(refused?.code).toBe("AGENT_EFFORT_UNSUPPORTED");
   expect(refused?.message).toContain("It accepts: low.");
   expect((await post({ prompt: "x", effort: "high" })).status).toBe(400);
+});
+
+test("the agent profile: listed callers only, its fields only with it, sessions and questions", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "agents-ws-"));
+  try {
+    const events: unknown[] = [];
+    const first = await agents.run({ prompt: "go", user: owner, profile: "agent", workspace, web: true, onEvent: event => events.push(event) });
+    expect(first).toEqual({ text: `${workspace}:true:`, model: "m", session: "s-new" });
+    expect(events).toEqual([{ type: "session", id: "s-new" }]);
+    expect((await agents.run({ prompt: "go", user: owner, profile: "agent", workspace, session: "s-new" })).session).toBe("s-s-new");
+    expect(await code(agents.run({ prompt: "go", user: owner, profile: "text", workspace }))).toBe("INVALID_AGENT_RUN");
+    expect(await code(agents.run({ prompt: "go", user: owner, profile: "agent", workspace: "relative/path" }))).toBe("INVALID_AGENT_RUN");
+    expect(await code(agents.run({ prompt: "go", user: owner, profile: "agent", workspace, session: "../etc" }))).toBe("INVALID_AGENT_RUN");
+
+    // A token the owner did not list may not have an unsandboxed agent.
+    const other = ((await runtime.execute("mutation", "other", undefined, new Request(runtime.server.url), { user: owner })).value as { token: string }).token;
+    const refused = await post({ prompt: "go", profile: "agent", workspace }, { authorization: `Bearer ${other}` });
+    expect(refused.status).toBe(403);
+    expect((await refused.json()).error.code).toBe("AGENT_PROFILE_FORBIDDEN");
+
+    // A question reaches the caller and its answer reaches the agent; only that caller may answer.
+    let asked = "";
+    const pending = agents.run({ prompt: "ask", user: owner, profile: "agent", workspace, onEvent: event => { if (event.type === "question") asked = event.id; } });
+    for (let i = 0; i < 100 && !asked; i++) await Bun.sleep(10);
+    const answerAs = (bearer: string) => fetch(new URL("/v1/runs/answer", runtime.server.url), { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${bearer}` }, body: JSON.stringify({ question: asked, answers: { q1: ["Metric"] } }) });
+    expect((await answerAs(other)).status).toBe(404);
+    expect(await agents.answer(asked, { q1: ["Metric"] })).toBe(true);
+    expect((await pending).text).toBe(JSON.stringify({ q1: ["Metric"] }));
+    expect(await agents.answer(asked, { q1: ["Again"] })).toBe(false);
+  } finally { await rm(workspace, { recursive: true, force: true }); }
+});
+
+test("idle sessions are deleted after their forks, and kept while the vendor refuses", async () => {
+  const { Database } = await import("bun:sqlite");
+  // drizzle comes with Bedrock, not with this package.
+  const { drizzle } = await import(Bun.resolveSync("drizzle-orm/bun-sqlite", join(import.meta.dir, "../node_modules/bedrock/src"))) as { drizzle: (db: unknown) => any };
+  const { readdirSync, readFileSync } = await import("node:fs");
+  const { sessions } = await import("../src/schema");
+  const sqlite = new Database(":memory:");
+  for (const file of readdirSync(join(import.meta.dir, "../migrations")).filter(name => name.endsWith(".sql")).sort()) {
+    for (const statement of readFileSync(join(import.meta.dir, "../migrations", file), "utf8").split("--> statement-breakpoint")) if (statement.trim()) sqlite.run(statement);
+  }
+  const db = drizzle(sqlite);
+  const ctx = { read: async (fn: any) => fn({ db }), write: async (fn: any) => fn({ db }) } as any;
+  const day = 26 * 60 * 60_000;
+  const now = 10 * day;
+  db.insert(sessions).values([
+    { id: "root", provider: "codex", caller: "c", workspace: "/w", parent: null, lastUsedAt: now - 2 * day },
+    { id: "child", provider: "codex", caller: "c", workspace: "/w", parent: "root", lastUsedAt: now - 2 * day },
+    { id: "fresh", provider: "codex", caller: "c", workspace: "/w", parent: null, lastUsedAt: now - 1000 },
+    { id: "stuck", provider: "claude", caller: "c", workspace: "/w", parent: null, lastUsedAt: now - 2 * day },
+  ]).run();
+  const order: string[] = [];
+  const forgetting = (refuse: boolean): Adapter => ({ ...fake, forget: async session => { if (refuse) throw new Error("not yet"); order.push(session); } });
+  const runs = new Runs({ codex: forgetting(false), claude: forgetting(true), antigravity: fake }, { codex: 1, claude: 1, antigravity: 1 });
+  expect(await runs.sweep(ctx, now)).toBe(2);
+  expect(order).toEqual(["child", "root"]);
+  expect(db.select({ id: sessions.id }).from(sessions).all().map((row: { id: string }) => row.id).sort()).toEqual(["fresh", "stuck"]);
 });
