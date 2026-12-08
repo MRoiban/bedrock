@@ -97,6 +97,8 @@ export class ClaudeAdapter implements Adapter {
     const bin = this.options.bin ?? Bun.which("claude");
     if (!bin) throw fail("AGENT_UNAVAILABLE", "The Claude Code CLI is not installed for the daemon user.", "Install it and sign in (`claude auth login`), or set AGENTS_CLAUDE_BIN.");
     const cwd = agent ? await workspace(request.workspace) : await mkdtemp(join(tmpdir(), "bedrock-agent-"));
+    // The CLI keeps a session per working folder; resuming one it does not have fails without saying why.
+    if (agent && request.session && !await Bun.file(sessionFile(cwd, request.session)).exists()) throw sessionGone();
     let model: string | null = request.model ?? null;
     let broke: Error | undefined;
     let session: string | undefined;
@@ -178,7 +180,7 @@ export class ClaudeAdapter implements Adapter {
       if (broke) throw broke;
       if (signal.aborted) throw fail("AGENT_CANCELLED", "The run was cancelled.", "Start it again if you still need the answer.");
       if ((error as { code?: string }).code?.startsWith("AGENT_")) throw error;
-      if (agent && request.session && !session && /no conversation found|session/i.test((error as Error).message)) throw fail("AGENT_SESSION_GONE", "That agent session no longer exists.", "Start a new session: send the conversation again without `session`.");
+      if (agent && request.session && !session && /no conversation found|session/i.test((error as Error).message)) throw sessionGone();
       throw resultError("exception", (error as Error).message);
     } finally {
       signal.removeEventListener("abort", cancel);
@@ -188,7 +190,7 @@ export class ClaudeAdapter implements Adapter {
 
   /** Deletes an agent session's transcript; the CLI keeps them per working folder. */
   async forget(session: string, folder: string) {
-    const dir = join(homedir(), ".claude", "projects", folder.replace(/[^a-zA-Z0-9]/g, "-"));
+    const dir = sessionsDir(folder);
     await rm(join(dir, `${session}.jsonl`), { force: true });
     await rm(join(dir, session), { recursive: true, force: true });
     // The folder's own notes go with its last session.
@@ -301,3 +303,8 @@ class Plan {
 
   private send() { this.emit({ type: "plan", steps: [...this.steps.values()].map(step => ({ ...step })) }); }
 }
+
+/** Where the Claude CLI keeps a working folder's sessions: `~/.claude/projects/<folder, non-alphanumerics as "-">`. */
+const sessionsDir = (folder: string) => join(homedir(), ".claude", "projects", folder.replace(/[^a-zA-Z0-9]/g, "-"));
+const sessionFile = (folder: string, session: string) => join(sessionsDir(folder), `${session}.jsonl`);
+const sessionGone = () => fail("AGENT_SESSION_GONE", "That agent session no longer exists.", "Start a new session: send the conversation again without `session`.");
