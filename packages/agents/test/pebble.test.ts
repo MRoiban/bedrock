@@ -60,7 +60,7 @@ afterAll(async () => { await runtime.stop(); await rm(home, { recursive: true, f
 
 const post = (body: unknown, headers: Record<string, string> = { authorization: `Bearer ${token}` }) =>
   fetch(new URL("/v1/runs", runtime.server.url), { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
-const lines = async (response: Response) => (await response.text()).trim().split("\n").map(line => JSON.parse(line) as RunEvent);
+const lines = async (response: Response) => (await response.text()).split("\n").filter(line => line.trim()).map(line => JSON.parse(line) as RunEvent);
 const code = (promise: Promise<unknown>) => promise.then(() => "ok", error => (error as { code: string }).code);
 
 test("a caller's run streams events and ends with one result", async () => {
@@ -148,6 +148,14 @@ test("a pinned owner refuses tokens and sessions of every other creator", async 
   expect((await direct(runs, "other@example.test", { prompt: "x", actor: { email: "owner@example.test" } })).status).toBe(403);
   expect((await direct(runs, "Owner@example.test", { prompt: "x", actor: { email: "guest@example.test" } })).status).toBe(403);
   expect((await lines(await direct(runs, "Owner@example.test", { prompt: "x" }))).at(-1)).toMatchObject({ type: "done" });
+});
+
+test("a quiet run's stream sends blank lines so nothing on the way times it out", async () => {
+  const runs = new Runs({ codex: fake, claude: fake, antigravity: fake }, { codex: 2, claude: 2, antigravity: 2 });
+  runs.keepAliveMs = 30;
+  const text = await (await direct(runs, "owner@example.test", { prompt: "brief pause" })).text();
+  expect(text.split("\n").filter(line => line === "").length).toBeGreaterThanOrEqual(3);
+  expect(JSON.parse(text.trim().split("\n").at(-1)!)).toMatchObject({ type: "done" });
 });
 
 test("stopping ends runs in flight as interrupted and stops the adapters", async () => {

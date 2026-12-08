@@ -128,7 +128,8 @@ function thrown(error: { code?: string; message?: string; hint?: string } | unde
 async function remote(run: AgentRun): Promise<AgentResult> {
   const { signal, onEvent, user, ...body } = run;
   const { url, headers } = target("/v1/runs");
-  const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...body, actor: user ? { email: user.email ?? "" } : null }), ...(signal ? { signal } : {}) });
+  // No client-side timeout: runs last up to the timeoutMs the provider enforces, and the provider keeps the stream alive.
+  const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...body, actor: user ? { email: user.email ?? "" } : null }), ...(signal ? { signal } : {}), timeout: false } as RequestInit);
   if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("ndjson")) {
     const answer = await response.json().catch(() => null) as { error?: { code?: string; message?: string; hint?: string } } | null;
     throw thrown(answer?.error, response.status);

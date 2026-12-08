@@ -85,6 +85,9 @@ export class Runs {
   private questions = new Map<string, { caller: string; resolve(answers: RunAnswers | null): void }>();
   private agentCallers: Set<string>;
 
+  /** How often an open run's stream sends a blank line (callers skip blank lines). */
+  keepAliveMs = 20_000;
+
   constructor(private adapters: Record<Provider, Adapter>, caps: Caps, private owner?: string, private effortWaitMs = EFFORT_WAIT_MS, agentCallers = "") {
     this.agentCallers = new Set(agentCallers.split(",").map(name => name.trim()).filter(Boolean));
     this.gates = { codex: new Gate(caps.codex), claude: new Gate(caps.claude), antigravity: new Gate(caps.antigravity) };
@@ -258,13 +261,18 @@ export class Runs {
 
   private stream(run: RunRequest, caller: string, ctx: DetachedContext, gone: AbortSignal): Response {
     const stop = new AbortController();
+    let keepAlive: Timer | undefined;
     const encoder = new TextEncoder();
     const body = new ReadableStream<Uint8Array>({
       start: controller => {
-        const send = (event: RunEvent) => { try { controller.enqueue(encoder.encode(JSON.stringify(event) + "\n")); } catch { /* reader left */ } };
-        void this.execute(run, caller, ctx, send, stop, gone).finally(() => { try { controller.close(); } catch { /* already closed */ } });
+        const write = (text: string) => { try { controller.enqueue(encoder.encode(text)); } catch { /* reader left */ } };
+        const send = (event: RunEvent) => write(JSON.stringify(event) + "\n");
+        // A run can be silent for minutes (waiting for a slot, for the person's answer, for a long command); a blank
+        // line now and then keeps the connection from timing out on the way (Bun's fetch gives up after 5 idle minutes).
+        keepAlive = setInterval(() => write("\n"), this.keepAliveMs);
+        void this.execute(run, caller, ctx, send, stop, gone).finally(() => { clearInterval(keepAlive); try { controller.close(); } catch { /* already closed */ } });
       },
-      cancel: () => stop.abort(),
+      cancel: () => { clearInterval(keepAlive); stop.abort(); },
     });
     return new Response(body, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-store" } });
   }
