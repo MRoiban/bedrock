@@ -94,9 +94,27 @@ export function codexWebInput(item: { query?: unknown; action?: { type?: string;
   return query ? { kind: "search", query, ...(queries.length > 1 ? { queries } : {}) } : undefined;
 }
 
-/** Claude's built-in web tools and their API (server tool) names; MCP tools are `mcp__<server>__<tool>`. */
+/** A shell command as the agent wrote it, on one line and without secrets. */
+export function commandInput(command: unknown): ToolInput | undefined {
+  const line = text(Array.isArray(command) ? command.join(" ") : command, 400);
+  return line ? { kind: "command", command: line } : undefined;
+}
+
+export function fileInput(path: unknown, action: "read" | "write" | "edit" | "search"): ToolInput | undefined {
+  const value = text(path, 400);
+  return value ? { kind: "file", path: value, action } : undefined;
+}
+
+/** Claude's built-in tools and their API (server tool) names; MCP tools are `mcp__<server>__<tool>`. */
 export function claudeInput(name: string, input: unknown, mcpServers: string[]): ToolInput | undefined {
-  const fields = (input ?? {}) as { query?: unknown; url?: unknown };
+  const fields = (input ?? {}) as { query?: unknown; url?: unknown; command?: unknown; file_path?: unknown; notebook_path?: unknown; pattern?: unknown; path?: unknown; description?: unknown };
+  if (name === "Bash") return commandInput(fields.command);
+  if (name === "Read") return fileInput(fields.file_path, "read");
+  if (name === "Write") return fileInput(fields.file_path, "write");
+  if (name === "Edit" || name === "MultiEdit") return fileInput(fields.file_path, "edit");
+  if (name === "NotebookEdit") return fileInput(fields.notebook_path, "edit");
+  if (name === "Glob" || name === "Grep") return fileInput(fields.pattern ?? fields.path, "search");
+  if (name === "Task" || name === "Agent") { const description = text(fields.description); return description ? { kind: "agent", description } : undefined; }
   if (name === "WebSearch" || name === "web_search") { const query = text(fields.query); return query ? { kind: "search", query } : undefined; }
   if (name === "WebFetch" || name === "web_fetch") { const url = cleanUrl(fields.url); return url ? { kind: "fetch", url } : undefined; }
   const server = mcpServers.find(candidate => name.startsWith(`mcp__${candidate}__`));

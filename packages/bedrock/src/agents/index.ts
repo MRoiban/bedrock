@@ -13,7 +13,13 @@ export type AgentToolInput =
   | { kind: "search"; query: string; queries?: string[] }
   | { kind: "fetch"; url: string }
   | { kind: "find"; pattern: string; url?: string }
-  | { kind: "mcp"; server: string; tool: string; args?: Record<string, string | number | boolean> };
+  | { kind: "mcp"; server: string; tool: string; args?: Record<string, string | number | boolean> }
+  | { kind: "command"; command: string }
+  | { kind: "file"; path: string; action: "read" | "write" | "edit" | "search" }
+  | { kind: "agent"; description: string };
+/** A question an agent asks the person mid-run (agent profile). */
+export type AgentQuestion = { id: string; question: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean };
+export type AgentPlanStep = { step: string; status: "pending" | "inProgress" | "completed" };
 export type AgentEvent =
   /** `commentary`: the model is talking on its way to the answer ("I'll check the census"); only Codex says so. */
   | { type: "text"; text: string; commentary?: true }
@@ -21,14 +27,20 @@ export type AgentEvent =
   | { type: "tool"; name: string; id?: string; input?: AgentToolInput }
   /** The call ended: `input` when known only now (Codex web search), a short `summary`, and `sources` from search results. */
   | { type: "tool_done"; id: string; ok: boolean; durationMs?: number; input?: AgentToolInput; summary?: string; sources?: AgentToolSource[] }
-  | { type: "reasoning"; text: string };
+  | { type: "reasoning"; text: string }
+  /** Agent profile: the run's session, as soon as it exists; pass it as `session` to continue from this run. */
+  | { type: "session"; id: string }
+  /** Agent profile: the agent's whole plan or to-do list, each time it changes. */
+  | { type: "plan"; steps: AgentPlanStep[]; explanation?: string }
+  /** Agent profile: the agent waits for the person. Reply with `agents.answer(id, …)`; after 10 minutes it goes on alone. */
+  | { type: "question"; id: string; questions: AgentQuestion[] };
 /** A picture for the agent: base64 bytes without a `data:` prefix. */
 export type AgentImage = { mime: "image/png" | "image/jpeg" | "image/webp" | "image/gif"; data: string };
 /** A pebble-owned Streamable HTTP MCP server attached for the duration of one run (Codex and Claude). */
 export type AgentMcpServer = { url: string; headers?: Record<string, string> };
 /** Common effort levels, for completion. Any level a model lists is valid. */
 export type AgentEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | (string & {});
-export type AgentResult = { text: string; value?: unknown; model: string | null };
+export type AgentResult = { text: string; value?: unknown; model: string | null; session?: string };
 
 export type AgentRun = {
   prompt: string;
@@ -39,8 +51,21 @@ export type AgentRun = {
   user: { email?: string | undefined } | null;
   /** Defaults to "codex". */
   provider?: AgentProvider;
-  /** "text" (default): the agent sees only the prompt. "web": it may also search the web. */
-  profile?: "text" | "web";
+  /**
+   * "text" (default): the agent sees only the prompt. "web": it may also search the web. "agent": the vendor's whole
+   * harness, unsandboxed, in `workspace` (shell, files, helpers, plan, questions); only for callers the owner lists in
+   * the provider's AGENTS_AGENT_CALLERS (`AGENT_PROFILE_FORBIDDEN` otherwise). Codex and Claude only.
+   */
+  profile?: "text" | "web" | "agent";
+  /** Agent profile: an existing directory your pebble owns. The agent works there; it outlives the run. */
+  workspace?: string;
+  /** Agent profile: live web search as well. */
+  web?: boolean;
+  /**
+   * Agent profile: continue from an earlier run's `session` (the model keeps what it did and saw). The session is
+   * forked, so any earlier answer can be continued. Sessions idle for 26 hours are deleted: `AGENT_SESSION_GONE`.
+   */
+  session?: string;
   model?: string;
   /**
    * One of the efforts `agents.models()` lists for the model. Levels differ per model and vendors add new ones, so
@@ -148,6 +173,16 @@ export const agents = {
     const answer = await response.json().catch(() => null) as { ok?: boolean; value?: Record<AgentProvider, AgentModel[]>; error?: { code?: string } } | null;
     if (!response.ok || !answer?.value) throw thrown(answer?.error, response.status);
     return answer.value;
+  },
+
+  /** Answers an agent's `question` event: labels or free text per question id. False when the run no longer waits. */
+  async answer(question: string, answers: Record<string, string[]>): Promise<boolean> {
+    const { url, headers } = target("/v1/runs/answer");
+    const response = await fetch(url, { method: "POST", headers, body: JSON.stringify({ question, answers }) });
+    if (response.status === 404) return false;
+    const answer = await response.json().catch(() => null) as { ok?: boolean; error?: { code?: string; message?: string; hint?: string } } | null;
+    if (!response.ok || !answer?.ok) throw thrown(answer?.error, response.status);
+    return true;
   },
 
   /** For tests: answer runs with `backend` instead of calling the provider. Returns a function that undoes it. */

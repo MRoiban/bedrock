@@ -62,6 +62,13 @@ Owner asked (via Einstein's work timeline) for tool calls in detail. Branch `fea
 - Live shapes (gpt-6.2-sol low, Agent SDK 0.3.337): Codex `webSearch` has an empty query and null action at `item/started`; query, action (`search`/`openPage`/`findInPage`) and `results` (title, url, snippet, thumbnail) arrive at `item/completed`. `agentMessage` carries `phase: commentary | final_answer` from `item/started`. Claude sends one user message per tool result with `tool_use_result` (`WebSearch`: results[].content[] {title,url}, often titled with the bare domain; `WebFetch`: code, durationMs, url).
 - Codex's run `text` now skips commentary messages (falls back to the last one when there is no final message).
 
+## Agent profile (2026-12-08)
+Owner asked for Einstein to feel as capable as T3 Code: code execution with NO sandbox ("providers don't like us doing that"), one ongoing session per chat, questions and to-do plans mid-answer. Branch `feat/agents-agent-profile` off `feat/agents-tool-events`, one commit, not pushed or deployed. Decision recorded in `docs/design/agents/DESIGN.md`.
+- Shape: `profile: "agent"` + caller-owned absolute `workspace` (cwd), `web` flag, `session` (resume id). Allowed only for callers in secret `AGENTS_AGENT_CALLERS` (comma list of token names; production needs `einstein`), else 403 `AGENT_PROFILE_FORBIDDEN`. Codex: `danger-full-access` + approval `never`, `thread/fork` per continuation, `update_plan` on, desktop/plugin/image/sleep features off. Claude: `bypassPermissions`, explicit tool list (this CLI adds Artifact/Cron/Push tools otherwise), `strictMcpConfig` keeps the owner's claude.ai connectors out, resume + `forkSession`.
+- Events `session`, `plan` (Codex `turn/plan/updated`; Claude TaskCreate/TaskUpdate), `question` answered via `POST /v1/runs/answer` / `agents.answer()` (10 min, then the run goes on unanswered). Codex `requestUserInput` exists only in plan mode, so Codex agent runs never ask.
+- Sessions table + hourly `sweep` job: idle > 26 h and no children → adapter `forget` (Codex `thread/delete` refuses while forks reference it, hence children first; Claude deletes the jsonl). Unknown session → `AGENT_SESSION_GONE`.
+- Verified: pebble tests (agent gate, questions, sweep), live adapter runs on gpt-6.2-sol and sonnet (file written in the workspace, fork remembered "55", forget order).
+
 ## Open
 - Waiting on owner: boot-herd proposal (health grace or staggered starts — on a cold HDD, `newspaper-nightly` misses the 15 s health gate after daemon restarts and needs a manual restart); confirm the drill's ntfy push and issue email arrived.
 - Not yet observed: a real ntfy push from a Bedrock incident since the Poke→ntfy switch.

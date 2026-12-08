@@ -35,5 +35,7 @@ test("vendor inputs map to search, fetch, find and MCP", () => {
   expect(codexWebInput({ query: "", action: null })).toBeUndefined();
   expect(claudeInput("WebFetch", { url: "https://example.org", prompt: "secret question" }, [])).toEqual({ kind: "fetch", url: "https://example.org/" });
   expect(claudeInput("mcp__my_app__do_thing", { id: 3 }, ["my_app"])).toEqual({ kind: "mcp", server: "my_app", tool: "do_thing", args: { id: 3 } });
-  expect(claudeInput("Bash", { command: "ls" }, [])).toBeUndefined();
+  expect(claudeInput("Bash", { command: "ls -la" }, [])).toEqual({ kind: "command", command: "ls -la" });
+  expect(claudeInput("Write", { file_path: "out/a.csv", content: "x" }, [])).toEqual({ kind: "file", path: "out/a.csv", action: "write" });
+  expect(claudeInput("Skill", { name: "x" }, [])).toBeUndefined();
 });

@@ -776,7 +776,11 @@ most 45), `images` (up to 16 `{ mime, data }`: base64 PNG/JPEG/WebP/GIF without 
 50 MB in all), `signal`, `onEvent` (`{ type: "text", text, commentary? }` chunks, `{ type: "tool", name, id?, input? }`
 then `{ type: "tool_done", id, ok, durationMs?, input?, summary?, sources? }` for each tool call, and
 `{ type: "reasoning", text }` for the model's visible reasoning; see the reference for what `input`, `summary` and
-`sources` hold and what is never forwarded). The result is `{ text, value?, model }`.
+`sources` hold and what is never forwarded). The result is `{ text, value?, model, session? }`.
+`profile: "agent"` (callers the owner lists in the provider's `AGENTS_AGENT_CALLERS` only) gives the vendor's whole
+harness, unsandboxed, in `workspace` (an existing directory your pebble owns), with `web` for search and `session`
+to continue an earlier run (forked; sessions idle 26 h are deleted, `AGENT_SESSION_GONE`). It adds `session`,
+`plan` and `question` events; answer a question with `agents.answer(questionId, { [id]: [labels or text] })`.
 `agents.status()` tells you which providers can run and why not; `agents.models()` lists each provider's models
 (`{ id, name, description?, efforts, defaultEffort?, images, default? }`) for a picker. Codex also lists ChatGPT
 Web models (`chatgpt-web/...`) when the provider has `AGENTS_CODEX_WEB_HOME` set.

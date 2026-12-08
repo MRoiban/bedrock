@@ -55,5 +55,17 @@ Decisions made while building, open to change:
   credentials), because callers store and show them. Shapes were recorded from live runs: Codex 0.174.0 fills a
   web search's query, action and results only at `item/completed`; the Agent SDK sends one user message per tool
   result with a structured `tool_use_result`.
+- **The agent profile, unsandboxed (owner decision, 2026-12-08).** Asked for by Einstein so its chats can run
+  code, read uploaded files, keep a working folder, plan and ask the person. The owner chose no sandbox ("providers
+  don't like us doing that"): the model gets a networked shell as the daemon user, so a web page or an uploaded
+  file can steer it, and it can read the vendor logins and other pebbles' data. It is limited to callers the owner
+  lists in `AGENTS_AGENT_CALLERS`, and to the owner's own runs like every profile. The caller owns the folder and
+  its lifetime (Einstein keeps a chat's folder until 24 h after its last answer). Sessions are forked on every
+  continuation so a chat app's branches (edit, regenerate, fork) each continue from the right answer; the
+  provider deletes sessions idle 26 h, after their forks. Measured 2026-12-08 against Codex 0.174.0 and the Agent
+  SDK 0.3.337: fork and resume survive an app-server restart and a deleted and recreated folder; Codex refuses to
+  delete a thread while a fork refers to it; Claude's `AskUserQuestion` reaches `canUseTool` only when one is
+  given; this host's Claude CLI adds tools for a person at a terminal (artifacts, push notifications, schedules),
+  so the profile names its tools. Two-pebbles rule: only Einstein uses it so far.
 
 Research behind this: `reports/Bedrock as the provider of agents.md` and `research_notes/Bedrock agent provider/` (both untracked).

@@ -2061,14 +2061,18 @@ daemon's loopback port with the provider's `Host`, never through the tunnel. Mis
 20 MB each and 50 MB together before encoding). Rejections before the run are an ordinary error envelope (400
 `INVALID_AGENT_RUN`, 400 `AGENT_EFFORT_UNSUPPORTED`, 403 `AGENT_ACTOR_NOT_OWNER`). Otherwise the response is `application/x-ndjson`: zero or more
 `{ type: "text", text, commentary? }` / `{ type: "tool", name, id?, input? }` / `{ type: "tool_done", id, ok, durationMs?, input?, summary?, sources? }` /
-`{ type: "reasoning", text }` lines, then exactly one `{ type: "done", text, value?, model }`
+`{ type: "reasoning", text }` / `{ type: "session", id }` / `{ type: "plan", steps, explanation? }` / `{ type: "question", id, questions }`
+lines, then exactly one `{ type: "done", text, value?, model, session? }`
 or `{ type: "error", error: { code, message, hint } }`. Closing the request cancels the run. `GET /v1/status` returns
-the status envelope, `GET /v1/models` the models envelope.
+the status envelope, `GET /v1/models` the models envelope. `POST /v1/runs/answer` takes `{ question, answers }` (answers
+by question id, each a list of labels or free text, at most 16) and returns `{ ok: true }`, or 404 `AGENT_QUESTION_GONE`
+when no run of this caller waits on that question.
 
 **Errors** (`BedrockError` codes thrown by `agents.run`): `AGENT_ACTOR_NOT_OWNER`, `AGENT_BUSY` (16 runs already
 waiting for that provider), `AGENT_CANCELLED`, `AGENT_TIMEOUT`, `AGENT_SIGNED_OUT`, `AGENT_RATE_LIMITED`,
 `AGENT_UNAVAILABLE` (CLI missing or not answering), `AGENT_PROFILE_VIOLATION`, `AGENT_PROFILE_UNSUPPORTED`,
-`AGENT_BAD_OUTPUT` (schema answer was not JSON), `AGENT_IMAGES_UNSUPPORTED` (the ACP agent does not accept
+`AGENT_BAD_OUTPUT` (schema answer was not JSON), `AGENT_PROFILE_FORBIDDEN` (the agent profile for a caller not in
+`AGENTS_AGENT_CALLERS`), `AGENT_SESSION_GONE` (the `session` was deleted; start again without it), `AGENT_IMAGES_UNSUPPORTED` (the ACP agent does not accept
 images), `AGENT_MODEL_UNAVAILABLE` (a `chatgpt-web/` model without `AGENTS_CODEX_WEB_HOME`), `AGENT_EFFORT_UNSUPPORTED` (the model does not list that effort), `AGENT_INTERRUPTED` (runtime or provider stopped mid-run),
 `AGENT_FAILED`.
 
@@ -2087,6 +2091,24 @@ images), `AGENT_MODEL_UNAVAILABLE` (a `chatgpt-web/` model without `AGENTS_CODEX
   forbidden tool is stopped with `AGENT_PROFILE_VIOLATION`. Antigravity has no switch for its built-in tools, so
   its `text` profile relies on that stop alone: a read-only tool may have run before the stop. `web` allows only web search (Codex live search;
   Claude WebSearch and WebFetch); Antigravity refuses it.
+- The `agent` profile gives the vendor's own harness with full access and no sandbox, by the owner's decision
+  (docs/design/agents/DESIGN.md): the model runs shell commands and edits files as the daemon user, with the
+  network, in `workspace` (an existing absolute directory the caller owns, required). Only callers whose token
+  name is in the provider's `AGENTS_AGENT_CALLERS` secret (comma-separated) may ask for it. Codex runs with sandbox
+  `danger-full-access`, approvals never, plan updates on, and these features off: image generation, apps,
+  plugins, skills, desktop browser and computer use, hooks, tool suggestions, goals and sleeping; the login's own
+  MCP servers stay off. Claude gets the tools Bash, Read, Write, Edit, Glob, Grep, NotebookEdit, Task (helpers),
+  TaskCreate/TaskUpdate/TaskList (to-dos), ToolSearch and AskUserQuestion, plus WebSearch and WebFetch with
+  `web: true`, under `bypassPermissions`; no settings, hooks or connector MCP servers. Antigravity refuses it.
+  - Events: `session` as soon as the run has one; `plan` with the whole list each time it changes (Codex plan
+    updates, Claude to-dos); `question` when Claude asks the person (`AskUserQuestion`). The run waits up to
+    10 minutes for `agents.answer()`, then goes on telling the model nobody answered. Codex has no question tool
+    outside its plan mode; it asks in its answer. Tool `input` gains `{ kind: "command", command }`,
+    `{ kind: "file", path, action }` and `{ kind: "agent", description }`; a helper's own tool calls are not sent.
+  - Sessions: `done` (and the `session` event) carry the run's session. Passing it as `session` continues from
+    that run: the session is forked (Codex `thread/fork`, Claude `resume` with `forkSession`), never changed, so
+    any answer can be continued. Sessions unused for 26 hours are deleted by an hourly job, each only after its
+    forks; a later `session` then fails with `AGENT_SESSION_GONE`.
 - Images go to each vendor in its own shape: Codex `image` input items with a data URL; Claude one user message
   with base64 image blocks before the text; ACP `image` prompt blocks, only when the agent's
   `promptCapabilities.image` says it accepts them.
@@ -2095,7 +2117,8 @@ images), `AGENT_MODEL_UNAVAILABLE` (a `chatgpt-web/` model without `AGENTS_CODEX
   in a second Codex app-server on that home, and `models()` lists them under `codex`. That home keeps its
   threads (not ephemeral) while they run: the bridge reads each turn's sandbox from Codex's own record and refuses
   turns it cannot find. Each is deleted (`thread/delete`) when its run ends. Every other model runs in the usual home, so callers that never name a Web model are unaffected.
-- Each run works in an empty temporary directory and gets the pebble's environment without `AGENTS_*` and `BEDROCK_*`.
+- Each `text` or `web` run works in an empty temporary directory; an `agent` run in its `workspace`. Every run gets the
+  pebble's environment without `AGENTS_*` and `BEDROCK_*`.
 - Limits per provider: Codex 4, Claude 2, Antigravity 2 runs at once (`AGENTS_CODEX_RUNS`, `AGENTS_CLAUDE_RUNS`,
   `AGENTS_ANTIGRAVITY_RUNS`, 1–16), 16 waiting. Runs with `timeoutMs` over 3 minutes may not take the last slot.
 - The Codex app-server is replaced after 200 threads and stopped after 10 idle minutes. The Codex and
