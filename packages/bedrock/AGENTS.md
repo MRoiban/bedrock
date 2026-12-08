@@ -773,8 +773,10 @@ only your prompt; `"web"`: it may also search the web; Antigravity has no `web`)
 (one of the `efforts` that `agents.models()` lists for the model; any other throws `AGENT_EFFORT_UNSUPPORTED`,
 and a model with no `efforts` runs without one), `schema` (JSON Schema, answer returned parsed as `value`), `timeoutMs` (default 2 minutes, at
 most 45), `images` (up to 16 `{ mime, data }`: base64 PNG/JPEG/WebP/GIF without a `data:` prefix, 20 MB each,
-50 MB in all), `signal`, `onEvent` (`{ type: "text", text }` chunks, `{ type: "tool", name }` and
-`{ type: "reasoning", text }` for the model's visible reasoning). The result is `{ text, value?, model }`.
+50 MB in all), `signal`, `onEvent` (`{ type: "text", text, commentary? }` chunks, `{ type: "tool", name, id?, input? }`
+then `{ type: "tool_done", id, ok, durationMs?, input?, summary?, sources? }` for each tool call, and
+`{ type: "reasoning", text }` for the model's visible reasoning; see the reference for what `input`, `summary` and
+`sources` hold and what is never forwarded). The result is `{ text, value?, model }`.
 `agents.status()` tells you which providers can run and why not; `agents.models()` lists each provider's models
 (`{ id, name, description?, efforts, defaultEffort?, images, default? }`) for a picker. Codex also lists ChatGPT
 Web models (`chatgpt-web/...`) when the provider has `AGENTS_CODEX_WEB_HOME` set.

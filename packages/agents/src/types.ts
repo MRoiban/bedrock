@@ -30,9 +30,25 @@ export const IMAGE_MIMES = ["image/png", "image/jpeg", "image/webp", "image/gif"
 export type ImageMime = (typeof IMAGE_MIMES)[number];
 
 export type RunResult = { text: string; value?: unknown; model: string | null };
+/** A search hit or a page the agent read: a link to show, never the page's text. */
+export type ToolSource = { title: string; url: string };
+/** What a tool was given, in short. MCP arguments keep only a few small scalars (never HTML, files or secrets). */
+export type ToolInput =
+  | { kind: "search"; query: string; queries?: string[] }
+  | { kind: "fetch"; url: string }
+  | { kind: "find"; pattern: string; url?: string }
+  | { kind: "mcp"; server: string; tool: string; args?: Record<string, string | number | boolean> };
+
 export type RunEvent =
-  | { type: "text"; text: string }
-  | { type: "tool"; name: string }
+  /** `commentary`: the model is talking on its way to the answer ("I'll check the census"), not answering (Codex says which). */
+  | { type: "text"; text: string; commentary?: true }
+  /** `id` pairs it with its `tool_done`; `input` is present when the vendor says what the tool was given up front. */
+  | { type: "tool"; name: string; id?: string; input?: ToolInput }
+  /**
+   * A tool call ended. `input` comes here when the vendor only says at the end (Codex web search); `summary` is a
+   * short line such as "17 results" or a failure's first line; `sources` are links from search results.
+   */
+  | { type: "tool_done"; id: string; ok: boolean; durationMs?: number; input?: ToolInput; summary?: string; sources?: ToolSource[] }
   /** What the model shows of its thinking (a summary on most vendors), when it shows any. */
   | { type: "reasoning"; text: string }
   | ({ type: "done" } & RunResult)

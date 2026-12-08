@@ -48,5 +48,12 @@ Decisions made while building, open to change:
   model (`Runs.effortFor`; the cases are in the reference). It fails open when the list is missing, so a vendor
   that cannot list its models still runs. Model lists are kept per vendor, so the check never starts another
   vendor's CLI.
+- **Tool calls in detail (2026-12-08).** Asked for by Einstein, which shows a work timeline under each answer
+  ("Searched 'otters'", "Read en.wikipedia.org/wiki/Otter"). `tool` gains an `id` and an `input`, a new
+  `tool_done` reports the end with sources, and Codex commentary is marked. All additive: callers that read only
+  `name` are unchanged. Only short summaries cross the wire (no tool output, page text, HTML arguments or
+  credentials), because callers store and show them. Shapes were recorded from live runs: Codex 0.174.0 fills a
+  web search's query, action and results only at `item/completed`; the Agent SDK sends one user message per tool
+  result with a structured `tool_use_result`.
 
 Research behind this: `reports/Bedrock as the provider of agents.md` and `research_notes/Bedrock agent provider/` (both untracked).

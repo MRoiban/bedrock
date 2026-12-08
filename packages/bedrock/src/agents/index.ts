@@ -6,7 +6,22 @@ import { BedrockError } from "../error";
  */
 
 export type AgentProvider = "codex" | "claude" | "antigravity";
-export type AgentEvent = { type: "text"; text: string } | { type: "tool"; name: string } | { type: "reasoning"; text: string };
+/** A search hit or a page the agent read: a link to show, never the page's text. */
+export type AgentToolSource = { title: string; url: string };
+/** What a tool was given, in short. MCP arguments keep only a few small scalars (never HTML, files or secrets). */
+export type AgentToolInput =
+  | { kind: "search"; query: string; queries?: string[] }
+  | { kind: "fetch"; url: string }
+  | { kind: "find"; pattern: string; url?: string }
+  | { kind: "mcp"; server: string; tool: string; args?: Record<string, string | number | boolean> };
+export type AgentEvent =
+  /** `commentary`: the model is talking on its way to the answer ("I'll check the census"); only Codex says so. */
+  | { type: "text"; text: string; commentary?: true }
+  /** `id` pairs the call with its `tool_done`; `input` is there when the vendor says up front what the tool was given. */
+  | { type: "tool"; name: string; id?: string; input?: AgentToolInput }
+  /** The call ended: `input` when known only now (Codex web search), a short `summary`, and `sources` from search results. */
+  | { type: "tool_done"; id: string; ok: boolean; durationMs?: number; input?: AgentToolInput; summary?: string; sources?: AgentToolSource[] }
+  | { type: "reasoning"; text: string };
 /** A picture for the agent: base64 bytes without a `data:` prefix. */
 export type AgentImage = { mime: "image/png" | "image/jpeg" | "image/webp" | "image/gif"; data: string };
 /** A pebble-owned Streamable HTTP MCP server attached for the duration of one run (Codex and Claude). */
@@ -54,7 +69,10 @@ export type AgentRun = {
    * Loopback `http://` or `https://` URLs only; ignored on `chatgpt-web/*` models.
    */
   mcpServers?: Record<string, AgentMcpServer>;
-  /** Text chunks, tools the agent used, and its visible reasoning when `reasoning` is on. */
+  /**
+   * Text chunks, tools the agent used (`tool`, then `tool_done` when the vendor reports the end), and its visible
+   * reasoning when `reasoning` is on. Older providers send `tool` with a name only; treat the other fields as optional.
+   */
   onEvent?: (event: AgentEvent) => void;
 };
 

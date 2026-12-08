@@ -43,6 +43,60 @@ test("codex: a text run that reaches for a tool is stopped; web runs may search"
   } finally { await adapter.stop(); }
 });
 
+test("codex: tool calls carry ids, what they did once done, and commentary is marked", async () => {
+  const adapter = fakeCodex();
+  try {
+    const web = await run(adapter, "codex", { prompt: "BROWSE MCP", profile: "web", mcpServers: { einstein: { url: "http://127.0.0.1:4321/mcp" } } });
+    expect(web.result?.text).toBe("found");
+    expect(web.events).toEqual([
+      { type: "text", text: "Checking.", commentary: true },
+      { type: "tool", name: "webSearch", id: "ws1" },
+      { type: "tool_done", id: "ws1", ok: true, durationMs: 450, input: { kind: "search", query: "otters" }, sources: [{ title: "Otter", url: "https://en.wikipedia.org/wiki/Otter" }], summary: "1 result" },
+      { type: "tool", name: "webSearch", id: "ws2" },
+      { type: "tool_done", id: "ws2", ok: true, durationMs: 100, input: { kind: "find", pattern: "80 072" } },
+      // Arguments keep small scalars only: no HTML, no key.
+      { type: "tool", name: "einstein:html_render", id: "mcp1", input: { kind: "mcp", server: "einstein", tool: "html_render", args: { title: "Chart", height: 300 } } },
+      { type: "tool_done", id: "mcp1", ok: false, durationMs: 80, summary: "Bad HTML" },
+    ]);
+  } finally { await adapter.stop(); }
+});
+
+test("claude: tool calls carry ids and inputs; results end them with sources, status or a failure line", async () => {
+  const messages = (list: object[]) => (() => (async function* () { yield* list; })()) as any;
+  const adapter = new ClaudeAdapter({ bin: "/bin/true", query: messages([
+    { type: "assistant", message: { content: [
+      { type: "tool_use", id: "s1", name: "WebSearch", input: { query: "otters", mode: "standard" } },
+      { type: "tool_use", id: "f1", name: "WebFetch", input: { url: "https://user:pw@example.com/a?token=abc&x=1", prompt: "What is it?" } },
+    ] } },
+    // Shapes recorded from the Agent SDK 0.3.337 (2026-12-08): one user message per result, with tool_use_result.
+    { type: "user", parent_tool_use_id: null, message: { content: [{ type: "tool_result", tool_use_id: "s1", content: "Links: …" }] },
+      tool_use_result: { query: "otters", results: [{ tool_use_id: "srv", content: [{ title: "Otter", url: "https://en.wikipedia.org/wiki/Otter" }] }, "a summary"], durationSeconds: 1.5 } },
+    { type: "user", parent_tool_use_id: null, message: { content: [{ type: "tool_result", tool_use_id: "f1", is_error: true, content: [{ type: "text", text: "Fetch failed: 403 Bearer abcdefghijkl" }] }] } },
+    // The API's own web tools: allowed with the web profile, results in the assistant message.
+    { type: "assistant", message: { content: [
+      { type: "server_tool_use", id: "srv1", name: "web_search", input: { query: "sea otters" } },
+      { type: "web_search_tool_result", tool_use_id: "srv1", content: [{ type: "web_search_result", title: "Sea otter", url: "https://example.org/sea", encrypted_content: "x" }] },
+    ] } },
+    { type: "result", subtype: "success", is_error: false, result: "done" },
+  ]) });
+  const res = await run(adapter, "claude", { profile: "web" });
+  expect(res.result?.text).toBe("done");
+  const events = res.events.map(event => event.type === "tool_done" && event.id === "f1" ? { ...event, durationMs: 0 } : event);
+  expect(events).toEqual([
+    { type: "tool", name: "WebSearch", id: "s1", input: { kind: "search", query: "otters" } },
+    { type: "tool", name: "WebFetch", id: "f1", input: { kind: "fetch", url: "https://example.com/a?token=%E2%80%A6&x=1" } },
+    { type: "tool_done", id: "s1", ok: true, durationMs: 1500, sources: [{ title: "Otter", url: "https://en.wikipedia.org/wiki/Otter" }], summary: "1 result" },
+    { type: "tool_done", id: "f1", ok: false, durationMs: 0, summary: "Fetch failed: 403 Bearer …" },
+    { type: "tool", name: "web_search", id: "srv1", input: { kind: "search", query: "sea otters" } },
+    expect.objectContaining({ type: "tool_done", id: "srv1", ok: true, sources: [{ title: "Sea otter", url: "https://example.org/sea" }], summary: "1 result" }),
+  ]);
+  // The text profile still refuses the API's web tools.
+  expect((await run(new ClaudeAdapter({ bin: "/bin/true", query: messages([
+    { type: "assistant", message: { content: [{ type: "server_tool_use", id: "srv1", name: "web_search", input: { query: "x" } }] } },
+    { type: "result", subtype: "success", is_error: false, result: "nope" },
+  ]) }), "claude", {})).error?.code).toBe("AGENT_PROFILE_VIOLATION");
+});
+
 test("codex: cancel interrupts the turn, and a dead runtime is replaced", async () => {
   const adapter = fakeCodex();
   try {
@@ -81,7 +135,7 @@ test("claude: forwards per-run HTTP mcpServers and only allows tools from those 
     mcpServers: { einstein: { url: "http://127.0.0.1:4321/mcp", headers: { Authorization: "Bearer tok" } } },
   });
   expect(res.result?.text).toBe("done");
-  expect(res.events).toEqual([{ type: "tool", name: "mcp__einstein__html_render" }]);
+  expect(res.events).toEqual([{ type: "tool", name: "mcp__einstein__html_render", input: { kind: "mcp", server: "einstein", tool: "html_render" } }]);
   expect(seen.mcpServers).toEqual({ einstein: { type: "http", url: "http://127.0.0.1:4321/mcp", headers: { Authorization: "Bearer tok" } } });
   expect(seen.allowedTools).toEqual(["mcp__einstein__*"]);
   expect(await seen.canUseTool("mcp__einstein__html_preview")).toMatchObject({ behavior: "allow" });

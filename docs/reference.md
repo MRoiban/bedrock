@@ -2008,9 +2008,23 @@ const { text, value, model } = await agents.run({
 });
 ```
 
-`onEvent` receives `{ type: "text", text }` answer chunks, `{ type: "tool", name }` when the agent uses a tool its
-profile allows, and `{ type: "reasoning", text }` chunks of the model's visible reasoning (Codex reasoning
-summaries, Claude thinking, ACP thought chunks), when the vendor shows any. `agents.models()` returns
+`onEvent` receives `{ type: "text", text, commentary? }` answer chunks, `{ type: "tool", name, id?, input? }` when
+the agent uses a tool its profile allows, `{ type: "tool_done", id, ok, durationMs?, input?, summary?, sources? }`
+when that call ends, and `{ type: "reasoning", text }` chunks of the model's visible reasoning (Codex reasoning
+summaries, Claude thinking, ACP thought chunks), when the vendor shows any.
+
+- `commentary: true` marks text the model says on its way to the answer ("I'll check the census"); only Codex
+  says which messages are commentary. The run's `text` is the final answer without it.
+- `input` says what a tool was given: `{ kind: "search", query, queries? }`, `{ kind: "fetch", url }`,
+  `{ kind: "find", pattern, url? }` (Codex searching within a page) or `{ kind: "mcp", server, tool, args? }`.
+  Claude gives it on `tool`; Codex web search only on `tool_done`. MCP `args` keep at most six small scalars:
+  strings over 1 KB, keys like `html`, `content` or `data`, and anything named like a credential are left out.
+- `tool_done` has `summary` ("17 results", "HTTP 200", or a failure's first line) and `sources` (up to 20
+  `{ title, url }` from search results). Tool output, page text and snippets are never forwarded. Addresses lose
+  user info and secret-looking query values; free text loses bearer tokens and keys.
+- A call has a `tool_done` only when the vendor reports its end; a cancelled or failed run may leave calls without
+  one. Codex `name`s are `webSearch` and `<server>:<tool>`; Claude's are `WebSearch`, `WebFetch`, `web_search`,
+  `web_fetch` (the API's own web tools, allowed by the same `web` profile) and `mcp__<server>__<tool>`. `agents.models()` returns
 `{ codex, claude, antigravity }`, each a list of `{ id, name, description?, efforts, defaultEffort?, images,
 default? }` from the vendor's own client interface (Codex `model/list`, the Agent SDK's `supportedModels()`
 on a session that is never prompted, ACP's session model list), cached ten minutes; a vendor that cannot list
@@ -2046,7 +2060,8 @@ daemon's loopback port with the provider's `Host`, never through the tunnel. Mis
 (`actor` is `{ email }` or null; `images` is at most 16 `{ mime, data }` with base64 `data` and no `data:` prefix,
 20 MB each and 50 MB together before encoding). Rejections before the run are an ordinary error envelope (400
 `INVALID_AGENT_RUN`, 400 `AGENT_EFFORT_UNSUPPORTED`, 403 `AGENT_ACTOR_NOT_OWNER`). Otherwise the response is `application/x-ndjson`: zero or more
-`{ type: "text", text }` / `{ type: "tool", name }` / `{ type: "reasoning", text }` lines, then exactly one `{ type: "done", text, value?, model }`
+`{ type: "text", text, commentary? }` / `{ type: "tool", name, id?, input? }` / `{ type: "tool_done", id, ok, durationMs?, input?, summary?, sources? }` /
+`{ type: "reasoning", text }` lines, then exactly one `{ type: "done", text, value?, model }`
 or `{ type: "error", error: { code, message, hint } }`. Closing the request cancels the run. `GET /v1/status` returns
 the status envelope, `GET /v1/models` the models envelope.
 

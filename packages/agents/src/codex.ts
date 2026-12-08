@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentEnv } from "./proc";
 import { RpcChild } from "./rpc";
+import { cleanSources, codexWebInput, failureSummary, mcpInput } from "./tool-events";
 import { fail, parseAnswer, violation, type Adapter, type ModelInfo, type Profile, type ProviderStatus, type RunEvent, type RunMcpServer, type RunRequest, type RunResult } from "./types";
 
 /**
@@ -25,7 +26,13 @@ const ALLOWED: Record<Profile, Set<string>> = { text: new Set(), web: new Set(["
 const RECYCLE_AFTER_THREADS = 200;
 const IDLE_STOP_MS = 10 * 60_000;
 
-type Turn = { emit(event: RunEvent): void; profile: Profile; mcpServers: Set<string>; text: string; error?: Error; turnId?: string; finish(error?: Error): void };
+type Turn = {
+  emit(event: RunEvent): void; profile: Profile; mcpServers: Set<string>; text: string; error?: Error; turnId?: string; finish(error?: Error): void;
+  /** Tool items this run may use, by item id, with when they started: only these get a `tool_done`. */
+  tools: Map<string, number>;
+  /** Messages Codex marked as commentary (on its way to the answer), by item id; the last one's text is kept apart. */
+  commentary: Set<string>; lastCommentary: string;
+};
 
 export function threadConfig(profile: Profile, personalMcpServers: string[], runMcpServers?: Record<string, RunMcpServer>) {
   const mcp_servers: Record<string, unknown> = Object.fromEntries(personalMcpServers.map(name => [name, { enabled: false }]));
@@ -134,7 +141,7 @@ export class CodexAdapter implements Adapter {
       this.threads++;
       const allowedMcp = new Set(Object.keys(request.mcpServers ?? {}));
       const done = new Promise<void>((resolve, reject) => {
-        this.turns.set(threadId!, { emit, profile: request.profile, mcpServers: allowedMcp, text: "", finish: error => error ? reject(error) : resolve() });
+        this.turns.set(threadId!, { emit, profile: request.profile, mcpServers: allowedMcp, text: "", tools: new Map(), commentary: new Set(), lastCommentary: "", finish: error => error ? reject(error) : resolve() });
       });
       done.catch(() => {}); // awaited below; this only keeps an early failure from counting as unhandled
       const turn = this.turns.get(threadId)!;
@@ -151,8 +158,10 @@ export class CodexAdapter implements Adapter {
         if (turn.error || signal.aborted) rpc.call("turn/interrupt", { threadId, turnId: turn.turnId }).catch(() => {});
         await done;
       } finally { signal.removeEventListener("abort", interrupt); }
-      if (!turn.text.trim()) throw fail("AGENT_FAILED", "Codex returned an empty answer.", "Retry the run.");
-      return { text: turn.text, model: started.model ?? request.model ?? null, ...(request.schema ? { value: parseAnswer(turn.text) } : {}) };
+      // A turn that only ever commented (no final message) still answered with that.
+      const text = turn.text.trim() ? turn.text : turn.lastCommentary;
+      if (!text.trim()) throw fail("AGENT_FAILED", "Codex returned an empty answer.", "Retry the run.");
+      return { text, model: started.model ?? request.model ?? null, ...(request.schema ? { value: parseAnswer(text) } : {}) };
     } finally {
       if (threadId) this.turns.delete(threadId);
       // A kept thread was only needed while its turn ran (the bridge checks it then); it must not pile up with its pictures.
@@ -198,18 +207,29 @@ export class CodexAdapter implements Adapter {
     }
     const turn = this.turns.get(params.threadId);
     if (!turn) return;
-    if (method === "item/agentMessage/delta") turn.emit({ type: "text", text: params.delta });
+    if (method === "item/agentMessage/delta") turn.emit({ type: "text", text: params.delta, ...(turn.commentary.has(params.itemId) ? { commentary: true as const } : {}) });
+    else if (method === "item/started" && params.item?.type === "agentMessage" && params.item.phase === "commentary") turn.commentary.add(params.item.id);
     else if (method === "item/reasoning/summaryTextDelta") turn.emit({ type: "reasoning", text: params.delta });
     else if (method === "item/reasoning/summaryPartAdded") turn.emit({ type: "reasoning", text: "\n\n" });
     else if (method === "item/started" && TOOL_ITEMS.has(params.item?.type)) {
-      if (params.item.type === "mcpToolCall" && typeof params.item.server === "string" && turn.mcpServers.has(params.item.server)) {
-        turn.emit({ type: "tool", name: `${params.item.server}:${params.item.tool ?? "mcp"}` });
-      } else if (ALLOWED[turn.profile].has(params.item.type)) {
-        turn.emit({ type: "tool", name: params.item.type });
+      const item = params.item;
+      const id = typeof item.id === "string" ? item.id : undefined;
+      if (id) turn.tools.set(id, typeof item.startedAtMs === "number" ? item.startedAtMs : Date.now());
+      if (item.type === "mcpToolCall" && typeof item.server === "string" && turn.mcpServers.has(item.server)) {
+        const tool = item.tool ?? "mcp";
+        turn.emit({ type: "tool", name: `${item.server}:${tool}`, ...(id ? { id, input: mcpInput(item.server, tool, item.arguments) } : {}) });
+      } else if (ALLOWED[turn.profile].has(item.type)) {
+        // Codex fills in a search's query only when it completes; the `tool_done` carries it.
+        turn.emit({ type: "tool", name: item.type, ...(id ? { id } : {}) });
       } else {
+        if (id) turn.tools.delete(id);
         this.stopTurn(rpc, params.threadId, turn, violation("codex", params.item.type));
       }
-    } else if (method === "item/completed" && params.item?.type === "agentMessage") turn.text = params.item.text ?? turn.text;
+    } else if (method === "item/completed" && params.item?.type === "agentMessage") {
+      // The answer is the last message that is not commentary.
+      if (turn.commentary.has(params.item.id)) turn.lastCommentary = params.item.text ?? turn.lastCommentary;
+      else turn.text = params.item.text ?? turn.text;
+    } else if (method === "item/completed" && typeof params.item?.id === "string" && turn.tools.has(params.item.id)) turn.emit(toolDone(params.item, turn.tools));
     else if (method === "error" && params.willRetry === false) turn.error ??= turnError(params.error?.codexErrorInfo, params.error?.message ?? "unknown error");
     else if (method === "turn/completed") {
       const { status, error } = params.turn ?? {};
@@ -238,4 +258,20 @@ export class CodexAdapter implements Adapter {
     this.idle = setTimeout(() => { if (this.turns.size === 0) void this.stop(); }, IDLE_STOP_MS);
     this.idle.unref?.();
   }
+}
+
+/** The end of a tool item this run was allowed: how it went and, for web search, what it did and found. */
+function toolDone(item: any, started: Map<string, number>): RunEvent {
+  const startedAt = started.get(item.id)!;
+  started.delete(item.id);
+  const durationMs = typeof item.durationMs === "number" ? item.durationMs
+    : typeof item.completedAtMs === "number" ? Math.max(0, item.completedAtMs - startedAt) : Math.max(0, Date.now() - startedAt);
+  const ok = item.status === undefined ? true : item.status === "completed" && !item.error;
+  const summary = !ok ? failureSummary(item.error?.message ?? `${item.type} ${item.status}`) : undefined;
+  if (item.type === "webSearch") {
+    const input = codexWebInput(item);
+    const sources = cleanSources(item.results);
+    return { type: "tool_done", id: item.id, ok, durationMs, ...(input ? { input } : {}), ...(sources ? { sources, summary: `${sources.length} result${sources.length === 1 ? "" : "s"}` } : {}), ...(summary ? { summary } : {}) };
+  }
+  return { type: "tool_done", id: item.id, ok, durationMs, ...(summary ? { summary } : {}) };
 }
