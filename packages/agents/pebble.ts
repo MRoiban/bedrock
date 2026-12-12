@@ -1,10 +1,9 @@
 import { definePebble, desc, detached, query, service } from "bedrock";
-import { AcpAdapter } from "./src/acp";
 import { ClaudeAdapter } from "./src/claude";
 import { CodexAdapter } from "./src/codex";
 import { Runs, type Caps } from "./src/runs";
 import { runs, schema } from "./src/schema";
-import type { Adapter, Provider } from "./src/types";
+import { fail, type Adapter, type Provider } from "./src/types";
 
 const VERSION = "0.1.0";
 const env = process.env;
@@ -12,15 +11,18 @@ const count = (value: string | undefined, fallback: number) => Math.max(1, Math.
 
 /**
  * Bedrock's agent provider. Other pebbles call it through `bedrock/agents`; it alone starts agent CLIs.
- * Each vendor is driven through the interface that vendor gives to client apps, with the login already on
- * this host: Codex's app-server, Anthropic's Agent SDK, and the Agent Client Protocol for Antigravity.
+ * Only enable vendors that can restrict tools before execution.
  */
 export function createPebble(adapters?: Partial<Record<Provider, Adapter>>, caps?: Partial<Caps>) {
-  const antigravity = env.AGENTS_ANTIGRAVITY_BIN ?? Bun.which("agy") ?? Bun.which("antigravity") ?? undefined;
+  const reason = "Antigravity cannot disable its built-in tools before a run.";
   const all: Record<Provider, Adapter> = {
     codex: new CodexAdapter({ version: VERSION, ...(env.AGENTS_CODEX_BIN ? { bin: env.AGENTS_CODEX_BIN } : {}), ...(env.AGENTS_CODEX_HOME ? { home: env.AGENTS_CODEX_HOME } : {}) }),
     claude: new ClaudeAdapter(env.AGENTS_CLAUDE_BIN ? { bin: env.AGENTS_CLAUDE_BIN } : {}),
-    antigravity: new AcpAdapter({ provider: "antigravity", label: "Antigravity", command: antigravity, args: ["acp"], version: VERSION, signIn: "Run `agy` as the daemon user and sign in with Google, then retry." }),
+    antigravity: {
+      async status() { return { available: false, reason }; },
+      async run() { throw fail("AGENT_PROFILE_UNSUPPORTED", reason, "Choose Codex or Claude."); },
+      async stop() {},
+    },
     ...adapters,
   };
   // Claude runs one CLI process (about 300 MB) per run; Codex shares one process between runs.
@@ -37,7 +39,7 @@ export function createPebble(adapters?: Partial<Record<Provider, Adapter>>, caps
     },
     routes: {
       "POST /v1/runs": detached((request, _server, ctx) => engine.handle(request, ctx)),
-      "GET /v1/status": detached(async () => Response.json({ ok: true, value: await engine.status() }, { headers: { "cache-control": "no-store" } })),
+      "GET /v1/status": detached(async (_request, _server, ctx) => Response.json({ ok: true, value: await engine.status(ctx) }, { headers: { "cache-control": "no-store" } })),
     },
   });
 }

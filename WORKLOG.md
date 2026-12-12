@@ -1,5 +1,14 @@
 # Work log
 
+## Agent hardening (2026-12-12)
+Local changes only. The provider and Typewriter (`feat/agents-provider`, `f8f7701`) still need a coordinated rollout.
+Set Typewriter's `AGENTS_OWNER` to match the provider's confirmed owner before deploying Typewriter.
+Deploy the provider before any caller using the new `job: true` wire format. The existing Typewriter
+client already sends an email. Antigravity stays disabled until it can restrict tools before execution.
+Codex 0.177.1 includes global instructions even with `project_doc_max_bytes=0`. Mock tests confirmed that
+explicit base and developer instructions replace custom configuration but cannot suppress global
+`AGENTS.md`. The provider refuses homes containing those files. The installed CLI ran 208 mock turns at concurrency four through two successive app-servers, with no failures or personal markers in requests. No live logins were used in these checks.
+
 ## Now (checked 2026-11-08)
 Goal: built-in observability, alerting, `bedrock test`, a monitoring pebble and an off-box watcher, per `docs/design/observability/DESIGN.md` (owner decisions there are binding). M0–M5 are built, reviewed (Rottweiler budget spent on both the core and M5) and live.
 

@@ -10,11 +10,12 @@ export function launch(command: string, args: string[], options: { cwd?: string;
 
 /** Kills the child and everything it started. */
 export function killTree(child: Child, signal: NodeJS.Signals = "SIGKILL") {
-  if (child.pid === undefined || child.exitCode !== null) return;
+  // A POSIX process group can outlive its leader.
+  if (!child.pid || (process.platform === "win32" && child.exitCode !== null)) return;
   try { process.platform === "win32" ? child.kill(signal) : process.kill(-child.pid, signal); } catch { /* already gone */ }
 }
 
-export const exited = (child: Child) => new Promise<void>(resolve => child.exitCode !== null ? resolve() : child.once("exit", () => resolve()));
+export const exited = (child: Child) => new Promise<void>(resolve => child.exitCode !== null || child.signalCode !== null || !child.pid ? resolve() : child.once("exit", () => resolve()));
 
 /** Calls `onLine` for each newline-delimited JSON value on a stream. Lines that are not JSON are skipped. */
 export function readJsonLines(stream: NodeJS.ReadableStream, onLine: (value: any) => void) {

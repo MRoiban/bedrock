@@ -17,8 +17,7 @@ const Body = v.object({
   effort: v.optional(v.picklist(["low", "medium", "high", "xhigh"])),
   schema: v.optional(v.record(v.string(), v.unknown())),
   timeoutMs: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1000), v.maxValue(45 * MINUTE)), 2 * MINUTE),
-  /** The person whose action started the run, or null for a job. */
-  actor: v.optional(v.nullable(v.object({ email: v.string() })), null),
+  actor: v.union([v.object({ email: v.string() }), v.literal("job")]),
 });
 
 export type Caps = Record<Provider, number>;
@@ -27,7 +26,7 @@ export class Runs {
   private gates: Record<Provider, Gate>;
   private live = new Set<AbortController>();
   private stopping = false;
-  private statusCache?: { at: number; value: Promise<Record<Provider, ProviderStatus & { load: Gate["load"] }>> };
+  private statusCache?: { at: number; value: Promise<Record<Provider, ProviderStatus>> };
 
   constructor(private adapters: Record<Provider, Adapter>, caps: Caps, private owner?: string) {
     this.gates = { codex: new Gate(caps.codex), claude: new Gate(caps.claude), antigravity: new Gate(caps.antigravity) };
@@ -37,24 +36,28 @@ export class Runs {
   async handle(request: Request, ctx: DetachedContext): Promise<Response> {
     try {
       const parsed = v.safeParse(Body, await request.json().catch(() => null));
-      if (!parsed.success) throw fail("INVALID_AGENT_RUN", `The run request is not valid: ${parsed.issues[0].message}`, "Send { prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor? }.");
+      if (!parsed.success) throw fail("INVALID_AGENT_RUN", `The run request is not valid: ${parsed.issues[0].message}`, "Send { prompt, actor, provider?, profile?, model?, effort?, schema?, timeoutMs? }.");
       const { actor, ...run } = parsed.output;
-      this.checkActor(ctx, actor);
+      this.checkOwner(ctx, actor);
       return this.stream(run as RunRequest, ctx.token?.name ?? ctx.user?.email ?? "unknown", ctx, request.signal);
     } catch (error) {
       const known = error instanceof BedrockError ? error : fail("AGENT_FAILED", (error as Error).message, "Check `bedrock logs agents`.");
-      const status = known.code === "AGENT_ACTOR_NOT_OWNER" ? 403 : known.code === "INVALID_AGENT_RUN" ? 400 : 500;
+      const status = known.code === "AGENT_ACTOR_NOT_OWNER" ? 403
+        : known.code === "INVALID_AGENT_RUN" ? 400
+        : known.code === "AGENTS_NOT_CONFIGURED" || known.code === "AGENT_INTERRUPTED" ? 503 : 500;
       return Response.json({ ok: false, error: known.toJSON() }, { status });
     }
   }
 
-  status() {
+  async status(ctx: DetachedContext) {
+    this.checkOwner(ctx);
     if (!this.statusCache || Date.now() - this.statusCache.at > MINUTE) {
-      const value = Promise.all(PROVIDERS.map(async name => [name, { ...await this.adapters[name].status(), load: this.gates[name].load }] as const))
-        .then(entries => Object.fromEntries(entries) as Record<Provider, ProviderStatus & { load: Gate["load"] }>);
+      const value = Promise.all(PROVIDERS.map(async name => [name, await this.adapters[name].status()] as const))
+        .then(entries => Object.fromEntries(entries) as Record<Provider, ProviderStatus>);
       this.statusCache = { at: Date.now(), value };
     }
-    return this.statusCache.value;
+    const statuses = await this.statusCache.value;
+    return Object.fromEntries(PROVIDERS.map(name => [name, { ...statuses[name], load: this.gates[name].load }]));
   }
 
   /** Ends every run in flight (callers get AGENT_INTERRUPTED) and stops the agent processes. */
@@ -65,15 +68,11 @@ export class Runs {
     await Promise.all(Object.values(this.adapters).map(adapter => adapter.stop()));
   }
 
-  /**
-   * The vendors' subscription terms let a plan answer its owner's requests, not other people's. The owner is
-   * the AGENTS_OWNER email; without it, whoever minted the calling token. Both the token's user and the person
-   * who started the run must be the owner. Jobs (no actor) act for the token's user.
-   */
-  private checkActor(ctx: DetachedContext, actor: { email: string } | null) {
-    const same = (a: string | undefined, b: string | undefined) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
-    const owner = this.owner ?? ctx.user?.email;
-    if (!same(ctx.user?.email, owner) || (actor && !same(actor.email, owner))) {
+  private checkOwner(ctx: DetachedContext, actor?: { email: string } | "job") {
+    if (this.stopping) throw fail("AGENT_INTERRUPTED", "The provider is stopping.", "Retry after the restart.");
+    const owner = this.owner?.trim().toLowerCase();
+    if (!owner) throw fail("AGENTS_NOT_CONFIGURED", "No agent owner is configured.", "Set AGENTS_OWNER on the agents pebble and restart it.");
+    if (ctx.user?.email?.toLowerCase() !== owner || (actor && actor !== "job" && actor.email.toLowerCase() !== owner)) {
       throw fail("AGENT_ACTOR_NOT_OWNER", "Agent runs use the host owner's AI subscriptions and only run for the owner.", "Sign in as the owner, or hide this feature from other users.");
     }
   }
@@ -98,12 +97,13 @@ export class Runs {
     let model: string | null = run.model ?? null;
     let timedOut = false;
     const leave = () => stop.abort();
-    gone.addEventListener("abort", leave, { once: true });
+    if (gone.aborted) leave(); else gone.addEventListener("abort", leave, { once: true });
     this.live.add(stop);
     let release: (() => void) | undefined;
     let timer: Timer | undefined;
     try {
       release = await this.gates[run.provider].enter(run.timeoutMs > LONG_MS, stop.signal);
+      if (stop.signal.aborted) throw fail("AGENT_CANCELLED", "The run was cancelled.", "Start it again if needed.");
       began = Date.now();
       timer = setTimeout(() => { timedOut = true; stop.abort(); }, run.timeoutMs);
       const result = await this.adapters[run.provider].run(run, send, stop.signal);

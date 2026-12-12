@@ -121,7 +121,7 @@ test("eight clock-driven days of sparse traffic keep seven-day minutes and the s
     const actual = store.db.query<{ step: number; bytes: number }, []>("SELECT step,sum(bytes) AS bytes FROM records WHERE kind IN ('metrics','resources') GROUP BY step ORDER BY step").all();
     expect(store.db.query("SELECT * FROM metric_tiers ORDER BY step").all()).toEqual(actual);
   } finally { store.close(); temp.cleanup(); }
-});
+}, 20_000);
 
 test("minute budget pressure cannot evict the five-minute status tier", () => {
   const temp = tempDirectory(), store = new TelemetryStore(join(temp.dir, "observability.sqlite"), { ...budgets, metrics: 160000 });

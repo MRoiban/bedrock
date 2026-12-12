@@ -56,7 +56,8 @@ export default definePebble({ name: "sample", access: "public",
     expect(membership).toContain("/pebbles/sample-");
     let previous = performance.now(), lag = 0;
     timer = setInterval(() => { const now = performance.now(); lag = Math.max(lag, now - previous - 5); previous = now; }, 5);
-    const deadline = Date.now() + 15000;
+    // Kernel reclaim waits on swap I/O. Measure daemon responsiveness independently below.
+    const deadline = Date.now() + 60000;
     let after = await record();
     while (after.memory.hibernated_at === null && Date.now() < deadline) { await Bun.sleep(20); after = await record(); }
     clearInterval(timer);

@@ -760,7 +760,7 @@ routes: { "POST /api/rewrite": detached(async (request, _server, ctx) => {
   const { text } = await request.json();
   const answer = await agents.run({
     prompt: `Rewrite this more plainly:\n\n${text}`,
-    user: ctx.user,                 // required: who asked. Pass null from a job.
+    user: ctx.user,                 // anonymous requests are refused
     schema: { type: "object", properties: { rewrite: { type: "string" } }, required: ["rewrite"], additionalProperties: false },
     signal: request.signal,         // the run stops when the browser goes away
   });
@@ -768,25 +768,32 @@ routes: { "POST /api/rewrite": detached(async (request, _server, ctx) => {
 }) },
 ```
 
-Options: `provider` (`"codex"` default, `"claude"`, `"antigravity"`), `profile` (`"text"` default: the agent sees
-only your prompt; `"web"`: it may also search the web; Antigravity has no `web`), `model`, `effort`
+Options include `provider` (`"codex"` by default or `"claude"`), `profile` (`"text"` by default for prompt-only
+runs or `"web"` for web search), `model`, `effort`
 (`low`–`xhigh`), `schema` (JSON Schema, answer returned parsed as `value`), `timeoutMs` (default 2 minutes, at
 most 45), `signal`, `onEvent` (`{ type: "text", text }` chunks and `{ type: "tool", name }`). The result is
-`{ text, value?, model }`. `agents.status()` tells you which providers can run and why not.
+`{ text, value?, model }`. `agents.status()` includes live `load` (running, waiting, cap) and
+vendor details (availability, reason, account, version and limits when available) cached for up to one minute.
+Antigravity reports unavailable and rejects both profiles until its CLI can disable built-in tools.
 
 Rules:
 
 - Call it from a detached route, a `{ transaction: false }` job, a socket or a service: a run takes seconds to
   minutes and must never hold a database slot.
-- Runs use the host owner's AI subscriptions and only run for the owner (the provider's `AGENTS_OWNER`). A run started by anyone else throws
-  `AGENT_ACTOR_NOT_OWNER`: hide AI features from other users rather than passing `user: null`.
+- Runs and status require the provider's `AGENTS_OWNER` email. For user actions always pass `user: ctx.user`.
+  Anonymous or non-owner runs throw `AGENT_ACTOR_NOT_OWNER`. Hide AI features from other users.
+  For an owner job use `agents.run({ prompt, job: true })`. Never forward a client-supplied job flag or actor.
 - There are no threads. Put the history you need in the prompt, and keep it in your own tables.
 - Agents get no tools from your pebble and cannot touch files. Fetch what the agent needs and put it in the prompt.
 - Errors are `BedrockError`s with codes such as `AGENT_BUSY`, `AGENT_TIMEOUT`, `AGENT_RATE_LIMITED`,
   `AGENT_SIGNED_OUT`, `AGENT_UNAVAILABLE`, `AGENT_INTERRUPTED`, `AGENT_PROFILE_VIOLATION`; show the message, and
   retry only `AGENT_BUSY` and `AGENT_INTERRUPTED`.
 
-Setup, once per pebble (the owner runs this on the host):
+On the provider, set the required `AGENTS_OWNER` secret to the subscription owner's creator email and
+restart. Codex refuses a home containing `AGENTS.md` or `AGENTS.override.md`. In that case sign in to a
+clean Codex home and set `AGENTS_CODEX_HOME` on the provider.
+
+The owner then configures each caller on the host.
 
 ```sh
 bedrock pebble-token create agents --name <pebble> --permissions profile:caller --as <owner email> --json

@@ -77,11 +77,16 @@ test("real application socket relays close on session expiry and independent rev
   } finally { registry.stop(); await proxy.stop(true); await runtime.stop(); db.close(); temp.cleanup(); }
 });
 
+// An 8 MiB burst can fit entirely in the two loopback connections' buffers.
+// Reuse the payload so allocation cannot slow the sender below the relay.
+const burstFrames = 512;
+
 async function socketLimitsDaemon() {
   const temp = tempDirectory();
   const dir = join(temp.dir, "pebble");
   await Bun.write(join(dir, "pebble.ts"), `
     import { definePebble, socket } from ${JSON.stringify(resolve(import.meta.dir, "../src/config/index.ts"))};
+    const frame = "x".repeat(64 * 1024);
     export default definePebble({ name: "limits", access: "public", sync: true,
       sockets: {
         "/large": socket({ maxMessageSize: "16mb", message(ws, data) { ws.send(data); } }),
@@ -89,14 +94,14 @@ async function socketLimitsDaemon() {
         "/default": socket({ message(ws, data) { ws.send(data); } }),
         "/burst": socket({ message(ws) {
           let buffered = 0, backpressured = false;
-          for (let i = 0; i < 128; i++) {
-            backpressured = ws.send("x".repeat(64 * 1024)) === -1 || backpressured;
+          for (let i = 0; i < ${burstFrames}; i++) {
+            backpressured = ws.send(frame) === -1 || backpressured;
             buffered = Math.max(buffered, ws.getBufferedAmount());
           }
           ws.send(JSON.stringify({ buffered, backpressured }));
         } }),
         "/bounded": socket({ backpressureLimit: "1kb", message(ws) {
-          for (let i = 0; i < 128; i++) ws.send("x".repeat(64 * 1024));
+          for (let i = 0; i < ${burstFrames}; i++) ws.send(frame);
         } }),
       }
     });
@@ -144,7 +149,7 @@ test("real daemon keeps an unconfigured application burst alive for a paused con
     expect(ws.readyState).toBe(WebSocket.OPEN);
     (ws as WebSocket & { resume(): boolean }).resume();
     const stats = await complete;
-    expect(received).toBe(128);
+    expect(received).toBe(burstFrames);
     expect(stats.backpressured).toBe(true);
     expect(stats.buffered).toBeGreaterThan(1024 ** 2);
 

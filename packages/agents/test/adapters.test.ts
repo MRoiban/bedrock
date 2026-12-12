@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AcpAdapter } from "../src/acp";
 import { ClaudeAdapter } from "../src/claude";
@@ -7,10 +9,12 @@ import type { Adapter, Provider, RunEvent, RunRequest } from "../src/types";
 
 const fake = (name: string) => [join(import.meta.dir, name)];
 // The adapter runs `<bin> app-server`; a wrapper script lets Bun stand in for the binary.
-const codexBin = join(import.meta.dir, "fake-codex.sh");
+const home = await mkdtemp(join(tmpdir(), "fake-codex-"));
+afterAll(() => rm(home, { recursive: true, force: true }));
+const codexBin = join(home, "fake-codex.sh");
 await Bun.write(codexBin, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "fake-codex.ts")}"\n`);
 await Bun.spawn(["chmod", "+x", codexBin]).exited;
-const fakeCodex = () => new CodexAdapter({ bin: codexBin, version: "test" });
+const fakeCodex = () => new CodexAdapter({ bin: codexBin, version: "test", home });
 const acp = (env?: Record<string, string>) => { Object.assign(process.env, env); return new AcpAdapter({ provider: "antigravity", label: "Antigravity", command: process.execPath, args: fake("fake-acp.ts"), version: "test", signIn: "Sign in." }); };
 
 async function run(adapter: Adapter, provider: Provider, request: Partial<RunRequest>, signal = new AbortController().signal) {
@@ -101,6 +105,11 @@ test("claude: runs through the Agent SDK with no tools, settings or MCP servers"
   expect(await seen.canUseTool("Bash")).toMatchObject({ behavior: "deny" });
   expect(Object.keys(seen.env).some(key => key.startsWith("AGENTS_") || key.startsWith("BEDROCK_"))).toBe(false);
 
+  const malformed = new ClaudeAdapter({ bin: "/bin/true", query: messages([
+    { type: "result", subtype: "success", is_error: false, result: "not structured" },
+  ]) });
+  expect((await run(malformed, "claude", { schema: { type: "object" } })).error?.code).toBe("AGENT_BAD_OUTPUT");
+
   const tool = new ClaudeAdapter({ bin: "/bin/true", query: messages([
     { type: "assistant", message: { content: [{ type: "tool_use", name: "Bash" }] } },
     { type: "result", subtype: "success", is_error: false, result: "done" },
@@ -114,4 +123,42 @@ test("claude: runs through the Agent SDK with no tools, settings or MCP servers"
   expect(seen.tools).toEqual(["WebSearch", "WebFetch"]);
   const failed = new ClaudeAdapter({ bin: "/bin/true", query: messages([{ type: "result", subtype: "error_during_execution", is_error: true }]) });
   expect((await run(failed, "claude", {})).error?.code).toBe("AGENT_FAILED");
+});
+
+test("codex: cancelling during thread/start never sends the prompt", async () => {
+  const adapter = fakeCodex();
+  const controller = new AbortController();
+  try {
+    const pending = run(adapter, "codex", { model: "delayed", prompt: "CANCELLED" }, controller.signal);
+    const starting = Bun.file(join(home, "starting"));
+    for (let i = 0; i < 100 && !await starting.exists(); i++) await Bun.sleep(10);
+    expect(await starting.exists()).toBe(true);
+    controller.abort();
+    expect((await pending).error?.code).toBe("AGENT_CANCELLED");
+    await Bun.sleep(250);
+    expect(await Bun.file(join(home, "sent")).exists()).toBe(false);
+  } finally { await adapter.stop(); }
+});
+
+test("codex: recycle waits for starters and blocks new admission even under continuous load", async () => {
+  const adapter = new CodexAdapter({ bin: codexBin, version: "test", home, recycleAfter: 2 });
+  const held = new AbortController();
+  const pid = async (model?: string) => (await run(adapter, "codex", { prompt: "PID", ...(model ? { model } : {}) })).result?.text;
+  try {
+    const [first, delayed, next] = await Promise.all([pid(), pid("delayed"), pid()]);
+    expect(first).toBeDefined();
+    expect(delayed).toBe(first);
+    expect(next).toBeDefined();
+    expect(next).not.toBe(first);
+
+    const ongoing = run(adapter, "codex", { prompt: "HANG" }, held.signal);
+    const waiting = pid();
+    const cancelled = await run(adapter, "codex", {}, AbortSignal.timeout(100));
+    expect(cancelled.error?.code).toBe("AGENT_CANCELLED");
+    held.abort();
+    expect((await ongoing).error?.code).toBe("AGENT_CANCELLED");
+    const fresh = await waiting;
+    expect(fresh).toBeDefined();
+    expect(fresh).not.toBe(next);
+  } finally { held.abort(); await adapter.stop(); }
 });

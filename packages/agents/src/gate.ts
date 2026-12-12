@@ -14,6 +14,7 @@ export class Gate {
   get load() { return { running: this.running, waiting: this.waiting.length, cap: this.cap }; }
 
   async enter(long: boolean, signal: AbortSignal): Promise<() => void> {
+    if (signal.aborted) throw fail("AGENT_CANCELLED", "The run was cancelled.", "Start it again if needed.");
     if (!this.fits(long)) {
       if (this.waiting.length >= this.queueMax) throw fail("AGENT_BUSY", "Too many agent runs are already waiting.", "Retry in a moment.");
       await new Promise<void>((resolve, reject) => {

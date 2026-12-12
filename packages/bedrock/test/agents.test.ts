@@ -19,7 +19,7 @@ export default definePebble({ name: "agents", access: "creators", tokens: { prof
   "POST /v1/runs": detached(async (request, _server, ctx) => {
     const body = await request.json();
     seen.callers.push(ctx.token?.name ?? "none");
-    if (body.actor && body.actor.email !== ctx.user?.email) return Response.json({ ok: false, error: { code: "AGENT_ACTOR_NOT_OWNER", message: "Owner only.", hint: "Sign in as the owner." } }, { status: 403 });
+    if (body.actor !== "job" && body.actor?.email !== ctx.user?.email) return Response.json({ ok: false, error: { code: "AGENT_ACTOR_NOT_OWNER", message: "Owner only.", hint: "Sign in as the owner." } }, { status: 403 });
     const line = (value: unknown) => new TextEncoder().encode(JSON.stringify(value) + "\\n");
     return new Response(new ReadableStream({
       async start(controller) {
@@ -45,7 +45,7 @@ export default definePebble({ name: "writer", access: "public", routes: {
   })),
   "GET /status": publicRoute(detached(async () => Response.json(await agents.status()))),
   "GET /job": publicRoute(() => Response.json({ fromJob })),
-}, jobs: { nightly: job("0 3 * * *", async () => { fromJob = (await agents.run({ prompt: "job", user: null })).text; }, { transaction: false }) } });`;
+}, jobs: { nightly: job("0 3 * * *", async () => { fromJob = (await agents.run({ prompt: "job", job: true })).text; }, { transaction: false }) } });`;
 
 test("a pebble runs an agent through the provider pebble: token, loopback, stream, cancel, job", async () => {
   const temp = tempDirectory();
@@ -67,7 +67,7 @@ test("a pebble runs an agent through the provider pebble: token, loopback, strea
     const writer = (path: string, init: RequestInit = {}) => fetch(new URL(path, daemon.server.url), { ...init, headers: { host: "writer.example.test", "content-type": "application/json", ...init.headers } });
     const ask = (body: unknown, init: RequestInit = {}) => writer("/ask", { method: "POST", body: JSON.stringify(body), ...init });
 
-    const unconfigured = await (await ask({ prompt: "x" })).json();
+    const unconfigured = await (await ask({ prompt: "x", email })).json();
     expect(unconfigured.code).toBe("AGENTS_NOT_CONFIGURED");
     expect(unconfigured.hint).toContain("bedrock pebble-token create agents");
 
@@ -75,6 +75,7 @@ test("a pebble runs an agent through the provider pebble: token, loopback, strea
     expect(minted.value.token).toStartWith("brk_");
     expect((await api("/api/pebbles/writer/secrets", { method: "PUT", body: JSON.stringify({ set: { AGENTS_URL: "https://agents.example.test", AGENTS_TOKEN: minted.value.token }, restart: true }) })).status).toBe(200);
 
+    expect((await (await ask({ prompt: "anonymous" })).json()).code).toBe("AGENT_ACTOR_NOT_OWNER");
     expect(await (await ask({ prompt: "hello", email })).json()).toEqual({ result: { text: "answer:hello", model: "m" }, events: [{ type: "text", text: "he" }] });
     expect((await (await ask({ prompt: "hello", email: "guest@example.test" })).json()).code).toBe("AGENT_ACTOR_NOT_OWNER");
     expect(await (await writer("/status")).json()).toEqual({ codex: { available: true } });
@@ -84,7 +85,7 @@ test("a pebble runs an agent through the provider pebble: token, loopback, strea
     expect(await (await writer("/job")).json()).toEqual({ fromJob: "answer:job" });
 
     const stop = new AbortController();
-    const slow = ask({ prompt: "slow" }, { signal: stop.signal }).catch(() => null);
+    const slow = ask({ prompt: "slow", email }, { signal: stop.signal }).catch(() => null);
     await Bun.sleep(500);
     stop.abort();
     await slow;

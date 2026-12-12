@@ -25,7 +25,11 @@ export class RpcChild {
     readJsonLines(this.child.stdout, message => this.receive(message));
     this.child.stderr.resume(); // drained and dropped: it can carry credentials
     this.child.on("error", () => this.died());
-    this.child.on("exit", () => this.died());
+    this.child.stdin.on("error", () => this.died());
+    this.child.once("exit", () => {
+      killTree(this.child);
+      this.died();
+    });
   }
 
   handle(handlers: RpcHandlers) { this.handlers = handlers; }
@@ -43,10 +47,11 @@ export class RpcChild {
   notify(method: string, params?: unknown) { this.send(params === undefined ? { method } : { method, params }); }
 
   async stop() {
+    if (!this.child.pid || this.child.exitCode !== null || this.child.signalCode !== null) return;
     this.child.stdin.end();
     killTree(this.child, "SIGTERM");
-    await Promise.race([exited(this.child), Bun.sleep(3000)]);
-    killTree(this.child);
+    const timer = setTimeout(() => killTree(this.child), 3000);
+    try { await exited(this.child); } finally { clearTimeout(timer); }
   }
 
   private send(message: object) {

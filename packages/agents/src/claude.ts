@@ -45,6 +45,7 @@ export class ClaudeAdapter implements Adapter {
     let model: string | null = request.model ?? null;
     let broke: Error | undefined;
     try {
+      if (signal.aborted) throw fail("AGENT_CANCELLED", "The run was cancelled.", "Start it again if needed.");
       const messages = (this.options.query ?? sdkQuery)({ prompt: request.prompt, options: {
         abortController: abort, cwd, env: agentEnv(),
         // Same harness identity a person gets in Claude Code; no settings, hooks or MCP servers of theirs.
@@ -72,6 +73,9 @@ export class ClaudeAdapter implements Adapter {
         } else if (message.type === "result") {
           if (broke) throw broke;
           if (message.subtype !== "success" || message.is_error) throw resultError(message.subtype, "result" in message ? String(message.result) : "");
+          if (request.schema && message.structured_output === undefined) {
+            throw fail("AGENT_BAD_OUTPUT", "Claude did not return structured output.", "Retry, or simplify the schema.");
+          }
           return { text: message.result, model, ...(request.schema ? { value: message.structured_output } : {}) };
         }
       }
