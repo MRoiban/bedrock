@@ -67,7 +67,7 @@ export class CodexAdapter implements Adapter {
   private stopped = false;
   private idle?: Timer;
 
-  constructor(private options: { bin?: string; home?: string; extraArgs?: string[]; version: string; recycleAfter?: number }) {}
+  constructor(private options: { bin?: string; prefixArgs?: string[]; home?: string; extraArgs?: string[]; version: string; recycleAfter?: number }) {}
 
   // Disabling project docs leaves global instructions in place, even for an ephemeral thread.
   private checkHome() {
@@ -186,7 +186,7 @@ export class CodexAdapter implements Adapter {
   }
 
   private async spawn() {
-    const rpc = new RpcChild("Codex", this.options.bin ?? "codex", ["app-server", ...(this.options.extraArgs ?? [])],
+    const rpc = new RpcChild("Codex", this.options.bin ?? "codex", [...(this.options.prefixArgs ?? []), "app-server", ...(this.options.extraArgs ?? [])],
       { env: agentEnv(this.options.home ? { CODEX_HOME: this.options.home } : {}, this.options.bin) }, false);
     this.child = rpc;
     rpc.handle({ notify: (method, params) => this.notified(rpc, method, params), request: (method, params) => this.requested(method, params) });

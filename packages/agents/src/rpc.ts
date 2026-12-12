@@ -22,10 +22,10 @@ export class RpcChild {
 
   constructor(private name: string, command: string, args: string[], options: { cwd?: string; env: Record<string, string> }, private tagged: boolean) {
     this.child = launch(command, args, options);
-    readJsonLines(this.child.stdout, message => this.receive(message));
+    readJsonLines(this.child.stdout, message => this.receive(message), () => this.retire());
     this.child.stderr.resume(); // drained and dropped: it can carry credentials
     this.child.on("error", () => this.died());
-    this.child.stdin.on("error", () => this.died());
+    this.child.stdin.on("error", () => this.retire());
     this.child.once("exit", () => {
       killTree(this.child);
       this.died();
@@ -38,13 +38,22 @@ export class RpcChild {
     if (this.dead) return Promise.reject(this.gone());
     const id = ++this.next;
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(fail("AGENT_UNAVAILABLE", `${this.name} did not answer ${method}.`, "Retry; the agent runtime is restarted when it stops answering.")); }, timeoutMs);
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(fail("AGENT_UNAVAILABLE", `${this.name} did not answer ${method}.`, "Retry after the agent runtime restarts."));
+        this.retire();
+      }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       this.send({ id, method, params });
     });
   }
 
   notify(method: string, params?: unknown) { this.send(params === undefined ? { method } : { method, params }); }
+
+  private retire() {
+    this.died();
+    killTree(this.child);
+  }
 
   async stop() {
     if (!this.child.pid || this.child.exitCode !== null || this.child.signalCode !== null) return;

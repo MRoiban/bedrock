@@ -156,3 +156,30 @@ test("disk-full backup skips one pebble, records warning, cleans temp files and 
     expect(recovered.lastFullSuccess).toBeGreaterThan(0);
   } finally { notice.mockRestore(); await backups.stop(); db.close(); temp.cleanup(); }
 });
+
+test("a broken release leaves the healthy snapshot and identity recoverable", async () => {
+  const temp = tempDirectory(), home = join(temp.dir, "home");
+  const db = await openDaemonDatabase(home);
+  const supervisor = new Supervisor(home, db, "test");
+  const target = fsTarget(join(temp.dir, "backup"));
+  const backups = createBackups(home, db, new Releases(home, db, supervisor), target);
+  try {
+    for (const name of ["bad", "good"]) {
+      const release = join(home, "pebbles", name, "release");
+      const data = pebbleDataDir(home, name);
+      await mkdir(data, { recursive: true });
+      const sqlite = new Database(join(data, "db.sqlite"));
+      sqlite.exec("CREATE TABLE notes (id INTEGER)");
+      sqlite.close();
+      if (name === "good") await Bun.write(join(release, ".bedrock-backup.json"), "null");
+      db.save({ name, release, previous_release: null, status: "stopped" });
+    }
+    await expect(backups.run()).rejects.toMatchObject({ code: "BACKUP_METADATA_MISSING" });
+    const state = await Bun.file(join(home, "backup-state.json")).json();
+    expect(state.pebbles.good).toBeGreaterThan(0);
+    expect(state.daemon).toBeGreaterThan(0);
+    expect(state.lastFullSuccess).toBeUndefined();
+    await expect(backups.restore("good", "missing")).rejects.toMatchObject({ code: "BACKUP_NOT_FOUND" });
+    expect(db.get("good")?.status).toBe("stopped");
+  } finally { await backups.stop(); await supervisor.shutdown(); db.close(); temp.cleanup(); }
+});

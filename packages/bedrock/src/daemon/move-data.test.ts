@@ -64,7 +64,7 @@ test("resumes over an identical earlier copy, refuses a different one, and moves
     await writeFile(join(target, "pebbles", "notes", "logs.partial"), "garbage");
     expect(await moveData(home, target, stopped)).toMatchObject({ moved: true, dataDir: target });
     expect(await Bun.file(join(target, "pebbles", "notes", "logs", "pebble.log")).text()).toBe("log line\n");
-    expect(await lstat(join(target, "pebbles", "notes", "logs.partial")).catch(() => null)).toBeNull();
+    expect(await Bun.file(join(target, "pebbles", "notes", "logs.partial")).text()).toBe("garbage");
     // Moving back finds the stale old copy in home and refuses to overwrite it.
     await writeFile(join(target, "pebbles", "notes", "data", "db.sqlite"), "newer");
     await expect(moveData(home, home, stopped)).rejects.toMatchObject({ code: "DATA_DIR_NOT_EMPTY" });
@@ -143,5 +143,22 @@ test("checks every target against every source, across categories", async () => 
     await symlink(shared, join(target, "pebbles", "notes"));
     await expect(moveData(home, target, stopped)).rejects.toMatchObject({ code: "INVALID_DATA_DIR" });
     expect(await Bun.file(join(shared, "data.partial", "pebble.log")).text()).toBe("only copy");
+  } finally { temp.cleanup(); }
+});
+
+test("a move cannot race a daemon or switch after its verified source changes", async () => {
+  const temp = tempDirectory();
+  try {
+    const { home, pebble } = await install(temp.dir);
+    const target = join(temp.dir, "destination");
+    const { lockDataRoot } = await import("./data-lock");
+    const unlock = await lockDataRoot(home);
+    try { await expect(moveData(home, target, stopped)).rejects.toMatchObject({ code: "DAEMON_RUNNING" }); }
+    finally { unlock(); }
+    const { writeFileSync } = await import("node:fs");
+    await expect(moveData(home, target, { ...stopped, progress(message) {
+      if (message.endsWith("logs")) writeFileSync(join(pebble, "data", "db.sqlite"), "later");
+    } })).rejects.toMatchObject({ code: "DATA_COPY_MISMATCH" });
+    expect((await readConfig(home)).dataDir).toBeUndefined();
   } finally { temp.cleanup(); }
 });

@@ -99,3 +99,23 @@ test('staged upload hooks retain the same token and user in authorize and commit
     for (const entry of seen) { expect(entry.token?.id).toBe(upload.id); expect(entry.meta).toEqual(meta); }
   } finally { release(); await f.cleanup(); }
 });
+
+test("revoked upload tokens cannot commit staged bytes", async () => {
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const f = await fixture();
+  try {
+    const upload = await f.mint(["files:assets:upload"]);
+    const body = new ReadableStream<Uint8Array>({ async pull(controller) {
+      started.resolve();
+      await finish.promise;
+      controller.enqueue(new TextEncoder().encode("sample"));
+      controller.close();
+    } }, { highWaterMark: 0 });
+    const pending = f.handler.handle(f.request(upload.token, "", "POST", body));
+    await started.promise;
+    await f.execute.job(ctx => ctx.db.$client.query("UPDATE _bedrock_tokens SET revoked_at=? WHERE id=?").run(Date.now(), upload.id));
+    finish.resolve();
+    expect((await pending).status).toBe(401);
+    await f.execute.job(ctx => expect(ctx.db.$client.query("SELECT COUNT(*) AS n FROM _bedrock_files").get()).toEqual({ n: 0 }));
+  } finally { finish.resolve(); await f.cleanup(); }
+});

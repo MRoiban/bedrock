@@ -18,7 +18,7 @@ export interface Storage {
   delete(bucket: Bucket, id: string): Promise<void>;
   list(bucket: Bucket, filter?: { ownerId?: string; limit?: number; cursor?: string }): Promise<FileMetadata[]>;
 }
-export interface StorageEffects { rollback: (() => Promise<void>)[]; commit: (() => Promise<void>)[] }
+export interface StorageEffects { failure?: { error: unknown }; rollback: (() => Promise<void>)[]; commit: (() => Promise<void>)[] }
 export interface StagedFile { path: string; size: number; sha256: string }
 const adopters = new WeakMap<Storage, (bucket: Bucket, staged: StagedFile, info: { name: string; mime: string; meta?: unknown }) => Promise<FileMetadata>>();
 export function adoptStored(storage: Storage, bucket: Bucket, staged: StagedFile, info: { name: string; mime: string; meta?: unknown }) {
@@ -38,7 +38,11 @@ export function createStorage(root: string, buckets: readonly Bucket[], ctx: Fun
     return bucketApi(bucket.name, bucket, ctx, writable, effects, driver);
   }
   const storage: Storage = {
-    put: (bucket, body, meta) => api(bucket).put(body, meta),
+    put: (bucket, body, meta) => api(bucket).put(body, meta).catch(error => {
+      // A caller may catch a failed hook after it has already changed app rows or written a blob.
+      effects.failure ??= { error };
+      throw error;
+    }),
     get: (bucket, id) => api(bucket).get(id),
     delete: (bucket, id) => api(bucket).delete(id),
     list: (bucket, filter) => api(bucket).list(filter),
@@ -94,10 +98,20 @@ export function bucketApi(bucket: string, config: BucketConfig, ctx: FunctionCon
       const conditions = [eq(files.bucket, bucket)];
       if (filter.ownerId !== undefined) conditions.push(eq(files.ownerId, filter.ownerId));
       if (config.access === 'owner') { if (!ctx.user) throw storageError('UNAUTHENTICATED', 'Sign in to list owner files.'); conditions.push(eq(files.ownerId, ctx.user.id)); }
-      if (filter.cursor) conditions.push(gt(files.id, filter.cursor));
-      const rows = ctx.db.select().from(files).where(and(...conditions)).orderBy(asc(files.id)).all();
       const result: FileMetadata[] = [];
-      for (const file of rows) { if (await allowed(config, ctx, file)) result.push(file); if (result.length === limit) break; }
+      let cursor = filter.cursor;
+      const batch = typeof config.access === "function" ? Math.max(64, limit) : limit;
+      while (result.length < limit) {
+        const rows: FileMetadata[] = ctx.db.select().from(files)
+          .where(and(...conditions, cursor ? gt(files.id, cursor) : undefined))
+          .orderBy(asc(files.id)).limit(batch).all();
+        for (const file of rows) {
+          if (await allowed(config, ctx, file)) result.push(file);
+          if (result.length === limit) break;
+        }
+        if (rows.length < batch || typeof config.access !== "function") break;
+        cursor = rows.at(-1)!.id;
+      }
       return result;
     },
   };

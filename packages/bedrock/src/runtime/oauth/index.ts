@@ -6,7 +6,7 @@ import { BedrockError, asBedrockError, errorStatus } from "../../error";
 import { checkAccess } from "../access";
 import type { createExecutor } from "../functions";
 import { AUTH_METHODS, clientCredentials, isOAuthError, oauthError, parseRegistration, type OAuthError } from "./clients";
-import { authenticateClient, exchangeCode, getClient, issueCode, listGrants, refreshGrant, registerClient, revokeToken, revokeUserGrant, sha256, type Client, type TokenSet } from "./grants";
+import { authenticateClient, exchangeCode, getClient, issueCode, listGrants, refreshGrant, registerClient, revokeToken, revokeUserGrant } from "./grants";
 import { consentPage, errorPage, grantsPage, parseAuthorization, redirectWith } from "./consent";
 
 export { oauthMigration } from "./schema";
@@ -15,7 +15,6 @@ type Execute = ReturnType<typeof createExecutor>;
 import { OAUTH_PATHS } from "./paths";
 export { OAUTH_PATHS };
 const BODY_LIMIT = 16 * 1024;
-const REFRESH_GRACE = 30_000;
 const REGISTRATIONS_PER_WINDOW = 20, REGISTRATION_WINDOW = 10 * 60_000;
 // Machine endpoints carry no ambient credentials (the daemon strips cookies), so any origin may call them;
 // browser-based MCP clients need this to discover and register.
@@ -132,20 +131,6 @@ export function oauthRoutes(pebble: PebbleConfig, execute: Execute): Record<stri
     return grantsPage(pebble, user, await slot("query", request, db => listGrants(db, user.id)));
   }
 
-  // Clients refresh on 401 and before expiry, so two requests (or a retry after a lost response) can carry the same
-  // refresh token. Within a short grace they get the answer already given instead of tripping reuse detection.
-  const recentRefreshes = new Map<string, { clientId: string; tokens: TokenSet; until: number }>();
-  function refresh(db: Database, client: Client, presented: string, resource: string | null) {
-    const now = Date.now();
-    for (const [key, entry] of recentRefreshes) if (entry.until <= now) recentRefreshes.delete(key);
-    const key = sha256(presented);
-    const recent = recentRefreshes.get(key);
-    if (recent?.clientId === client.id && db.query("SELECT 1 FROM _bedrock_oauth_grants WHERE refresh_hash = ?").get(sha256(recent.tokens.refresh_token))) return recent.tokens;
-    const result = refreshGrant(db, pebble, client, presented, resource, now);
-    if (!isOAuthError(result)) recentRefreshes.set(key, { clientId: client.id, tokens: result, until: now + REFRESH_GRACE });
-    return result;
-  }
-
   async function token(request: Request) {
     const form = await readForm(request);
     if (isOAuthError(form)) return failure(form);
@@ -159,7 +144,7 @@ export function oauthRoutes(pebble: PebbleConfig, execute: Execute): Record<stri
       if (isOAuthError(client)) return client;
       const grantType = form.get("grant_type");
       if (grantType === "authorization_code") return exchangeCode(db, { client, code: form.get("code") ?? "", verifier: form.get("code_verifier") ?? "", redirectUri: form.get("redirect_uri"), resource });
-      if (grantType === "refresh_token") return refresh(db, client, form.get("refresh_token") ?? "", resource);
+      if (grantType === "refresh_token") return refreshGrant(db, pebble, client, form.get("refresh_token") ?? "", resource);
       return oauthError("unsupported_grant_type", "Use authorization_code or refresh_token.");
     });
     return isOAuthError(result) ? failure(result, basic) : json(result);

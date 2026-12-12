@@ -9,7 +9,9 @@ export class Gate {
   private long = 0;
   private waiting: { long: boolean; grant(): void }[] = [];
 
-  constructor(private cap: number, private queueMax = 16) {}
+  constructor(private cap: number, private queueMax = 16) {
+    if (!Number.isSafeInteger(cap) || cap < 1) throw fail("INVALID_AGENT_CAP", "Invalid provider concurrency.", "Use a positive integer.");
+  }
 
   get load() { return { running: this.running, waiting: this.waiting.length, cap: this.cap }; }
 

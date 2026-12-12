@@ -1,5 +1,6 @@
 import { asBedrockError } from '../error';
-import { mkdir, readdir, rm } from 'node:fs/promises';
+import { atomicWrite } from "../daemon/config";
+import { mkdir, readdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { FunctionContext, BucketConfig } from '../config/types';
 import { fileInfo, sizeBytes, storageError, uploadMeta } from './config';
@@ -30,14 +31,19 @@ export function createUploads(root: string) {
       if (!/^[0-9a-f-]{36}$/.test(id) || tails.has(id)) continue;
       await serial(id, async () => {
         const manifest = Bun.file(join(path(id), 'manifest.json'));
-        if (await manifest.exists()) { const upload = await manifest.json() as Upload; if (now - upload.createdAt >= 86400000) await rm(path(id), { recursive: true, force: true }); }
+        const upload = await manifest.json().catch(() => null);
+        const created = Number.isFinite(upload?.createdAt) ? upload.createdAt : (await stat(path(id)).catch(() => null))?.mtimeMs;
+        if (created !== undefined && now - created >= 86400000) await rm(path(id), { recursive: true, force: true });
       });
     }
   }
   async function load(id: string, bucket: string, ctx: FunctionContext) {
     const manifest = Bun.file(join(path(id), 'manifest.json'));
     if (!await manifest.exists()) throw storageError('UPLOAD_NOT_FOUND', 'Upload has expired or does not exist.');
-    const upload = await manifest.json() as Upload;
+    const upload = await manifest.json().catch(() => null) as Upload | null;
+    if (!upload || !Number.isFinite(upload.createdAt) || Date.now() - upload.createdAt >= 86400000) {
+      throw storageError("UPLOAD_NOT_FOUND", "This upload has expired or is incomplete.");
+    }
     if (upload.bucket !== bucket || upload.ownerId !== (ctx.user?.id ?? null)) throw storageError('FORBIDDEN', 'This upload belongs to another user or bucket.');
     return upload;
   }
@@ -63,7 +69,7 @@ export function createUploads(root: string) {
       const uploadId = crypto.randomUUID();
       try {
         await mkdir(path(uploadId), { recursive: true });
-        await Bun.write(join(path(uploadId), 'manifest.json'), JSON.stringify(upload));
+        await atomicWrite(join(path(uploadId), 'manifest.json'), JSON.stringify(upload));
       } catch (error) {
         await rm(path(uploadId), { recursive: true, force: true });
         throw asBedrockError(error, "STORAGE_WRITE_FAILED", "Retry the upload.", root);

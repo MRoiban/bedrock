@@ -48,11 +48,11 @@ export function pendingMutations(hooks: { settled: () => void; checkRelease: () 
     }
     hooks.checkRelease();
   }
-  function fallback(mutate: (name: string, args: unknown, idempotencyKey: string) => Promise<any>) {
+  function fallback(mutate: (name: string, args: unknown, idempotencyKey: string, remaining: number) => Promise<any>) {
     for (const [id, item] of pending) {
       if (item.sent) continue;
       pending.delete(id); item.cancelTimeout();
-      void mutate(item.message.mutation, item.message.args, item.message.idempotencyKey).then(item.resolve, item.reject);
+      void mutate(item.message.mutation, item.message.args, item.message.idempotencyKey, 3 - item.failures).then(item.resolve, item.reject);
     }
   }
   function complete(id: string, ok: boolean, value: unknown, error: BedrockError) {

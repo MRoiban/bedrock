@@ -130,3 +130,19 @@ test("stop waits for an in-flight crash retry so its child cannot outlive deleti
     expect(h.supervisor.child("fake")).toBeUndefined();
   } finally { await h.cleanup(); }
 });
+
+test("stop during boot invalidates the pending launch and waiting requests", async () => {
+  const h = await fixture();
+  try {
+    h.supervisor.delayMs = 100;
+    const restore = h.supervisor.restore();
+    const waiting = h.supervisor.ensure("fake");
+    await until(() => h.supervisor.attempts === 1);
+    await h.supervisor.stop("fake");
+    await restore;
+    expect(await waiting).toBeUndefined();
+    expect(h.db.get("fake")!.status).toBe("stopped");
+    expect(h.supervisor.last?.process.exitCode).not.toBeNull();
+    expect(h.supervisor.nextRetryAt("fake")).toBeNull();
+  } finally { await h.cleanup(); }
+});

@@ -1,6 +1,7 @@
 import { ingestMetrics } from "./telemetry/custom-ingest";
 import { databaseReadable } from "../db/readable";
 import { Alerts } from "./alerts";
+import { lockDataRoot } from "./data-lock";
 import { ingestErrors } from "./errors/ingest";
 import { Telemetry, type RequestObservation } from "./telemetry";
 import { detectCgroups } from "./cgroups";
@@ -36,10 +37,17 @@ export interface StartDaemonOptions { /** Internal test clock override; never re
 export async function startDaemon(options: StartDaemonOptions = {}) {
   const home = resolve(options.home ?? bedrockHome());
   if (options.dev && options.domain !== "localhost") throw new BedrockError("INVALID_DEV_DOMAIN", "Development auth requires the explicit localhost domain.", "Use bedrock dev; never enable development auth on a production domain.");
-  const stored = options.dev && !await Bun.file(join(home, "config.json")).exists()
-    ? { domain: "localhost", creators: [], port: 3000 } : await readConfig(home);
-  if (options.dev && stored.domain !== "localhost") throw new BedrockError("INVALID_DEV_DOMAIN", "Development auth cannot use a production configuration.", "Use bedrock dev with its local .bedrock directory.");
-  const config = validateConfig({ ...stored, port: options.port ?? stored.port, domain: options.domain ?? stored.domain });
+  const unlock = await lockDataRoot(home);
+  try {
+    const stored = options.dev && !await Bun.file(join(home, "config.json")).exists()
+      ? { domain: "localhost", creators: [], port: 3000 } : await readConfig(home);
+    if (options.dev && stored.domain !== "localhost") throw new BedrockError("INVALID_DEV_DOMAIN", "Development auth cannot use a production configuration.", "Use bedrock dev with its local .bedrock directory.");
+    const config = validateConfig({ ...stored, port: options.port ?? stored.port, domain: options.domain ?? stored.domain });
+    return await startLocked(options, home, config, unlock);
+  } catch (error) { unlock(); throw error; }
+}
+
+async function startLocked(options: StartDaemonOptions, home: string, config: ReturnType<typeof validateConfig>, unlock: () => void) {
   const data = await openDataRoot(home, config);
   const db = await openDaemonDatabase(home);
   const dev = options.dev === true;
@@ -113,7 +121,7 @@ export async function startDaemon(options: StartDaemonOptions = {}) {
             requireOrigin(request, origin);
             // Access is read from the retained release rather than asking a sleeping child.
             const access = supervisor.child(target)?.access ?? (record ? (await Bun.file(join(record.release, ".bedrock-idle.json")).json().catch(() => null))?.access ?? "creators" : "public");
-            enforceAccess(access, sessions.resolve(cookieToken(request))?.user ?? null, config.creators);
+            enforceAccess(access, sessions.resolve(cookieToken(request), false)?.user ?? null, config.creators);
             request.headers.delete("cookie"); request.headers.delete("authorization");
             if (url.pathname === "/_bedrock/metrics") {
               const metrics = supervisor.child(target)?.metrics ?? (record ? (await Bun.file(join(record.release, ".bedrock-idle.json")).json().catch(() => null))?.metrics : {}) ?? {};
@@ -258,6 +266,7 @@ export async function startDaemon(options: StartDaemonOptions = {}) {
           await alerts.close();
           await telemetry.close();
           db.close();
+          unlock();
         })();
       },
     };

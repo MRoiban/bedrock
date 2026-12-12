@@ -131,7 +131,7 @@ export default definePebble({ name: "slots-prod", access: "public",
 });`);
   let ready!: (value: { port?: number; error?: unknown }) => void;
   const started = new Promise<{ port?: number; error?: unknown }>(resolve => { ready = resolve; });
-  const env: Record<string, string | undefined> = { ...process.env, BEDROCK_RELEASE: dir, BEDROCK_DATA: join(temp.dir, "data"), BEDROCK_HOME: join(temp.dir, "home"), BEDROCK_DEV: "0" };
+  const env: Record<string, string | undefined> = { ...process.env, BEDROCK_RELEASE: dir, BEDROCK_DATA: join(temp.dir, "data"), BEDROCK_HOME: join(temp.dir, "home"), BEDROCK_DEV: "0", BEDROCK_CONTROL_VERSION: "1" };
   if (strict) env.BEDROCK_STRICT_SLOTS = "1"; else delete env.BEDROCK_STRICT_SLOTS;
   const child = Bun.spawn([process.execPath, resolve(import.meta.dir, "../src/runtime/child.ts")], {
     cwd: dir, env, stdout: "ignore", stderr: "pipe",
@@ -170,4 +170,35 @@ test("repeated slow slots of one name log once, then a summary per window; commi
     expect(lines()).toHaveLength(3);
     expect(lines()[2]).toContain("job(..., { transaction: false })");
   } finally { warn.mockRestore(); }
+});
+
+test("reentrant service calls reject before enqueueing and the next job can run", async () => {
+  const temp = tempDirectory();
+  const app = await startPebble({ dir: temp.dir, dataDir: temp.dir, port: 0, pebble: { name: "nested" } });
+  try {
+    const service = await app.execute.detached(new Request("http://localhost"), ctx => ctx, { user: null });
+    await expect(app.execute.job(() => service.write(() => 1))).rejects.toMatchObject({ code: "NESTED_SLOT" });
+    expect((await app.execute.job(() => "next")).value).toBe("next");
+  } finally { await app.stop(); temp.cleanup(); }
+});
+
+test("unselected candidates never tick and replacement cannot repeat an already claimed minute", async () => {
+  const temp = tempDirectory();
+  const calls: number[] = [];
+  const options = { dir: temp.dir, dataDir: temp.dir, port: 0, deferExclusive: true,
+    pebble: { name: "cron", jobs: { each: job("* * * * *", () => { calls.push(1); }) } } };
+  const old = await startPebble(options);
+  try {
+    const next = await startPebble(options);
+    try {
+      await Bun.sleep(20);
+      expect(calls).toHaveLength(0);
+      const minute = Math.floor(Date.now() / 60000);
+      await old.startExclusive();
+      await old.jobs.stop();
+      await next.startExclusive();
+      await next.jobs.stop();
+      expect(calls).toHaveLength(Math.floor(Date.now() / 60000) === minute ? 1 : 2);
+    } finally { await next.stop(); }
+  } finally { await old.stop(); temp.cleanup(); }
 });

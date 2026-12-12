@@ -22,12 +22,13 @@ export function parseCron(expression: string) {
     }
     return values;
   });
-  return (date: Date) => {
+  const matchesDay = (date: Date) => {
     const values = [date.getMinutes(), date.getHours(), date.getDate(), date.getMonth() + 1, date.getDay()];
     const day = sets[2]!.has(values[2]!);
     const weekday = sets[4]!.has(values[4]!);
     // Traditional cron uses OR when both day selectors are restricted.
     const days = fields[2]!.startsWith("*") || fields[4]!.startsWith("*") ? day && weekday : day || weekday;
-    return days && [0, 1, 3].every(i => sets[i]!.has(values[i]!));
+    return days && sets[3]!.has(values[3]!);
   };
+  return Object.assign((date: Date) => matchesDay(date) && sets[0]!.has(date.getMinutes()) && sets[1]!.has(date.getHours()), { matchesDay });
 }

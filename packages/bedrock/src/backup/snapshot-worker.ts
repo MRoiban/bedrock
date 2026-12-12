@@ -7,7 +7,8 @@ import { createGzip } from "node:zlib";
 import { join, dirname } from "node:path";
 import { asBedrockError, BedrockError } from "../error";
 import { snapshotDirectories } from "./directories";
-import { sha256, type Manifest } from "./snapshot";
+import { captureFile } from "./capture";
+import type { Manifest } from "./snapshot";
 import type { BackupTarget } from "./target";
 import { fromSnapshotError, snapshotError, type SnapshotInput, type TargetRequest, type TargetReply } from "./snapshot-protocol";
 import { version } from "../../package.json";
@@ -59,14 +60,14 @@ async function snapshot(input: SnapshotInput & { temp: string }): Promise<Manife
       for (const file of files) {
         const key = `${base}files/${file.sha256}`;
         if (!await target.exists(key)) {
-          const body = new Uint8Array(await Bun.file(join(filesDir, file.bucket, file.id)).arrayBuffer());
-          if (sha256(body) !== file.sha256) throw new BedrockError("BACKUP_CHECKSUM", `File ${file.id} does not match its metadata.`, "Repair the file before backing up; retry if it was deleted during backup.");
+          const { body, sha256 } = await captureFile(join(filesDir, file.bucket, file.id), temp);
+          if (sha256 !== file.sha256) throw new BedrockError("BACKUP_CHECKSUM", `File ${file.id} does not match its metadata.`, "Repair the file before backing up; retry if it was deleted during backup.");
           await target.put(key, body);
         }
         manifest.files[file.id] = file.sha256;
       }
     }
-    if (directories) Object.assign(manifest, await snapshotDirectories(target, base, dirname(databasePath), directories));
+    if (directories) Object.assign(manifest, await snapshotDirectories(target, base, dirname(databasePath), directories, temp));
     await target.put(manifest.db, Bun.file(gzipPath));
     // Publishing last keeps incomplete uploads invisible to restore.
     await target.put(`${base}manifests/${filename}.json`, new TextEncoder().encode(JSON.stringify(manifest)));

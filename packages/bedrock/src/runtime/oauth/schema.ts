@@ -13,4 +13,7 @@ CREATE TABLE IF NOT EXISTS _bedrock_oauth_grants (
  id TEXT PRIMARY KEY, client_id TEXT NOT NULL, user_id TEXT NOT NULL, token_id TEXT NOT NULL UNIQUE,
  refresh_hash TEXT NOT NULL UNIQUE, redirect_uri TEXT NOT NULL, scope TEXT NOT NULL, resource TEXT NOT NULL,
  created_at INTEGER NOT NULL, refresh_expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS _bedrock_oauth_retry (
+ grant_id TEXT PRIMARY KEY REFERENCES _bedrock_oauth_grants(id) ON DELETE CASCADE,
+ previous_hash TEXT NOT NULL, salt TEXT NOT NULL, until INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS _bedrock_oauth_grants_user ON _bedrock_oauth_grants (user_id);`;

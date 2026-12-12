@@ -22,3 +22,11 @@ test.skipIf(process.platform !== "linux")("a helper ignoring SIGTERM is killed a
     if (await alive()) process.kill(pid, "SIGKILL");
   }
 });
+
+test("an RPC timeout retires an unresponsive helper", async () => {
+  const child = new RpcChild("stalled", process.execPath, ["-e", "setTimeout(() => {}, 3000)"], { env: {} }, false);
+  try {
+    await expect(child.call("probe", {}, 50)).rejects.toMatchObject({ code: "AGENT_UNAVAILABLE" });
+    expect(child.dead).toBe(true);
+  } finally { await child.stop(); }
+});

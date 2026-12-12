@@ -7,7 +7,12 @@ import { fail, type Adapter, type Provider } from "./src/types";
 
 const VERSION = "0.1.0";
 const env = process.env;
-const count = (value: string | undefined, fallback: number) => Math.max(1, Math.min(16, Number(value) || fallback));
+function count(value: string | undefined, fallback: number) {
+  if (value === undefined) return fallback;
+  const cap = Number(value);
+  if (!Number.isInteger(cap) || cap < 1 || cap > 16) throw fail("INVALID_AGENT_CAP", "Invalid provider concurrency.", "Set the AGENTS_*_RUNS secret to an integer from 1 to 16.");
+  return cap;
+}
 
 /**
  * Bedrock's agent provider. Other pebbles call it through `bedrock/agents`; it alone starts agent CLIs.

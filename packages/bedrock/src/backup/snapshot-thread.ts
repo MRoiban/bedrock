@@ -1,3 +1,4 @@
+import { verifiedBlob } from "./objects";
 import { cleanupSnapshots } from "./snapshot-temp";
 import { snapshotSpace } from "../disk";
 import { asBedrockError, BedrockError } from "../error";
@@ -24,6 +25,7 @@ export async function snapshotInWorker(target: BackupTarget, input: SnapshotInpu
       workerData: { ...input, databasePath: resolve(input.databasePath), filesDir: input.filesDir && resolve(input.filesDir), temp: resolve(temp) },
     });
     const thread = worker;
+    const verified = new Set<string>();
     return await new Promise<Manifest>((resolve, reject) => {
       let finished = false;
       const fail = (error: unknown) => { finished = true; reject(error); };
@@ -38,8 +40,9 @@ export async function snapshotInWorker(target: BackupTarget, input: SnapshotInpu
         if ("manifest" in message) { finished = true; resolve(message.manifest); return; }
         if ("error" in message) { fail(fromSnapshotError(message.error)); return; }
         try {
-          const value = message.method === "exists" ? await target.exists(message.key)
+          const value = message.method === "exists" ? verified.has(message.key) || await verifiedBlob(target, message.key)
             : await target.put(message.key, message.body instanceof Uint8Array ? message.body : Bun.file(message.body.path));
+          if (value || message.method === "put") verified.add(message.key);
           if (!finished) thread.postMessage({ id: message.id, value });
         } catch (error) {
           if (!finished) thread.postMessage({ id: message.id, error: snapshotError(error) });

@@ -13,7 +13,7 @@ export function job(cron: string, run: JobDefinition["run"], options?: { transac
     : { cron, run: run as TransactionalJobDefinition["run"] };
 }
 
-export function createJobs(definitions: Record<string, JobDefinition>, execute: (name: string, handler: JobDefinition["run"], definition: JobDefinition) => Promise<unknown>, clock = () => new Date(), log = (name: string, error: unknown) => console.error(`Job ${name} failed`, asBedrockError(error).toJSON()), observe: (event: JobEvent) => void = () => {}) {
+export function createJobs(definitions: Record<string, JobDefinition>, execute: (name: string, handler: JobDefinition["run"], definition: JobDefinition) => Promise<unknown>, clock = () => new Date(), log = (name: string, error: unknown) => console.error(`Job ${name} failed`, asBedrockError(error).toJSON()), observe: (event: JobEvent) => void = () => {}, claim?: (name: string, scheduled: number) => Promise<boolean>) {
   const matches = new Map(Object.entries(definitions).map(([name, definition]) => [name, parseCron(definition.cron)]));
   const running = new Map<string, Promise<unknown>>();
   let lastMinute: number | undefined;
@@ -26,10 +26,18 @@ export function createJobs(definitions: Record<string, JobDefinition>, execute: 
     const emit = (state: JobEvent["state"]) => { try { observe({ name, run, state, at: clock().getTime(), scheduled }); } catch {} };
     if (scheduled !== null) emit("scheduled");
     if (running.has(name)) { emit("skipped"); return { name, skipped: true }; }
-    emit("started");
-    const work = Promise.resolve().then(() => execute(name, definitions[name]!.run, definitions[name]!));
+    const work = (async () => {
+      if (scheduled !== null && claim && !await claim(name, scheduled)) {
+        emit("skipped");
+        return { name, skipped: true };
+      }
+      emit("started");
+      await Promise.resolve().then(() => execute(name, definitions[name]!.run, definitions[name]!));
+      emit("succeeded");
+      return { name, skipped: false };
+    })();
     running.set(name, work);
-    try { await work; emit("succeeded"); return { name, skipped: false }; }
+    try { return await work; }
     catch (error) { emit("failed"); log(name, error); throw error; }
     finally { running.delete(name); }
   }
@@ -43,7 +51,7 @@ export function createJobs(definitions: Record<string, JobDefinition>, execute: 
   return {
     run, tick,
     list: () => Object.entries(definitions).map(([name, { cron }]) => ({ name, cron, running: running.has(name) })),
-    start() { if (!timer) { tick(); timer = setInterval(tick, 1000); timer.unref(); } },
+    start() { if (!stopped && !timer) { tick(); timer = setInterval(tick, 1000); timer.unref(); } },
     async stop() { stopped = true; clearInterval(timer); await Promise.allSettled(running.values()); },
   };
 }

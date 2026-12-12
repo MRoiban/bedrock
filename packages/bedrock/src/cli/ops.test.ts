@@ -52,7 +52,8 @@ test("parsed token subcommands preserve daemon requests and result envelopes", a
   const id = "a".repeat(64);
   const remote = [`--url=${server.url.href}`, "--token=fixture"];
   try {
-    for (const args of [["create", "--name=monitor", "--pebbles=notes,bot-*", "--actions=monitor"], ["ls"], ["revoke", id]]) {
+    await expect(daemonCommand(parse(["token"], ["revoke", id, ...remote]), true)).rejects.toMatchObject({ code: "CONFIRM_REQUIRED" });
+    for (const args of [["create", "--name=monitor", "--pebbles=notes,bot-*", "--actions=monitor"], ["ls"], ["revoke", id, "--yes"]]) {
       const parsed = parse(["token"], [...args, ...remote]);
       expect(await daemonCommand(parsed, true)).toEqual({ command: parsed.path.join(" "), ok: true, value: { fixture: true } });
     }

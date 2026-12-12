@@ -18,6 +18,7 @@ import type { Access } from "../config";
 import type { DaemonDatabase, PebbleRecord } from "./db";
 import { PebbleLogs } from "./logs";
 import { pebbleDataDir } from "./config";
+import { CONTROL_VERSION } from "../runtime/protocol";
 import { bunConfigArgs } from "../runtime/bundler";
 
 export type ExclusiveServices = "none" | "running" | "failed";
@@ -50,7 +51,7 @@ export async function stopChild(child: Child) {
     try { child.process.send({ op: "stop" }); } catch { child.process.kill("SIGTERM"); }
   }
   const timer = setTimeout(() => { if (child.process.exitCode === null) child.process.kill("SIGKILL"); }, (child.stopTimeout ?? DEFAULT_SERVICE_STOP_TIMEOUT) + 1000);
-  try { await child.process.exited; await child.reading; } finally { clearTimeout(timer); }
+  try { await child.process.exited; await Promise.race([child.reading, Bun.sleep(1000)]); } finally { clearTimeout(timer); }
 }
 
 export async function retireChild(child: Child) {
@@ -71,6 +72,8 @@ export class Supervisor {
   private states = new Map<string, State>();
   private loggers = new Map<string, PebbleLogs>();
   private stopping = false;
+  private restoring = new Map<string, Promise<void>>();
+  joinRestore(name: string) { return this.restoring.get(name); }
   private launches = new Set<Promise<unknown>>();
   private idleTimer?: ReturnType<typeof setInterval>;
   constructor(readonly home: string, readonly db: DaemonDatabase, private readonly master: string, readonly creators: string[] = [], readonly dev = false, readonly dataRoot = home, private readonly idleMs = QUIET_MEMORY_MS, private readonly timing = restartTiming, private readonly cgroups?: PebbleCgroups, private readonly hibernateMs = QUIET_MEMORY_MS, readonly telemetry?: Telemetry) {
@@ -128,6 +131,7 @@ export class Supervisor {
     };
   }
   async ensure(name: string): Promise<Child | undefined> {
+    if (!this.child(name)) await this.joinRestore(name);
     const state = this.states.get(name) ?? (this.db.get(name)?.status === "idle" ? this.state(name) : undefined);
     if (!state) return;
     if (state.sleeping) await state.sleeping;
@@ -170,8 +174,11 @@ export class Supervisor {
           && !child.devSource && !child.requests && Date.now() - child.lastActive >= this.hibernateMs
           && ![...this.requests.values()].some(request => request.child === child);
         const before = child.cgroup.hibernatedAt;
-        await this.cgroups.hibernate(child.cgroup, quiet);
-        if (child.cgroup.hibernatedAt !== before && child.cgroup.hibernatedAt) this.telemetry?.lifecycle(name, "hibernate", child.releaseId);
+        const group = child.cgroup;
+        // A slow reclaim must not hold the next idle sweep behind a blocking kernel call.
+        void this.cgroups.hibernate(group, quiet).then(() => {
+          if (!this.stopping && group.hibernatedAt !== before && group.hibernatedAt) this.telemetry?.lifecycle(name, "hibernate", child.releaseId);
+        });
       }
     } finally { this.sweeping = false; }
   }
@@ -250,6 +257,8 @@ export class Supervisor {
         env: childEnvironment(process.env, secretEnv, devSource, { BEDROCK_API_URL: this.apiUrl, BEDROCK_HOME: this.home, BEDROCK_RELEASE: release,
           BEDROCK_RELEASE_ID: releaseId, BEDROCK_PREVIOUS_RELEASE: previous ? resolve(previous) : "",
           BEDROCK_DEV: devSource ? "1" : "0",
+          BEDROCK_CONTROL_VERSION: CONTROL_VERSION,
+          BEDROCK_LIVE_MIGRATION: !devSource && record && record.release !== release && record.status !== "stopped" ? "1" : "0",
           BEDROCK_CRON: devSource && this.devOptions.cron === false ? "0" : "1",
           BEDROCK_DATA: devSource ? this.devOptions.dataDir ?? join(release, ".bedrock") : pebbleDataDir(this.dataRoot, name), BEDROCK_IDENTITY_SECRET: deriveIdentitySecret(this.master, name), BEDROCK_CREATORS: JSON.stringify(this.creators) }),
         ipc(message: unknown) {
@@ -262,7 +271,7 @@ export class Supervisor {
             return;
           }
           if ((message as { op?: string })?.op === "error.capture") { errors?.server(name, (message as { event?: unknown }).event, releaseId); return; }
-          const value = message as { requestId?: string; value?: unknown; op?: string; name: string; port: number; stopTimeout?: number; error?: { code: string; message: string; hint: string } };
+          const value = message as { protocol?: string; requestId?: string; value?: unknown; op?: string; name: string; port: number; stopTimeout?: number; error?: { code: string; message: string; hint: string } };
           if (value.op === "job-event") {
             const event = (message as { event: JobEvent }).event;
             if (event.state === "started") activeJobs.set(event.run, event);
@@ -279,6 +288,7 @@ export class Supervisor {
           if (Number.isSafeInteger(value.stopTimeout) && value.stopTimeout! >= DEFAULT_SERVICE_STOP_TIMEOUT && value.stopTimeout! <= MAX_SERVICE_STOP_TIMEOUT) child.stopTimeout = value.stopTimeout!;
           if (value.op === "stop-budget") return;
           if (value.error) failed(new BedrockError(value.error.code, logs.redact(value.error.message), logs.redact(value.error.hint)));
+          else if (value.protocol !== CONTROL_VERSION) failed(new BedrockError("CONTROL_VERSION_MISMATCH", "Child and daemon control protocols differ.", "Restart the daemon from the installed checkout."));
           else ready(value);
         },
       });
@@ -345,7 +355,7 @@ export class Supervisor {
     } finally { clearTimeout(timer); }
   }
   async startExclusive(name: string, child: Child): Promise<ExclusiveServices> {
-    if (!child.exclusiveServices.length) return "none";
+    if (!child.exclusiveServices.length && !child.jobSchedules?.length) return "none";
     try {
       await this.state(name).retired;
       if (this.stopping || this.child(name) !== child) return "failed";
@@ -353,7 +363,7 @@ export class Supervisor {
         child, stoppedHint: `Restart ${name} and check bedrock logs ${name}.`,
         timeout: { ms: 60000, error: () => new BedrockError("EXCLUSIVE_START_TIMEOUT", `Exclusive services for ${name} did not start within 60 seconds.`, `Check bedrock logs ${name}; fix blocking service startup and restart the pebble.`) },
       });
-      return "running";
+      return child.exclusiveServices.length ? "running" : "none";
     } catch (error) {
       try { this.logs(name).write(new TextEncoder().encode(JSON.stringify(asBedrockError(error).toJSON()) + "\n")); }
       catch { console.error("Could not write exclusive service failure to pebble logs."); }
@@ -422,17 +432,24 @@ export class Supervisor {
     if (this.child(record.name)) return;
     // Join a wake already in progress; a stale idle record (e.g. restore after stop) launches normally.
     if (this.db.get(record.name)?.status === "idle") { await this.ensure(record.name); return; }
+    const state = this.state(record.name);
+    const generation = state.generation + 1;
+    const stale = () => this.stopping || state.generation !== generation || this.db.get(record.name)?.release !== record.release;
     await this.stop(record.name, false);
+    if (stale()) return;
     let child: Child;
     try { child = await this.launch(record.name, record.release); }
     catch (error) {
+      if (stale()) return;
       // Stop cancelled any pending retry; a supervised pebble must keep recovering.
       if (["restarting", "crashed"].includes(record.status) && !this.stopping) { this.state(record.name).failures++; this.retry(record.name, record.release); }
       throw error;
     }
-    this.state(record.name).failures = 0;
-    this.activate(record.name, child);
-    this.db.status(record.name, "running");
+    if (stale()) return stopChild(child);
+    try {
+      this.db.status(record.name, "running");
+      this.activate(record.name, child);
+    } catch (error) { await stopChild(child); throw error; }
     await this.startExclusive(record.name, child);
   }
   async stop(name: string, persist = true) {
@@ -456,22 +473,31 @@ export class Supervisor {
     catch { console.error(`Could not write crash failure for ${name}; recovery will keep retrying.`); }
   }
   async restore() {
-    for (const record of this.db.list()) {
-      if (["running", "restarting", "crashed"].includes(record.status)) {
+    // Queue serial starts up front so requests and control operations can join the same work.
+    let previous = Promise.resolve();
+    for (const saved of this.db.list()) {
+      if (!["running", "restarting", "crashed"].includes(saved.status)) continue;
+      const name = saved.name;
+      previous = previous.then(async () => {
+        const record = this.db.get(name);
+        if (this.stopping || !record || record.release !== saved.release || record.status === "stopped" || record.status === "idle") return;
         try { await this.start(record); }
         catch (error) {
-          const state = this.state(record.name);
-          if (!state.timer) { state.failures++; this.retry(record.name, record.release); }
-          this.reportFailure(record.name, error);
+          if (this.stopping || this.db.get(name)?.release !== record.release || this.db.get(name)?.status === "stopped") return;
+          const state = this.state(name);
+          if (!state.timer) { state.failures++; this.retry(name, record.release); }
+          this.reportFailure(name, error);
         }
-      }
+      }).finally(() => { this.restoring.delete(name); });
+      this.restoring.set(name, previous);
     }
+    await previous;
   }
   async shutdown() {
     this.stopping = true;
     clearInterval(this.idleTimer);
     await Promise.all([...this.states.keys()].map(name => this.stop(name, false)));
-    await Promise.allSettled(this.launches);
+    await Promise.allSettled([...this.launches, ...this.restoring.values()]);
     for (const logs of this.loggers.values()) logs.close();
   }
 }

@@ -25,7 +25,7 @@ export class Telemetry {
   private resourceTimer: ReturnType<typeof setInterval>;
   private counters = new Map<string, { [reason: string]: number }>();
   readonly custom = new CustomMetrics((pebble, reason, count) => this.drop(pebble, reason, count));
-  private metrics = new RequestMetrics(record => this.add(record));
+  private metrics = new RequestMetrics(record => this.add(record), (name, seconds) => this.drop(name, "gauge_seconds", seconds));
   private eventRates = new Map<string, { second: number; count: number }>();
   private protections = new Map<string, string[]>();
   private rates = new Map<string, { second: number; lines: number; bytes: number }>();
@@ -129,6 +129,7 @@ export class Telemetry {
     void this.rpc("resources", { groups }).then(result => { for (const drop of result.dropped) this.drop(drop.pebble, drop.kind); }).catch(() => { for (const group of groups) this.drop(group.pebble, "resource_storage"); });
   }
   async query(query: Query) {
+    if (this.busy) await this.batch;
     this.flush();
     const queued = this.queue.length;
     await this.batch;

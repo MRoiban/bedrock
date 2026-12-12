@@ -7,7 +7,7 @@ import type { DetachedContext, FunctionContext, PebbleConfig, User } from "../co
 import type { openDatabase } from "../db";
 import { BedrockError, asBedrockError } from "../error";
 import { checkAccess } from "./access";
-import { recordCommit, runSlot, slotInfo, slotOptions, type SlotOptions } from "./slots";
+import { nestedSlot, recordCommit, runSlot, slotInfo, slotOptions, type SlotOptions } from "./slots";
 import { createTokens, requirePermission, storagePermission, type RequestIdentity } from "./tokens";
 import { chooseIdempotencyKey, createIdempotency, idempotencyScope } from "./idempotency";
 
@@ -24,10 +24,12 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
   let tail: Promise<unknown> = Promise.resolve();
   let closed = false;
   let pending = 0;
+  const nested = () => new BedrockError("NESTED_SLOT", "A database operation would wait on its own queue.", "Use the current context or call the service outside the transaction.");
   const detachedRuns = new Set<Promise<unknown>>();
   const listeners = new Set<(writes: Set<string>) => void>();
   function execute(kind: "query" | "mutation", name: string, args: unknown, request: Request, identity?: { user: User | null; token?: RequestIdentity["token"]; validated?: boolean }, handler?: (ctx: FunctionContext) => unknown, permission?: string, options?: ExecuteOptions) {
     if (closed) return Promise.reject(new BedrockError("PEBBLE_STOPPED", "The pebble has stopped.", "Start a new pebble runtime before executing functions."));
+    if (nestedSlot(database)) return Promise.reject(nested());
     pending++;
     const run = tail.then(() => runSlot(slots, slotInfo(kind, name, !!handler, options?.label), async () => {
       if (kind === "mutation") await database.checkpoints.beforeWrite();
@@ -64,6 +66,14 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
       try {
         if (kind === "query") sqlite.exec("PRAGMA query_only=ON");
         sqlite.exec(kind === "query" ? "BEGIN DEFERRED" : "BEGIN IMMEDIATE");
+        if (kind === "mutation" && name === "storage" && token) {
+          // Keep the request's identity stable, but verify the grant inside the commit transaction.
+          const fresh = tokens.identify(request);
+          if (fresh.token?.id !== token.id || fresh.user?.id !== user?.id) {
+            throw new BedrockError("UNAUTHENTICATED", "The upload identity changed.", "Authenticate again and retry the upload.");
+          }
+          requirePermission(fresh.token, storagePermission(request));
+        }
         const opened = kind === "mutation" && !handler
           ? idempotency.open(idempotencyScope(resolved), name, chooseIdempotencyKey(options?.idempotencyKey, definition, args), args)
           : null;
@@ -77,6 +87,7 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
           if (kind === "mutation") flushed = tokens.flush();
           return definition.run(ctx, args);
         });
+        if (effects.failure) throw effects.failure.error;
         for (const table of invalidated) result.writes.add(table);
         // Detect unserializable results before committing any writes.
         JSON.stringify({ ok: true, value: result.value ?? null });
@@ -99,7 +110,7 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
       } finally {
         if (kind === "query") sqlite.exec("PRAGMA query_only=OFF");
       }
-    })).catch(error => { reportServerError(error, handler ? name : kind); throw error; });
+    }, database)).catch(error => { reportServerError(error, handler ? name : kind); throw error; });
     // Rejections must not poison the queue for later requests.
     tail = run.then(() => { pending--; }, () => { pending--; });
     // Observers run outside the queue slot, so they can safely enqueue queries.
@@ -143,6 +154,7 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
   // Authentication reads are safe here because the queue has no open slot or
   // transaction; detached handlers and WS upgrades must use this path too.
   function identify(request: Request) {
+    if (nestedSlot(database)) return Promise.reject(nested());
     const run = tail.then(() => tokens.identify(request));
     tail = run.catch(() => {});
     return run;

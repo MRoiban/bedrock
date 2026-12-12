@@ -184,3 +184,32 @@ test("open incidents and pending delivery remain visible ahead of a long resolve
     expect(h.store.view().incidents).toHaveLength(1000);
   } finally { h.close(); }
 });
+
+test("planned downtime resets expected occurrences and impossible dates never page", () => {
+  const h = harness();
+  try {
+    h.evaluator.evaluate(h.snapshot);
+    h.advance(30000);
+    h.evaluator.evaluate({ tunnel: true, pebbles: [{ ...pebble(), status: "stopped", readiness: "stopped" }] });
+    h.advance(600000);
+    h.evaluator.evaluate(h.snapshot);
+    expect(h.store.open()).toHaveLength(0);
+    expect(nextRun("0 0 31 2 *", h.now())).toBe(Number.MAX_SAFE_INTEGER);
+  } finally { h.close(); }
+});
+
+test("rotating a webhook cannot pair the old destination with the new credential", async () => {
+  const h = harness();
+  const old = "http://127.0.0.1/old", next = "http://127.0.0.1/new";
+  try {
+    await Bun.write(join(h.temp.dir, "alerts-secret"), `${next}\nfixture\n`);
+    h.store.enqueue(null, "test", "test");
+    const calls: string[] = [];
+    const fetcher = (async (url: string) => { calls.push(url); return new Response(); }) as unknown as typeof fetch;
+    await deliver(h.evaluator, h.temp.dir, old, fetcher);
+    expect(calls).toEqual([]);
+    h.advance(60000);
+    await deliver(h.evaluator, h.temp.dir, next, fetcher);
+    expect(calls).toEqual([next]);
+  } finally { h.close(); }
+});

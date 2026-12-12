@@ -73,11 +73,11 @@ await Bun.write(at("demo/pebble.ts"), `import {sqliteTable, integer, text} from 
     id:integer("id").primaryKey(), body:text("body")
   })}}`)
 await Bun.write(at("demo/migrations/base.sql"), "CREATE TABLE items(id INTEGER PRIMARY KEY)")
-const generated = await dbCommand({ path: ["db","generate"], flags: {}, positionals: [] }, true, at("demo"))
-show("DB-03", [generated.statements, await outcome(async () => {
+show("DB-03", await outcome(async () => {
+  await dbCommand({ path: ["db","generate"], flags: {}, positionals: [] }, true, at("demo"))
   const { scratch } = await replayMigrations(at("demo/migrations"))
   scratch.close()
-})])
+}))
 
 const source = at("source"), destination = at("destination")
 await setup(source, "example.test", "creator@example.test", 0)
@@ -86,11 +86,11 @@ await Bun.write(join(source, row), "first")
 await Bun.write(join(source, "pebbles/demo/logs/log"), "log")
 const sentinel = join(destination, "pebbles/demo/data.partial/keep")
 await Bun.write(sentinel, "unrelated")
-const moved = await moveData(source, destination, {
+const moved = await outcome(() => moveData(source, destination, {
   running: async () => false,
   progress: line => { if (line.endsWith("/logs")) writeFileSync(join(source, row), "second") }
-})
-show("MOVE-01", [moved.moved, await Bun.file(join(source, row)).text(), await Bun.file(join(destination, row)).text()])
+}))
+show("MOVE-01", [moved, await Bun.file(join(source, row)).text(), await Bun.file(join(destination, row)).text()])
 show("MOVE-02", { preserved: await Bun.file(sentinel).exists() })
 
 await mkdir(at("data"))
@@ -103,8 +103,7 @@ const capture = () => snapshot(target, "demo", at("data/db.sqlite"), undefined,
   new Date(instant += 1000), { directories: ["docs"] })
 const restore = stamp => restoreData(target, "demo", at("data"), stamp)
 await Bun.write(at("data/docs/meeting 11:30"), "hello")
-const first = await capture()
-show("BK-01", await outcome(() => restore(first.timestamp)))
+show("BK-01", await outcome(capture))
 await rm(at("data/docs/meeting 11:30"))
 await Bun.write(at("data/docs/meeting"), "hello")
 const good = await capture()
@@ -119,7 +118,7 @@ show("BK-03", await outcome(() => restore(good.timestamp)))
 
 const calls = []
 const releases = {
-  record: name => ({ name, status: "stopped" }),
+  record: name => ({ name, status: "stopped", release: at("app") }),
   async exclusive(name, action) {
     calls.push(name)
     if (name === "a") throw new BedrockError("PEBBLE_BUSY", "Busy", "Retry")
@@ -127,9 +126,16 @@ const releases = {
   },
   supervisor: { dataRoot: home, stop: () => calls.push("stop"), start: () => calls.push("start") }
 }
-const backups = createBackups(home, { list: () => [{ name: "a" }, { name: "b" }] },
-  releases, fsTarget(at("empty")))
-show("BK-04", [await outcome(() => backups.run()), calls.splice(0)])
+const empty = fsTarget(at("empty"))
+await Bun.write(at("app/.bedrock-backup.json"), "null")
+await mkdir(at("pebbles/b/data"), { recursive: true })
+for (const path of ["pebbles/b/data/db.sqlite", "bedrock.sqlite"]) {
+  const local = new Database(at(path))
+  local.exec("CREATE TABLE example(n)")
+  local.close()
+}
+const backups = createBackups(home, { list: () => [{ name: "a" }, { name: "b" }] }, releases, empty)
+show("BK-04", [await outcome(() => backups.run()), calls.splice(0), (await empty.list("daemon/manifests/")).length])
 show("BK-06", [await outcome(() => backups.restore("b", "missing")), calls])
 
 const starts = []
@@ -138,9 +144,13 @@ const options = { port: 0, dir: at("app"), dataDir: at("jobs"), deferExclusive: 
 if (Date.now() % 60000 > 58000) await Bun.sleep(2100)
 const left = await startPebble(options), right = await startPebble(options)
 await Bun.sleep(50)
+const beforeActivation = starts.length
+await left.startExclusive()
+await right.startExclusive()
+await Bun.sleep(100)
 await right.stop()
 await left.stop()
-show("RUN-01", starts)
+show("RUN-01", [beforeActivation, starts.length])
 
 const record = { name: "one", release: "release", status: "running" }
 const registry = { get: () => ({ ...record }), list: () => [{ ...record }],
@@ -152,7 +162,9 @@ const boot = supervisor.restore()
 await launching.promise
 await supervisor.stop("one")
 const stopped = record.status
-ready.resolve({ process: { exited: new Promise(() => {}) }, exclusiveServices: [] })
+const exited = Promise.withResolvers()
+ready.resolve({ process: { exitCode: null, exited: exited.promise, send: () => exited.resolve(0) },
+  reading: Promise.resolve(), exclusiveServices: [] })
 await boot
 show("RUN-02", [stopped, record.status])
 
@@ -179,7 +191,7 @@ const failure = subs.refresh("s", sub)
 reply(Promise.reject(Error("down")))
 await failure
 const recovery = subs.refresh("s", sub)
-reply("old")
+reply("new")
 await recovery
 show("SYNC-03", values)
 
@@ -220,7 +232,7 @@ try {
     pending.flush(() => sends++)
     pending.rejectSent()
   }
-  pending.fallback((name, args, key) => http.http("m", name, args, key))
+  pending.fallback((name, args, key, remaining) => http.http("m", name, args, key, remaining))
   show("SYNC-05", [await outcome(() => result), { sends, requests }])
 } finally { web.stop(true) }
 
@@ -272,23 +284,17 @@ try {
   const code = await outcome(() => rpc.call("test", {}, 50))
   show("AG-01", { code, dead: rpc.dead, exit: rpc.child.exitCode })
 } finally { await rpc.stop() }
-const gate = new Gate(1.5)
-const signal = AbortSignal.timeout(1000)
-const release = await gate.enter(false, signal)
-const second = await gate.enter(false, signal)
-show("AG-03", gate.load)
-second()
-release()
+show("AG-03", await outcome(() => new Gate(1.5)))
 
 const bucket = { name: "docs", access: "public", maxSize: "1mb", onStored() { throw Error("hook failed") } }
 const storage = openDatabase(at("storage"), {})
 const services = {}
 const run = createExecutor({ name: "demo", storage: [bucket] }, storage, services)
-const caught = await run.job(async ctx => {
+const caught = await outcome(() => run.job(async ctx => {
   try { await ctx.storage.put(bucket, new Blob(["abc"]), { name: "a.txt" }) }
   catch (error) { return error.message }
-})
-show("FS-02", [caught.value, storage.db.select().from(files).all().length])
+}))
+show("FS-02", [caught, storage.db.select().from(files).all().length])
 
 // Run last. A circular queue cannot drain, so only this disposable process exits.
 const service = await run.detached(req, ctx => ctx, { user: null })
@@ -301,9 +307,42 @@ JS
 )
 ```
 
-## Observed output
+## Observations after repairs
 
-This run used the updated package tree in the ledger. The two minute numbers for RUN-01 vary with wall time and should be compared with each other.
+The case IDs follow the same order as the script. Warnings about the injected busy pebble and unreadable manifest are expected. RUN-01 counts executions before activation and after two same-minute activations. MOVE-01 still shows the attempted copy on disk, but the mismatch prevents switching the active root. OBS-03 reports no matching date.
+
+```text
+DB-01 {"children":1}
+DB-02 ["MIGRATION_FAILED","ok"]
+DB-03 "MIGRATION_ORDER"
+MOVE-01 ["DATA_COPY_MISMATCH","second","first"]
+MOVE-02 {"preserved":true}
+BK-01 "INVALID_BACKUP_DIRECTORY"
+BK-02 "ok"
+BK-03 "ok"
+BK-04 ["PEBBLE_BUSY",["a","b"],1]
+BK-06 ["BACKUP_NOT_FOUND",["b"]]
+RUN-01 [0,1]
+RUN-02 ["stopped","stopped"]
+FS-01 "ok"
+SYNC-01 ["new"]
+SYNC-03 ["new","error","new"]
+SYNC-02 ["hello",2]
+SYNC-04 ["ignore"]
+SYNC-05 ["REQUEST_FAILED",{"sends":2,"requests":1}]
+OBS-01 [0,[]]
+OBS-03 [null,false]
+OBS-05 [["ordinary",0,0],["stream",1,6000]]
+OBS-04 61
+AG-01 {"code":"AGENT_UNAVAILABLE","dead":true,"exit":null}
+AG-03 "INVALID_AGENT_CAP"
+FS-02 ["FUNCTION_FAILED",0]
+RUN-07 ["NESTED_SLOT",0,false]
+```
+
+## Original output before repairs
+
+These were the baseline observations. The runnable block now handles early rejection and passes the shared retry budget. The two minute numbers for RUN-01 vary with wall time and should be compared with each other.
 
 ```text
 DB-01 {"children":0}

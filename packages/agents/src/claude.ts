@@ -21,13 +21,14 @@ const WEB_ONLY = "Your only tools in this session are web search and web fetch. 
 type Query = typeof sdkQuery;
 
 export class ClaudeAdapter implements Adapter {
+  private queries = new Set<ReturnType<Query>>();
   constructor(private options: { bin?: string; query?: Query } = {}) {}
 
   async status(): Promise<ProviderStatus> {
     const bin = this.options.bin ?? Bun.which("claude");
     if (!bin) return { available: false, reason: "The Claude Code CLI is not installed for the daemon user." };
     try {
-      const child = Bun.spawn([bin, "auth", "status"], { env: agentEnv(), stdout: "pipe", stderr: "ignore", timeout: 15_000 });
+      const child = Bun.spawn([bin, "auth", "status"], { env: agentEnv({}, bin), stdout: "pipe", stderr: "ignore", timeout: 15_000 });
       const status = JSON.parse(await new Response(child.stdout).text()) as { loggedIn?: boolean; email?: string };
       return status.loggedIn ? { available: true, ...(status.email ? { account: status.email } : {}) }
         : { available: false, reason: "Claude is not signed in on this host. Run `claude auth login` as the daemon user." };
@@ -44,10 +45,11 @@ export class ClaudeAdapter implements Adapter {
     const cwd = await mkdtemp(join(tmpdir(), "bedrock-agent-"));
     let model: string | null = request.model ?? null;
     let broke: Error | undefined;
+    let messages: ReturnType<Query> | undefined;
     try {
       if (signal.aborted) throw fail("AGENT_CANCELLED", "The run was cancelled.", "Start it again if needed.");
-      const messages = (this.options.query ?? sdkQuery)({ prompt: request.prompt, options: {
-        abortController: abort, cwd, env: agentEnv(),
+      messages = (this.options.query ?? sdkQuery)({ prompt: request.prompt, options: {
+        abortController: abort, cwd, env: agentEnv({}, bin),
         // Same harness identity a person gets in Claude Code; no settings, hooks or MCP servers of theirs.
         systemPrompt: { type: "preset", preset: "claude_code", append: allowed.length ? WEB_ONLY : NO_TOOLS }, settingSources: [], mcpServers: {}, strictMcpConfig: true,
         tools: allowed, allowedTools: allowed, permissionMode: "dontAsk",
@@ -58,6 +60,7 @@ export class ClaudeAdapter implements Adapter {
         ...(request.effort ? { effort: request.effort as "low" | "medium" | "high" } : {}),
         ...(request.schema ? { outputFormat: { type: "json_schema", schema: request.schema } } : {}),
       } });
+      this.queries.add(messages);
       for await (const message of messages) {
         if (message.type === "system" && message.subtype === "init") model = message.model ?? model;
         else if (message.type === "stream_event") {
@@ -86,12 +89,13 @@ export class ClaudeAdapter implements Adapter {
       if ((error as { code?: string }).code?.startsWith("AGENT_")) throw error;
       throw resultError("exception", (error as Error).message);
     } finally {
+      if (messages) { this.queries.delete(messages); messages.close?.(); }
       signal.removeEventListener("abort", cancel);
       await rm(cwd, { recursive: true, force: true }).catch(() => {});
     }
   }
 
-  async stop() {}
+  async stop() { for (const query of this.queries) query.close?.(); }
 }
 
 function resultError(kind: string, detail: string) {

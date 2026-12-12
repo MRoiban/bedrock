@@ -87,3 +87,10 @@ test("HTTP mutations do not retry invalid arguments", async () => setup(async (h
   await expect(http("m", "save", 1n, crypto.randomUUID())).rejects.toMatchObject({ code: "INVALID_ARGS" });
   clock.advance(30_000); expect(attempts).toBe(0);
 }));
+
+test("a non-JSON 503 is an error response and consumes no retry", async () => setup(async http => {
+  let attempts = 0;
+  globalThis.fetch = (async () => { attempts++; return new Response("outage", { status: 503 }); }) as unknown as typeof fetch;
+  await expect(http("m", "save", null, "same-key")).rejects.toMatchObject({ status: 503 });
+  expect(attempts).toBe(1);
+}));

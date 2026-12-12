@@ -5,7 +5,7 @@ interface Gauge { pebble: string; traffic: Traffic; inflight: number; sockets: n
 export class RequestMetrics {
   private gauges = new Map<string, Gauge>();
   private deltas = new Map<string, { kind: "metrics"; pebble: string; traffic: Traffic; time: number; value: Red }>();
-  constructor(private readonly diagnostic: (record: TelemetryRecord) => void) {}
+  constructor(private readonly diagnostic: (record: TelemetryRecord) => void, private readonly gap?: (name: string, seconds: number) => void) {}
   private bucket(pebble: string, traffic: Traffic, time = Date.now()) {
     time = Math.floor(time / 1000) * 1000;
     const key = `${pebble}:${traffic}:${time}`;
@@ -21,6 +21,11 @@ export class RequestMetrics {
   }
   private touch(gauge: Gauge) {
     const now = Date.now();
+    // After suspend, bound work on the proxy thread and expose the gap in the drop counters.
+    if ((gauge.inflight || gauge.sockets) && now - gauge.updated > 60_000) {
+      this.gap?.(gauge.pebble, Math.ceil((now - gauge.updated - 60_000) / 1000));
+      gauge.updated = now - 60_000;
+    }
     // Split integrals at UTC second boundaries, even for quiet long-lived streams.
     for (let time = gauge.inflight || gauge.sockets ? gauge.updated : now; time < now;) {
       const end = Math.min(now, Math.floor(time / 1000) * 1000 + 1000);
@@ -46,6 +51,14 @@ export class RequestMetrics {
         if (stream && traffic === "ordinary") {
           this.touch(gauge); gauge.inflight--; this.touch(gauge);
           this.bucket(pebble, traffic, wall).starts--;
+          // Transfer the same request's elapsed time along with its start, including already flushed buckets.
+          const until = gauge.updated;
+          for (let time = Math.max(wall, until - 60_000); time < until;) {
+            const end = Math.min(until, Math.floor(time / 1000) * 1000 + 1000);
+            this.bucket(pebble, "ordinary", time).inflight_ms -= end - time;
+            this.bucket(pebble, "stream", time).inflight_ms += end - time;
+            time = end;
+          }
           traffic = "stream"; gauge = this.gauge(pebble, traffic);
           this.touch(gauge); gauge.inflight++; this.touch(gauge); this.bucket(pebble, traffic, wall).starts++;
         }

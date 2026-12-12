@@ -42,17 +42,30 @@ export async function startPebble(options: StartPebbleOptions) {
   let executor: ReturnType<typeof createExecutor> | undefined;
   try {
     if (oauthScopes(pebble)) database.sqlite.exec(oauthMigration);
-    await applyMigrations(database.sqlite, join(dir, "migrations"));
+    await applyMigrations(database.sqlite, join(dir, "migrations"), process.env.BEDROCK_LIVE_MIGRATION === "1");
     database.refreshTracking();
     const execute = executor = createExecutor(pebble, database, services.values, slotOptions(pebble.name, options.strictSlots ?? true));
     const serviceContext = await execute.detached(new Request("http://localhost"), ctx => ctx, { user: null }, undefined, "services");
     const ctx = { metrics: serviceContext.metrics, pebble, dataDir: database.dataDir, read: serviceContext.read, write: serviceContext.write, log: (...values: unknown[]) => console.log(`[${pebble.name}]`, ...values) };
     await services.start(ctx);
-    const startExclusive = () => services.startExclusive(ctx);
-    if (!options.deferExclusive) await startExclusive();
+    // Retiring a scheduler prevents overlap, but a replacement can still tick in the same minute.
+    async function claimMinute(name: string, scheduled: number) {
+      const result = await execute.job(() => {
+        database.sqlite.exec("CREATE TABLE IF NOT EXISTS _bedrock_job_minutes (name TEXT PRIMARY KEY, minute INTEGER NOT NULL)");
+        return database.sqlite.query("INSERT INTO _bedrock_job_minutes VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET minute=excluded.minute WHERE minute != excluded.minute").run(name, scheduled).changes;
+      }, name);
+      return result.value === 1;
+    }
     const jobs = createJobs(pebble.jobs ?? {}, (name, _handler, definition) => definition.transaction === false
       ? execute.detached(new Request("http://localhost/_bedrock/jobs"), definition.run, { user: null }, undefined, `job ${name}`)
-      : execute.job(definition.run, name), undefined, undefined, options.onJob);
+      : execute.job(definition.run, name), undefined, undefined, options.onJob, options.deferExclusive && !options.dev ? claimMinute : undefined);
+    let stopping: Promise<void> | undefined;
+    const startExclusive = async () => {
+      const result = await services.startExclusive(ctx);
+      if (!stopping && options.cron !== false) jobs.start();
+      return result;
+    };
+    if (!options.deferExclusive) await services.startExclusive(ctx);
     const files = createFileHandler(pebble, execute, join(database.dataDir, "uploads"));
     await files.cleanup();
     const release = process.env.BEDROCK_RELEASE_ID || `local-${crypto.randomUUID().slice(0, 8)}`;
@@ -141,8 +154,7 @@ export async function startPebble(options: StartPebbleOptions) {
     storageCleanup.unref();
     const tokenCleanup = pebble.tokens ? setInterval(() => { void execute.flushTokens().catch(error => console.error("Token usage flush failed", error)); }, 60_000) : undefined;
     tokenCleanup?.unref();
-    if (options.cron !== false) jobs.start();
-    let stopping: Promise<void> | undefined;
+    if (!options.deferExclusive && options.cron !== false) jobs.start();
     return {
       server, pebble, startExclusive,
       readiness() {
@@ -162,10 +174,12 @@ export async function startPebble(options: StartPebbleOptions) {
           const draining = server.stop(false);
           sync?.close();
           appSockets.close();
+          const jobsDone = jobs.stop();
+          await Promise.race([jobsDone, Bun.sleep(500)]);
           await services.stop();
           await server.stop(true);
           await draining;
-          await jobs.stop();
+          await jobsDone;
           await execute.close();
           await database.closeAsync(checkpointDeadline);
         })();

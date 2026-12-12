@@ -55,10 +55,10 @@ export function createClient<P extends PebbleConfig>(options: ClientOptions = {}
     release.observe(response.headers.get("x-bedrock-release"));
   }
   const http = httpClient(base, options, { closed: transport.closed, received, offline: transport.offline });
-  async function trackedMutation(name: string, args: unknown, idempotencyKey: string) {
+  async function trackedMutation(name: string, args: unknown, idempotencyKey: string, remaining = 3) {
     mutations++;
     transport.httpMutation();
-    try { const value = await http.http("m", name, args, idempotencyKey); await subscriptions.refreshAll(); return value; }
+    try { const value = await http.http("m", name, args, idempotencyKey, remaining); await subscriptions.refreshAll(); return value; }
     finally { mutations--; transport.settled(); release.check(); }
   }
   return {

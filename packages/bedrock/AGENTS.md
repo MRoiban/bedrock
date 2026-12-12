@@ -297,7 +297,12 @@ Rebuilds drop the table's triggers, so recreate them in the same migration.
 `bedrock db plan` previews pending SQL; `bedrock db migrate` applies it locally.
 Dev/deploy apply migrations automatically. Never edit applied SQL: checksums are
 recorded in `_bedrock_migrations`. Put each schema change in a new migration.
-Bedrock owns migration transaction boundaries.
+Bedrock atomically applies the pending batch. Keep all applied files and give
+new files later names. Check merged migrations on populated data when warned about order. A batch that requests disabled foreign keys runs without
+automatic cascades and checks references after every file. While an older
+release is enabled, Bedrock rejects table and column removals. Keep other
+changes compatible with both versions. Successful migrations persist if a later
+startup step fails. Stop the pebble first for an incompatible maintenance change.
 
 Deploy archives exclude `node_modules`, `.bedrock`, `.git`, `._*`, `.DS_Store`,
 `.env` and `.env.*` at every depth, plus the archive itself. `.envoy/` and
@@ -689,7 +694,15 @@ upload. `POST .../uploads/<uid>/complete`
 accepts no body or `{ sha256 }`. Digests are lowercase hex SHA-256; if declared at
 start or completion, each must match the assembled bytes or completion throws
 `UPLOAD_CHECKSUM_MISMATCH`. Size is always verified. Upload state expires after
-24 hours and survives restarts.
+24 hours and survives restarts. A failed commit keeps completed chunks available
+for retry. Successful completion stores a receipt in the same transaction. Retrying
+completion with the same upload ID returns the same file while it exists. An
+explicit cancel still removes an unfinished upload. Startup isolates malformed
+manifests. Cleanup runs hourly and at upload creation. Token-backed uploads keep
+their original hook identity and recheck the grant at commit.
+A failed server-side `storage.put` aborts the transaction even if its caller
+catches the error. A service called inside a slot must use the current context.
+Awaiting another read or write on the same queue raises `NESTED_SLOT`.
 
 ## Jobs
 
@@ -705,7 +718,10 @@ Cron has five fields: minute (0–59), hour (0–23), day (1–31), month (1–1
 (0–7, 0/7 Sunday). Supports numbers, `*`, comma lists, inclusive ranges, `/steps`;
 `5/20` means 5,25,45. Uses local server time. If both day and weekday are restricted,
 either matching is sufficient (traditional cron). No named weekdays/months,
-seconds field or catch-up. The daemon persists execution history and expected deadlines. Each process schedules
+seconds field or catch-up. The daemon persists execution history and expected deadlines.
+Production scheduling waits for release selection and exclusive startup. A job
+claims its minute in SQLite before running so a restart cannot repeat it.
+A crash after the claim can skip that run. Each process schedules
 once per observed minute; skipped minutes are not replayed. DST follows the local
 clock: missing local minutes are skipped and repeated local minutes can run twice.
 
@@ -1073,6 +1089,32 @@ Onyx and Golem come from published releases (`@mroiban/onyx`, `@mroiban/golem`);
 changing its release URL in `packages/ui/package.json`, then running `bun install`
 and `bun run build:css` in `packages/ui`.
 
+### Operational safeguards
+
+- Deploy preserves a compatible standalone `bun.lock` after removing host-owned
+  dependencies. Workspace and legacy locks may require fresh resolution.
+  `.bedrock-install.json` records host provenance, Bun and the resolved lock hash.
+  First-party imports still follow the host checkout. Daemon and child verify
+  the IPC protocol. Restart the daemon after updating the host. A failed
+  self-update tries to restore and reinstall the previous revision only when
+  the checkout is still clean and unchanged since the fast-forward.
+- During boot, requests and lifecycle actions join pending startup. Stop cancels
+  stale launches. Shutdown closes scheduler admission before stopping services.
+  Data relocation requires exclusive ownership of the home and checks the source
+  again before switching. Remove abandoned staging directories only after inspection.
+- A successful save still reports refresh errors through the subscription.
+  A later equal value clears the error. The SDK disregards older HTTP refreshes
+  after socket delivery and shares one retry budget across transports.
+- Agent concurrency must be a whole number from 1 to 16. Timed-out RPC children
+  are retired. Provider streams buffer up to 8 MiB. On Windows, process-tree
+  termination is best effort. A CLI helper can survive if its parent exits first.
+- Alert setup pairs the bearer with its destination. Restart after changing
+  receivers. Planned downtime resets expected job deadlines. Impossible cron
+  schedules have no expected occurrence. A restarted alert Worker preserves
+  known active runs. Gauge catch-up is limited to 60 seconds per observation,
+  with omitted seconds counted as `gauge_seconds`. Stream classification transfers
+  up to the last minute of pre-header occupancy. Error batches commit together.
+
 ## Host operations and backups
 
 `install.sh`/`install.ps1` run `bun link` in `packages/bedrock` (the `bedrock`
@@ -1162,7 +1204,7 @@ bedrock dev
 bedrock deploy             # prints/opens URL; --no-open disables opening
 bedrock whoami
 bedrock status --json
-bedrock self-update        # local clean checkout: git pull --ff-only, bun install, bun link, service restart
+bedrock self-update        # local clean checkout: git pull --ff-only, bun install --frozen-lockfile, bun link, service restart
 bedrock self-update --remote # logged-in daemon: update, restart, poll new boot/commit (120 s)
 bedrock backup run
 bedrock backup ls notes --json
@@ -1275,7 +1317,12 @@ db key/checksum, file id→SHA-256, package version and migration name/hash list
 Manifests publish last. Retention keeps the newest `keep` snapshots (default 24)
 and collects blobs unreferenced by retained manifests. Failed uploads may leave
 orphans until the next successful pruning pass. A concurrent file deletion may
-fail a live snapshot; the daemon logs it and retries at the next interval.
+fail a live snapshot. Failures are isolated per pebble, including during
+deploys. The next full retry is due within five minutes or one interval.
+Changing the destination resets recorded successes. Capture checks descendant
+names and verifies existing content before reuse. A release without backup
+metadata must start once before backup. Repair unreadable manifests before
+pruning. Use an intact snapshot's exact timestamp for recovery.
 
 Configure plain directory trees with
 `definePebble({ backup: { directories: ["workspaces"], exclude: ["**/node_modules/**"] }, ... })`.
@@ -1298,7 +1345,7 @@ stages a data directory beside the old one, renames the old one to
 `data.before-restore-<timestamp>-<suffix>`, and starts the currently selected
 release. Retained old data is not automatically removed. The two directory
 renames run while stopped; a host crash between them requires selecting the
-preserved directory manually. Restore can reapply current-code migrations; choose
+preserved directory manually. A `data.restore-pending` marker guards the gap. Restore can reapply current-code migrations; choose
 compatible code before restoring an older schema. Releases, config and credentials
 are not included in snapshots. Daemon DB recovery requires an offline procedure;
 there is no live daemon identity restore command.
@@ -1614,7 +1661,8 @@ GET `/api/pebbles/:name/metrics|resources|lifecycle` require scoped `status`;
 ```sh
 bedrock secrets ls upty --json
 printf '%s' "$DISCORD_TOKEN" | bedrock secrets set upty DISCORD_TOKEN --restart
-bedrock secrets unset upty DISCORD_TOKEN --restart
+bedrock secrets unset upty DISCORD_TOKEN --yes --restart
+bedrock token revoke <id> --yes
 bedrock token create --name manager --pebbles "upty,bot-*" --actions deploy,lifecycle,logs,secrets,status,service-tokens --json
 ```
 

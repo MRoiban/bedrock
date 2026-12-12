@@ -1,3 +1,4 @@
+import { backupState as readBackupState } from "../backup/state";
 import { suggestDaemonError } from "./suggestions";
 import { readConfig } from "./config";
 import { alertsApi } from "./alerts/api";
@@ -113,7 +114,7 @@ export function createApi(db: DaemonDatabase, releases: Releases, supervisor: Su
       value = await Promise.all(records().map(async record => ({ ...record, memory: await supervisor.memory(record.name), next_retry_at: supervisor.nextRetryAt(record.name), public_routes: supervisor.child(record.name)?.publicRoutes ?? await Bun.file(join(record.release, ".bedrock-public-routes.json")).json().catch(() => []), port: supervisor.child(record.name)?.port ?? null, pid: supervisor.child(record.name)?.process.pid ?? null })));
     } else if (request.method === "GET" && url.pathname === "/api/status") {
       const backupConfig = (await readConfig(db.home).catch(() => config))?.backup;
-      const backupState = await Bun.file(join(db.home, "backup-state.json")).json().catch(() => null);
+      const backupState = await readBackupState(db.home, backupConfig);
       const observations = new Map<string, unknown>();
       const measurable = new Set(supervisor.resourceGroups().map(group => group.pebble));
       const custom = new Map<string, unknown>();

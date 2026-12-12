@@ -1,12 +1,47 @@
 # Bedrock stability and correctness ledger
 
-**2026-12-12 · Linux · Bun 1.4.3 · [Source and test results](#verification)**
+**2026-12-12 · Linux · Bun 1.4.3 · [Repair status](#repair-status-after-independent-review) · [Test results](#repair-verification) · [Original audit](#verification)**
 
-**58 open findings** across the daemon, runtime, client, provider and tooling. Of these, 18 are high severity, 34 medium and 6 low. The [replay guide](audit-probes.md) covers all 26 isolated probes. The remaining entries comprise 27 code traces and five design tradeoffs.
+**58 original findings** across the daemon, runtime, client, provider and tooling. Of these, 18 are high severity, 34 medium and 6 low. The [replay guide](audit-probes.md) covers all 26 isolated probes. The remaining entries comprise 27 code traces and five design tradeoffs.
 
 The most consequential failures happen when two parts of Bedrock disagree about what has finished. A deployment can fail after modifying the live schema. A backup can count as successful even though restore rejects it. A save can finish while a dependent view still shows old data. Start with the failures that can destroy data or leave the operator without a usable recovery path.
 
-## Repair order
+## Repair status after independent review
+
+Both independent reviewers reproduced all 26 observations. The findings below preserve the original evidence and severity for comparison. Their source line numbers are from the audit snapshot. This table supersedes the original repair order.
+
+| Findings | Current behavior | Verification or remaining condition |
+|---|---|---|
+| DB-01, DB-02 | The pending batch rolls back together. The runner recognizes equivalent foreign-key pragmas and rejects table and column removal during live deployment. | [Populated migration tests](../packages/bedrock/src/db/db.test.ts). Successful SQL survives a later startup failure. Constraint and data semantics still require application-level compatibility. |
+| DB-03, DB-04, DB-05 | Generation checks actual filename order and uses exclusive creation. Deployment checks for missing history. Late merged files trigger clean replay and an order warning. | [CLI migration tests](../packages/bedrock/src/cli/db.test.ts). Independent branches still work. Check data changes on a populated copy. |
+| MOVE-01, MOVE-02 | The daemon and mover share an exclusive lock. The mover owns only its unique staging paths and verifies the source again before switching. | [Move tests](../packages/bedrock/src/daemon/move-data.test.ts). The second issue affects a narrow path and has lower priority than concurrent writes. |
+| BK-01, BK-02, BK-03 | Capture checks descendant names and verifies reused content. A bad manifest prevents pruning while explicit recovery of an intact snapshot remains available. | [Backup tests](../packages/bedrock/src/backup/backup.test.ts). Corruption was simulated. Verification increases read traffic on remote storage. |
+| BK-04, BK-05, BK-09 | Each target records its own result. A busy release, missing blob or unavailable legacy metadata no longer blocks later targets or identity. State follows the destination. | [Worker tests](../packages/bedrock/src/backup/snapshot-thread.test.ts). A live deletion can still invalidate one snapshot. Start legacy releases once to obtain metadata. |
+| BK-06, BK-07, BK-08 | Restore checks selection before stopping, preserves the intended state on errors, streams objects, checks integrity in a Worker and leaves a recovery marker across the swap. | [Recovery probes](audit-probes.md). A crash between renames requires manual recovery. No physical power-cut or real R2 test. |
+| RUN-01, RUN-05, RUN-07 | Scheduled work starts after the exclusive handoff. A durable minute claim prevents duplicate ticks. Shutdown closes scheduler admission first. Same-queue nesting fails immediately. | [Slot and replacement tests](../packages/bedrock/test/slots.test.ts). A crash after claiming can skip a run. External effects still need idempotency. |
+| RUN-02, RUN-03, RUN-04 | Boot and control operations join per-pebble starts. Stale launches are reaped. Restart persists status before activation. Deployment cleanup retains the release already selected in SQLite. | [Supervisor tests](../packages/bedrock/test/supervisor-retry.test.ts). The post-selection error was demonstrated by injection. Ordinary shutdown waits for release operations. |
+| RUN-06, OPS-01 | Pipe draining and reclaim waits are bounded. A slow reclaim no longer holds the idle sweep. | [Linux hibernation test](../packages/bedrock/test/hibernate.test.ts). Original time limits predate the concurrent test updates. Kernel I/O and surviving helpers can outlast the wait. |
+| RUN-08, RUN-09 | Compatible standalone Bun locks are retained. The daemon records host provenance and lock digest and checks IPC compatibility. Failed updates attempt guarded recovery of the previous revision. | [Update tests](../packages/bedrock/src/self-update.test.ts). Host libraries remain linked. Workspace or legacy locks may need fresh resolution. No live update was performed. |
+| FS-01, FS-02 | Manifests publish atomically. Cleanup tolerates interrupted writes. A caught failed put still blocks commit. | [Storage tests](../packages/bedrock/test/storage-admission.test.ts) and the [startup probe](audit-probes.md). |
+| FS-03, FS-04, FS-05 | Failed completion retains chunks. Receipts make successful retries repeatable. Commit rechecks token validity. Listing reads bounded batches and chunks avoid global cleanup. | [Upload tests](../packages/bedrock/test/storage-tokens.test.ts). A selective access callback can still scan many batches. |
+| SYNC-01, SYNC-02, SYNC-03 | Stale replies are discarded, token queries reuse wire arguments and equal successful results clear errors. | [Subscription tests](../packages/bedrock/src/client/subscriptions.test.ts) and [token probe](audit-probes.md). The observed consequence of SYNC-01 was stale UI, so treat it as medium. |
+| SYNC-04, SYNC-05, SYNC-06 | Quoted write targets invalidate correctly. Transport attempts share one budget. HTTP error statuses stop retries. | [HTTP tests](../packages/bedrock/src/client/http.test.ts). SYNC-06 is an intentional exception to the freshness guarantee. Observe subscription errors separately from committed saves. |
+| UI-01, UI-02 | An offline identity lookup shows a retry state. Attachment retries retain the uploaded file. | [UI tests](../packages/ui/src/components.test.tsx) cover rendering. Interactive retry paths still need browser coverage. |
+| ID-01, ID-02 | Webhook credentials are bound to their destination. Background ingestion no longer consumes cookie renewal. | [Rotation test](../packages/bedrock/src/daemon/alerts/alerts.test.ts). Restart after receiver changes. |
+| ID-03, ID-04 | Expired grants disappear from listings. Registration prunes expired grants. Retry grace survives replacement without storing plaintext bearer tokens. | [OAuth tests](../packages/bedrock/test/oauth.test.ts). After the grace window, reuse still revokes the grant. |
+| CLI-01, CLI-02 | Secret removal and deploy-token revocation require `--yes`. The unsupported SQL shell example was removed. | [CLI tests](../packages/bedrock/src/cli/ops.test.ts). Update scripts before rollout. |
+| OBS-01, OBS-02, OBS-03 | Intentional stops reset deadlines, active job IDs survive Worker replacement and impossible dates cannot generate expected-run pages. | [Alert tests](../packages/bedrock/src/daemon/alerts/alerts.test.ts). History still depends on receiving child events. |
+| OBS-04, OBS-05, OBS-06, OBS-07 | Catch-up is bounded, stream time is reclassified, error batches commit together and reads wait for a busy writer before flushing. | [Telemetry tests](../packages/bedrock/src/daemon/telemetry/telemetry.test.ts) and [clock probes](audit-probes.md). Pre-header time beyond one minute stays in ordinary traffic. |
+| AG-01, AG-02, AG-03 | RPC timeout retires the child. Protocol and output buffering are bounded. Invalid capacity fails configuration. Claude receives the configured binary directory and closes tracked queries. Status errors align with run errors. | [Provider tests](../packages/agents/test/pebble.test.ts) and [process tests](../packages/agents/test/proc.test.ts). Slow-reader overflow ends the response. No live provider runs. |
+| AG-04, TEST-01, TEST-02 | Windows requests tree termination while the parent lives. Adapter fixtures use Bun directly. Browser fixtures restore their environment. | [Adapter tests](../packages/agents/test/adapters.test.ts). Native Windows process behavior remains unverified. |
+
+The reviewed checkout is `feat/agents`. GitHub `main` at `19f2a4f` contains a different agent implementation and has separate failing CI results. This branch pins the verification runtime to the locally exercised Bun 1.4.3. No branch integration or deployment was performed.
+
+### Repair verification
+
+On Linux with Bun 1.4.3, `bun install`, `bun run typecheck` and `bun test` passed. The full run completed 925 tests across 195 files with 918 passes, seven platform or shell skips and zero failures. The Linux hibernation test passed. The [26 current observations](audit-probes.md#observations-after-repairs) matched the replay output. Separate disposable checks exercised a multi-file streamed restore, switching backup destinations, installing from a standalone Bun lock with a local Bedrock link and OAuth rotation across database reopen and expiry.
+
+## Original repair order
 
 1. **Protect existing data.** Address DB-01, MOVE-01 and MOVE-02 first. Until then, use the literal `PRAGMA foreign_keys=OFF` for rebuilds, test with populated parent and child tables, and move data only with the daemon and automatic restarts disabled, into an empty destination.
 2. **Prove recovery.** Restore the newest and an older snapshot into disposable directories. Check row counts, file hashes and app startup. Keep an independent known-good copy while addressing BK-01 through BK-05. A recent backup timestamp alone is insufficient.
@@ -15,7 +50,7 @@ The most consequential failures happen when two parts of Bedrock disagree about 
 
 ### Reading this ledger
 
-All numbered entries are **open** at the audited snapshot. **High** means potential data loss, loss of recovery, unintended external effects, sustained outage or a serious operational boundary failure. **Medium** means incorrect results, degraded operation or a failure requiring a narrower condition. **Low** means misleading feedback, documentation drift or test friction. Severity describes impact. Evidence is separate.
+All numbered entries were open at the original snapshot. The table above tracks the subsequent changes. **High** means potential data loss, loss of recovery, unintended external effects, sustained outage or a serious operational boundary failure. **Medium** means incorrect results, degraded operation or a failure requiring a narrower condition. **Low** means misleading feedback, documentation drift or test friction. Severity describes impact. Evidence is separate.
 
 - **Probe** means an isolated exercise produced the stated result. A simulated clock, mocked dependency or direct component call is identified where it matters. The wider consequence can still be a prediction.
 - **Trace** means the source contains the described path. The last column gives a test for reproducing it and deciding when to close it.
@@ -122,6 +157,8 @@ Keep IDs stable. On closure, record the fixing revision and regression test or t
 | TEST-02 | Low | Trace | [Browser fixtures](../packages/bedrock/src/testing/index.ts#L43) overwrite `BEDROCK_HOME`, delete the URL and remove the temporary home without restoring the previous environment. A reused worker can inherit a removed directory. A throwing stop can also skip cleanup. | Save and restore both variables in a nested finally. Test two cases sharing a worker with sentinel environment values and a failing stop. |
 
 ## Verification
+
+These results describe the original audit, before the repairs above.
 
 I reviewed [the architecture](../ARCHITECTURE.md) and [behavior reference](reference.md) against the three packages, focusing on persistence, lifecycle transitions, background work, client consistency and failure handling. The provider belongs in a pebble under architecture sections 2 and 3. The single-caller exception for its client and the trust placed in creators are explicit. Neither counts as a bug here.
 

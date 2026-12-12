@@ -125,6 +125,7 @@ export const daemonCommand = (async (parsed: Parsed, json: boolean, options: { o
     const input = { ...(flags["--name"] ? { name: flags["--name"] } : {}), ...(pebbles ? { scope: { pebbles, actions } } : {}) };
     const id = positionals[0];
     if (action === "revoke" && !/^[a-f0-9]{64}$/.test(id ?? "")) throw usageError(parsed.path, `Invalid token ID '${id}'; expected 64 lowercase hexadecimal characters.`);
+    if (action === "revoke" && !flags["--yes"]) throw new BedrockError("CONFIRM_REQUIRED", "Revoking a deploy token removes its access.", "Run bedrock token revoke <id> --yes to confirm.");
     return { command: `token ${action}`, ...(await (await call(flags, action === "revoke" ? `/api/tokens/${id}` : "/api/tokens", { method: action === "create" ? "POST" : action === "revoke" ? "DELETE" : "GET", ...(action === "create" ? { headers: { "content-type": "application/json" }, body: JSON.stringify(input) } : {}) })).json()) };
   }
   if (command === "metrics" || command === "logs") {

@@ -1,3 +1,4 @@
+import { backupState as readBackupState } from "../backup/state";
 import { diskSpace } from "../disk";
 import { statfs } from "node:fs/promises";
 import { join } from "node:path";
@@ -41,7 +42,7 @@ export async function doctor(home: string, options: { fetch?: typeof fetch; apiT
     add("daemon", "pass", "Local daemon is reachable.", "Use bedrock service status to inspect automatic startup.");
   } catch { add("daemon", "fail", "Local daemon is unreachable.", "Run bedrock daemon or bedrock service install."); }
   if (config?.backup) {
-    const state = await Bun.file(join(home, "backup-state.json")).json().catch(() => null);
+    const state = await readBackupState(home, config.backup);
     const successes = [state?.daemon ?? 0, ...(status?.pebbles ?? []).map(pebble => state?.pebbles?.[pebble.name] ?? 0)];
     const oldest = Math.min(...successes);
     const age = oldest ? Date.now() - oldest : Infinity;

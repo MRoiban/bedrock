@@ -64,8 +64,9 @@ export class Runs {
   async stop() {
     this.stopping = true;
     for (const run of this.live) run.abort();
-    for (let i = 0; i < 100 && this.live.size > 0; i++) await Bun.sleep(20);
+    const deadline = Date.now() + 9000;
     await Promise.all(Object.values(this.adapters).map(adapter => adapter.stop()));
+    while (this.live.size && Date.now() < deadline) await Bun.sleep(20);
   }
 
   private checkOwner(ctx: DetachedContext, actor?: { email: string } | "job") {
@@ -82,11 +83,20 @@ export class Runs {
     const encoder = new TextEncoder();
     const body = new ReadableStream<Uint8Array>({
       start: controller => {
-        const send = (event: RunEvent) => { try { controller.enqueue(encoder.encode(JSON.stringify(event) + "\n")); } catch { /* reader left */ } };
+        const send = (event: RunEvent) => {
+          if (controller.desiredSize === null) return;
+          const bytes = encoder.encode(JSON.stringify(event) + "\n");
+          if (bytes.length > controller.desiredSize) {
+            controller.error(fail("AGENT_OUTPUT_LIMIT", "The response buffer is full.", "Read events promptly or request a shorter response."));
+            stop.abort();
+            return;
+          }
+          controller.enqueue(bytes);
+        };
         void this.execute(run, caller, ctx, send, stop, gone).finally(() => { try { controller.close(); } catch { /* already closed */ } });
       },
       cancel: () => stop.abort(),
-    });
+    }, new ByteLengthQueuingStrategy({ highWaterMark: 8 * 1024 * 1024 }));
     return new Response(body, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-store" } });
   }
 

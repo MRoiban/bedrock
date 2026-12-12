@@ -1,5 +1,6 @@
 import { lstat, mkdir, readdir, rm, symlink } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
+import { gitProvenance, checkoutRoot } from "../version";
 import { requireSpace } from "../disk";
 import { diskFull, BedrockError } from "../error";
 
@@ -79,10 +80,24 @@ export async function installRelease(release: string) {
       if (pkg[section]) for (const { name } of packages) delete pkg[section][name];
     }
     await Bun.write(path, JSON.stringify(pkg, null, 2) + "\n");
-    // A workspace lockfile can still refer to unpublished bedrock or unrelated workspaces.
-    await Promise.all(["bun.lock", "bun.lockb", "package-lock.json", "yarn.lock"].map(name => rm(join(release, name), { force: true })));
+    const lock = Bun.file(join(release, "bun.lock"));
+    let frozen = false;
+    if (await lock.exists()) {
+      // A standalone Bun lock pins third parties. A workspace root may describe unrelated packages.
+      const data = Bun.JSONC.parse(await lock.text()) as { workspaces?: Record<string, Record<string, Record<string, unknown>>> };
+      const root = data.workspaces?.[""];
+      if (root && Object.keys(data.workspaces!).length === 1) {
+        for (const section of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+          for (const { name } of packages) if (root[section]) delete root[section][name];
+        }
+        await Bun.write(join(release, "bun.lock"), JSON.stringify(data));
+        frozen = true;
+      }
+    }
+    if (!frozen) await rm(join(release, "bun.lock"), { force: true });
+    await Promise.all(["bun.lockb", "package-lock.json", "yarn.lock"].map(name => rm(join(release, name), { force: true })));
     if (Object.keys({ ...pkg.dependencies, ...pkg.optionalDependencies, ...pkg.peerDependencies }).length) {
-      await run([process.execPath, "install", "--production"], release);
+      await run([process.execPath, "install", "--production", ...(frozen ? ["--frozen-lockfile"] : [])], release);
     }
   }
   await mkdir(join(release, "node_modules"), { recursive: true });
@@ -92,6 +107,9 @@ export async function installRelease(release: string) {
     await rm(target, { recursive: true, force: true });
     await symlink(dir, target, process.platform === "win32" ? "junction" : "dir");
   }
+  const lock = Bun.file(join(release, "bun.lock"));
+  const sha256 = await lock.exists() ? new Bun.CryptoHasher("sha256").update(await lock.arrayBuffer()).digest("hex") : null;
+  await Bun.write(join(release, ".bedrock-install.json"), JSON.stringify({ host: await gitProvenance(checkoutRoot), bun: Bun.version, lock: sha256 }));
   // The release owns its React version; the web bundler routes Bedrock's imports to it.
   for (const { name, dir } of peers) {
     const target = join(release, "node_modules", name);

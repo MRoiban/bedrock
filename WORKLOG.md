@@ -1,5 +1,8 @@
 # Work log
 
+## Stability review follow-up (2026-12-12)
+Local repairs and remaining operational limits are indexed in [the ledger](docs/audit-ledger.md#repair-status-after-independent-review). The [probes](docs/audit-probes.md) now accommodate early failures. The previous boot restore/stop races have regression coverage. Upgrade the daemon and runtime together, check pending migrations for backward compatibility, and add `--yes` to scripts that remove secrets or revoke deploy tokens. The local branch and GitHub main have different agent code. No rollout or branch integration was done.
+
 ## Agent hardening (2026-12-12)
 Local changes only. The provider and Typewriter (`feat/agents-provider`, `f8f7701`) still need a coordinated rollout.
 Set Typewriter's `AGENTS_OWNER` to match the provider's confirmed owner before deploying Typewriter.
@@ -69,7 +72,7 @@ Owner chose the provider pebble, for OpenAI, Anthropic and Google, driven the wa
 ## Open
 - Waiting on owner: boot-herd proposal (health grace or staggered starts — on a cold HDD, `newspaper-nightly` misses the 15 s health gate after daemon restarts and needs a manual restart); confirm the drill's ntfy push and issue email arrived.
 - Not yet observed: a real ntfy push from a Bedrock incident since the Poke→ntfy switch.
-- Follow-ups, pre-existing and outside M5: requests during `supervisor.restore()` get 503 instead of joining the pebble's startup (restore is serial); a stop issued while restore is starting a pebble is undone when startup completes; daemon writes ~10 MiB/min while `observability.sqlite` stays tiny (telemetry write amplification, unmeasured); an undelivered "opened" page whose incident already resolved should become one "was down N min" note, not a late page + resolved pair.
+- Follow-ups, pre-existing and outside M5: daemon writes ~10 MiB/min while `observability.sqlite` stays tiny (telemetry write amplification, unmeasured); an undelivered "opened" page whose incident already resolved should become one "was down N min" note, not a late page + resolved pair.
 - Accepted risk: the monitor's DB+WAL can exceed its 64 MiB cap under a pinned reader (only avoidable by pausing all writes); Bedrock's own WAL backstop bounds it.
 
 ## Undo notes

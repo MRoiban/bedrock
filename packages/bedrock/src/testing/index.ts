@@ -37,6 +37,7 @@ export const test = base.extend<Fixtures>({
     const root = process.env.BEDROCK_TEST_CASES;
     if (!root) throw new BedrockError("TEST_SERVER_MISSING", "Missing test run directory.", "Run bedrock test instead of playwright test.");
     const home = await mkdtemp(join(root, "case-"));
+    const previous = { BEDROCK_HOME: process.env.BEDROCK_HOME, BEDROCK_TEST_URL: process.env.BEDROCK_TEST_URL };
     let server: Awaited<ReturnType<typeof launchDev>> | undefined;
     try {
       await cp(process.env.BEDROCK_TEST_TEMPLATE!, home, { recursive: true });
@@ -45,11 +46,15 @@ export const test = base.extend<Fixtures>({
       process.env.BEDROCK_TEST_URL = server.url;
       await use({ ...server, home });
     } finally {
-      await server?.stop();
-      delete process.env.BEDROCK_TEST_URL;
-      const logs = join(home, "pebbles");
-      await cp(logs, info.outputPath("server-logs"), { recursive: true }).catch(() => {});
-      await rm(home, { recursive: true, force: true });
+      try { await server?.stop(); }
+      finally {
+        for (const [key, value] of Object.entries(previous)) {
+          if (value === undefined) delete process.env[key]; else process.env[key] = value;
+        }
+        const logs = join(home, "pebbles");
+        await cp(logs, info.outputPath("server-logs"), { recursive: true }).catch(() => {});
+        await rm(home, { recursive: true, force: true });
+      }
     }
   },
   baseURL: async ({ server }, use) => { await use(server.url); },

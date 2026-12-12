@@ -3,6 +3,8 @@ import type { Browser } from "./browser";
 
 export interface Subscription {
   lastJson?: string;
+  version?: number;
+  pending?: Promise<void>;
   errorCode?: string | undefined;
   query: string;
   args: unknown;
@@ -20,16 +22,25 @@ export function subscriptionStore(browser: Browser | undefined, pollInterval: nu
   const subscriptions = new Map<string, Subscription>();
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let ticking = false;
-  async function refresh(id: string, sub: Subscription) {
+  function refresh(id: string, sub: Subscription) {
+    const version = sub.version = (sub.version ?? 0) + 1;
+    const pending = read(id, sub, version);
+    sub.pending = pending;
+    return pending;
+  }
+  async function read(id: string, sub: Subscription, version: number): Promise<void> {
     try {
       const value = await hooks.query(sub.query, sub.args);
       if (subscriptions.get(id) !== sub || hooks.closed()) return;
+      if (sub.version !== version) return sub.pending;
+      const recovered = sub.errorCode !== undefined;
       sub.errorCode = undefined;
       const json = JSON.stringify(value);
-      if (json !== sub.lastJson) { sub.lastJson = json; delivered(id, value); }
+      if (recovered || json !== sub.lastJson) { sub.lastJson = json; delivered(id, value); }
     } catch (error) {
       const typed = asBedrockError(error);
       if (subscriptions.get(id) !== sub || hooks.closed()) return;
+      if (sub.version !== version) return sub.pending;
       if (sub.errorCode !== typed.code) { sub.errorCode = typed.code; sub.onError?.(typed); }
     }
   }
@@ -52,6 +63,14 @@ export function subscriptionStore(browser: Browser | undefined, pollInterval: nu
     hooks.data(id);
   }
   function stopPoll() { clearTimeout(pollTimer); pollTimer = undefined; }
+  function socketError(id: string, error: BedrockError) {
+    const sub = subscriptions.get(id);
+    if (!sub) return;
+    sub.version = (sub.version ?? 0) + 1;
+    delete sub.pending;
+    sub.errorCode = error.code;
+    sub.onError?.(error);
+  }
   function report(error: BedrockError) {
     for (const sub of subscriptions.values()) {
       if (sub.errorCode !== error.code) { sub.errorCode = error.code; sub.onError?.(error); }
@@ -59,8 +78,8 @@ export function subscriptionStore(browser: Browser | undefined, pollInterval: nu
   }
   function socketData(id: string, value: unknown) {
     const sub = subscriptions.get(id);
-    if (sub) { sub.lastJson = JSON.stringify(value); sub.errorCode = undefined; }
+    if (sub) { delete sub.pending; sub.version = (sub.version ?? 0) + 1; sub.lastJson = JSON.stringify(value); sub.errorCode = undefined; }
     delivered(id, value);
   }
-  return { entries: subscriptions, refresh, refreshAll, schedulePoll, poll, stopPoll, report, socketData };
+  return { entries: subscriptions, refresh, refreshAll, schedulePoll, poll, stopPoll, report, socketData, socketError };
 }

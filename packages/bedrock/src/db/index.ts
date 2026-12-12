@@ -2,12 +2,12 @@ import { pebbleTokens, migrateTokens } from "../runtime/token-schema";
 import { idempotencyMigration } from "../runtime/idempotency";
 import { files, storageMigration } from "../storage/schema";
 import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { getTableName, is, Table } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/bun-sqlite";
-import { asBedrockError } from "../error";
+import { asBedrockError, BedrockError } from "../error";
 import { writeEffects } from "./effects";
 import { TableTracker } from "./tracker";
 import { createCheckpoints } from "./checkpoints";
@@ -23,6 +23,9 @@ export function defaultDataDir(name: string) {
 export function openDatabase(dataDir: string, schema: Record<string, unknown> = {}, tokens = false) {
   let sqlite: Database | undefined;
   try {
+    if (!existsSync(join(dataDir, "db.sqlite")) && existsSync(`${resolve(dataDir)}.restore-pending`)) {
+      throw new BedrockError("RESTORE_INTERRUPTED", "Restore stopped before installing data.", `Recover the preserved directory listed in ${dataDir}.restore-pending before starting.`);
+    }
     mkdirSync(resolve(dataDir), { recursive: true });
     sqlite = new Database(join(dataDir, "db.sqlite"), { create: true, strict: true });
     // NORMAL avoids fsync on most commits (WAL reuse can still sync): WAL still survives process crashes, and power loss can drop only the latest commits.

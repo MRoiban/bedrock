@@ -114,7 +114,13 @@ export class PebbleCgroups {
 function reclaim(path: string, bytes: number) {
   return new Promise<void>((resolve, reject) => {
     const worker = new Worker(new URL("./reclaim-worker.ts", import.meta.url).href);
-    const finish = (error?: unknown) => { worker.terminate(); error ? reject(error) : resolve(); };
+    const timer = setTimeout(() => finish(new Error("Memory reclaim timed out")), 60_000);
+    timer.unref();
+    const finish = (error?: unknown) => {
+      clearTimeout(timer);
+      worker.terminate();
+      if (error) reject(error); else resolve();
+    };
     worker.onmessage = ({ data }: MessageEvent<string | null>) => finish(data);
     worker.onerror = event => { event.preventDefault(); finish(event.message); };
     worker.postMessage({ path: join(path, "memory.reclaim"), bytes });

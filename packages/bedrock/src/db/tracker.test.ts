@@ -43,3 +43,9 @@ test("Drizzle logger captures executed SQL, including awaited builders", async (
     expect(read.value).toEqual([{ id: "a" }]);
   } finally { database.close(); temp.cleanup(); }
 });
+
+test("conflict keywords can be quoted table names", async () => {
+  const tracker = new TableTracker(["ignore", "replace"]);
+  const result = await tracker.capture(() => tracker.logQuery('INSERT INTO "ignore" VALUES(1); UPDATE OR IGNORE "replace" SET id=2', []));
+  expect([...result.writes]).toEqual(["ignore", "replace"]);
+});

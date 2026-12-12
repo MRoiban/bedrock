@@ -7,6 +7,7 @@ import { BedrockError, asBedrockError } from "../error";
 export interface BackupTarget {
   put(key: string, bytes: Uint8Array | Bun.BunFile): Promise<void>;
   get(key: string): Promise<Uint8Array>;
+  stream?(key: string): AsyncIterable<Uint8Array> | undefined;
   exists(key: string): Promise<boolean>;
   list(prefix: string): Promise<string[]>;
   delete(key: string): Promise<void>;
@@ -28,6 +29,7 @@ export function fsTarget(directory: string): BackupTarget {
       finally { await rm(temporary, { force: true }); }
     },
     async get(key) { try { return new Uint8Array(await Bun.file(path(key)).arrayBuffer()); } catch (error) { throw asBedrockError(error, "BACKUP_READ_FAILED", "Check the backup directory and object key."); } },
+    stream: key => Bun.file(path(key)).stream(),
     exists: key => Bun.file(path(key)).exists(),
     async delete(key) { await rm(path(key), { force: true }); },
     async list(prefix) {
@@ -76,6 +78,7 @@ export function r2Target(config: R2Credentials, suppliedClient?: S3Operations): 
       }
     },
     async get(key) { return new Uint8Array(await client.file(key).arrayBuffer()); },
+    stream: key => client.file(key).stream?.(),
     exists: key => client.exists(key),
     async delete(key) { await client.delete(key); },
     async list(prefix) {

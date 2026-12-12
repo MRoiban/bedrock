@@ -17,10 +17,10 @@ export function createServices(definitions: Record<string, ServiceDefinition>) {
     } });
   }
   exclusiveNames.forEach(unavailable);
-  async function unwind(names: string[]) {
+  async function unwind(names: string[], deadline = Date.now() + stopTimeout) {
     // A shared deadline keeps N stuck services from extending the drain window N times.
-    const deadline = Date.now() + stopTimeout;
     for (const name of names.reverse()) {
+      if (!started.includes(name)) continue;
       started.splice(started.indexOf(name), 1);
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -38,8 +38,9 @@ export function createServices(definitions: Record<string, ServiceDefinition>) {
     controller.abort();
     stopWork = (async () => {
       // A start already in progress may still acquire a resource after cancellation.
-      await exclusiveWork?.catch(() => {});
-      await unwind([...started]);
+      const deadline = Date.now() + stopTimeout;
+      if (exclusiveWork) await Promise.race([exclusiveWork.catch(() => {}), Bun.sleep(stopTimeout)]);
+      await unwind([...started], deadline);
     })();
     return stopWork;
   }
@@ -48,6 +49,10 @@ export function createServices(definitions: Record<string, ServiceDefinition>) {
       if (controller.signal.aborted) throw new BedrockError("SERVICE_NOT_STARTED", `Service ${name} cannot start during shutdown.`, "Restart the pebble before starting services.");
       try {
         const value = await definitions[name]!.start({ ...ctx, signal: controller.signal });
+        if (controller.signal.aborted) {
+          await definitions[name]!.stop?.(value);
+          return;
+        }
         Object.defineProperty(values, name, { configurable: true, enumerable: true, writable: true, value });
         started.push(name);
       } catch (error) {

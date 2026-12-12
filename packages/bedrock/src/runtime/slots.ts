@@ -13,7 +13,7 @@ export interface SlotOptions {
 
 export interface SlotInfo { kind: string; name: string }
 
-interface SlotState { strict: boolean; open: boolean; commitMs: number }
+interface SlotState { owner: object; strict: boolean; open: boolean; commitMs: number }
 
 // Shared through a global symbol so duplicate copies of this module (linked
 // pebbles can load their own bedrock) still wrap fetch once and agree on slots.
@@ -69,8 +69,13 @@ export function slotInfo(kind: "query" | "mutation", name: string, internal: boo
   return { kind: name, name: label ?? name };
 }
 
-export async function runSlot<T>(options: SlotOptions, info: SlotInfo, run: () => Promise<T>): Promise<T> {
-  const state: SlotState = { strict: options.strict, open: true, commitMs: 0 };
+export function nestedSlot(owner: object) {
+  const active = shared.slots.getStore();
+  return active?.open && active.owner === owner;
+}
+
+export async function runSlot<T>(options: SlotOptions, info: SlotInfo, run: () => Promise<T>, owner: object = options): Promise<T> {
+  const state: SlotState = { owner, strict: options.strict, open: true, commitMs: 0 };
   const started = performance.now();
   try { return await shared.slots.run(state, run); }
   finally {
