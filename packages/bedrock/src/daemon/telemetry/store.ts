@@ -1,21 +1,36 @@
+import { findRollup, updateRollup } from "./rollup";
 import { setupCustom, declareCustom, writeCustom, queryCustom, customDefinitions } from "./custom-store";
 import { Database } from "bun:sqlite";
-import { chmodSync } from "node:fs";
+import { chmodSync, statSync } from "node:fs";
 import { BedrockError } from "../../error";
-import { bounds, budgets, mergeRed, quantile, type Query, type Record } from "./model";
+import { history } from "./status";
+import { bounds, budgets, mergeRed, percentiles, type Query, type Record } from "./model";
 
 import { packRed, unpackRed, packResource, unpackResource, packLog, unpackLog } from "./encoding";
 
 const day = 86400_000;
-const category = (kind: Record["kind"]) => kind === "resources" ? "metrics" : kind;
-// Charge compact payloads plus row/index allowance; logs also reserve FTS space. The physical cap is independent.
-const charge = (record: Record) => record.kind === "logs" ? Buffer.byteLength(record.text) * 2 + 256 : record.kind === "metrics" ? Buffer.byteLength(packRed(record.value)) + 64 : record.kind === "resources" ? Buffer.byteLength(packResource(record.value)) + 64 : Buffer.byteLength(JSON.stringify(record)) * 2 + 256;
+const retention: [string, number, number][] = [
+  ["metrics", 1, 300000], ["resources", 0, day], ["logs", 0, 7 * day], ["events", 0, 90 * day], ["lifecycle", 0, 90 * day],
+  ...["metrics", "resources", "custom"].flatMap<[string, number, number]>(kind => [[kind, 60, 7 * day], [kind, 3600, 90 * day], [kind, 86400, 365 * day]]),
+];
+
+// Pack each incoming value once. A fresh counter is also the starting value in all four tiers.
+function prepare(record: Record) {
+  const value = record.kind === "metrics" ? packRed(record.value, true) : record.kind === "resources" ? packResource(record.value)
+    : record.kind === "logs" ? packLog(record) : JSON.stringify(record);
+  const bytes = record.kind === "logs" ? Buffer.byteLength(record.text) * 2 + 256
+    : record.kind === "metrics" || record.kind === "resources" ? Buffer.byteLength(value) + 64
+    : Buffer.byteLength(value) * 2 + 256;
+  return { record, value, bytes };
+}
+
 export class TelemetryStore {
   readonly db: Database;
-  constructor(path: string, readonly limits = budgets) {
+  private readonly walLimit: number;
+  constructor(private readonly path: string, readonly limits = budgets) {
     this.db = new Database(path, { create: true });
     chmodSync(path, 0o600);
-    this.db.exec(`PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+    this.db.exec(`PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0;
       PRAGMA busy_timeout=0; PRAGMA cache_size=-8192; PRAGMA cache_spill=OFF; PRAGMA journal_size_limit=0;
       CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, pebble TEXT NOT NULL, time INTEGER NOT NULL, step INTEGER NOT NULL DEFAULT 0, traffic TEXT NOT NULL DEFAULT '', value TEXT NOT NULL, text TEXT NOT NULL DEFAULT '', bytes INTEGER NOT NULL);
       DROP INDEX IF EXISTS records_budget;
@@ -40,7 +55,9 @@ export class TelemetryStore {
       CREATE TABLE IF NOT EXISTS drop_snapshots(boot TEXT NOT NULL,pebble TEXT NOT NULL,time INTEGER NOT NULL,value TEXT NOT NULL,PRIMARY KEY(boot,pebble));
       CREATE TABLE IF NOT EXISTS windows(id INTEGER PRIMARY KEY,start INTEGER NOT NULL,end INTEGER NOT NULL);`);
     const page = this.db.query<{ page_size: number }, []>("PRAGMA page_size").get()!.page_size;
-    // With no spills, a transaction writes each dirty page once. DB + a full-page WAL stays below 512 MiB.
+    // With spills off, even a full rewrite of 248 MiB plus frame headers and a 2 MiB tail
+    // fits under 512 MiB. Keep truncate-before-write on unusual smaller-page stores.
+    this.walLimit = page >= 4096 ? 2 * 1024 ** 2 : 0;
     this.db.exec(`PRAGMA max_page_count=${Math.floor(248 * 1024 ** 2 / page)}`);
     setupCustom(this.db);
     this.compactLegacy();
@@ -115,7 +132,7 @@ export class TelemetryStore {
     return kinds.flatMap(kind => this.db.query<{ id: number; time: number; bytes: number; pebble: string }, [string, number, number]>("SELECT id,time,bytes,pebble FROM records WHERE kind=? AND step=? ORDER BY time,id LIMIT ?").all(kind, step, limit))
       .sort((a, b) => a.time - b.time || a.id - b.id).slice(0, limit);
   }
-  private physicalRoom(bytes: number) {
+  private physicalRoom(bytes: number, expireAt?: number) {
     const available = () => {
       const pages = this.db.query<{ page_count: number }, []>("PRAGMA page_count").get()!.page_count;
       const free = this.db.query<{ freelist_count: number }, []>("PRAGMA freelist_count").get()!.freelist_count;
@@ -124,6 +141,11 @@ export class TelemetryStore {
       return (limit - pages + free) * size;
     };
     if (available() >= bytes) return true;
+    if (expireAt !== undefined) {
+      this.db.transaction(() => this.expire(expireAt))();
+      this.checkpoint();
+      if (available() >= bytes) return true;
+    }
     this.db.transaction(() => {
       const rows = [];
       // Keep the status tier until every longer-lived tier has been reclaimed.
@@ -139,17 +161,22 @@ export class TelemetryStore {
     this.checkpoint();
     return available() >= bytes;
   }
+  private prepareWal() {
+    // Committed frames remain readable after a crash. Coalesce hot-page rewrites at checkpoint.
+    const size = statSync(`${this.path}-wal`, { throwIfNoEntry: false })?.size ?? 0;
+    if (size >= 64 * 1024 ** 2) throw new BedrockError("TELEMETRY_UNAVAILABLE", "Telemetry WAL budget reached.", "Close external readers and retry.");
+    if (size >= this.walLimit) this.checkpoint();
+  }
   private checkpoint() {
     const checkpoint = this.db.query<{ busy: number }, []>("PRAGMA wal_checkpoint(TRUNCATE)").get();
     if (checkpoint?.busy) throw new BedrockError("TELEMETRY_UNAVAILABLE", "Telemetry WAL is pinned by an external reader.", "Close external observability.sqlite readers; ingestion retries automatically.");
   }
   private window = 0;
   private lastWrite = 0;
-  snapshots(boot: string, drops: { [pebble: string]: object }) {
-    this.db.transaction(() => {
-      for (const [pebble, value] of Object.entries(drops)) this.db.query("INSERT INTO drop_snapshots VALUES(?,?,?,?) ON CONFLICT(boot,pebble) DO UPDATE SET time=excluded.time,value=excluded.value").run(boot, pebble, Date.now(), JSON.stringify(value));
-      this.db.exec("DELETE FROM drop_snapshots WHERE rowid IN (SELECT rowid FROM drop_snapshots ORDER BY time DESC LIMIT -1 OFFSET 4096)");
-    })();
+  private snapshots(boot: string, drops: { [pebble: string]: object }) {
+    if (!Object.keys(drops).length) return;
+    for (const [pebble, value] of Object.entries(drops)) this.db.query("INSERT INTO drop_snapshots VALUES(?,?,?,?) ON CONFLICT(boot,pebble) DO UPDATE SET time=excluded.time,value=excluded.value").run(boot, pebble, Date.now(), JSON.stringify(value));
+    this.db.exec("DELETE FROM drop_snapshots WHERE rowid IN (SELECT rowid FROM drop_snapshots ORDER BY time DESC LIMIT -1 OFFSET 4096)");
   }
   historicalDrops(pebble: string, boot: string) {
     const total: { [reason: string]: number } = {};
@@ -157,40 +184,41 @@ export class TelemetryStore {
     return total;
   }
   private expired = 0;
-  write(records: Record[], now = Date.now()) {
-    this.checkpoint();
+  write(records: Record[], now = Date.now(), snapshot?: { boot: string; drops: { [pebble: string]: object } }) {
+    this.prepareWal();
     this.compactLegacy();
     this.expired = 0;
-    this.db.transaction(() => this.expire(now))();
-    if (this.expired) this.checkpoint();
-    if (!this.physicalRoom(records.reduce((bytes, record) => bytes + charge(record), 0) + 8 * 1024 ** 2)) return records.map(record => ({ pebble: record.pebble, kind: "physical_budget" }));
+    const items = records.map(prepare);
+    if (!this.physicalRoom(items.reduce((bytes, item) => bytes + item.bytes, 0) + 8 * 1024 ** 2, now)) return records.map(record => ({ pebble: record.pebble, kind: "physical_budget" }));
     this.deletions = 0;
     const dropped: { pebble: string; kind: string }[] = [];
-    this.db.transaction(() => {
-      for (const record of records) {
+    const window = this.db.transaction(() => {
+      this.expire(now);
+      for (const item of items) {
+        const { record, bytes } = item;
         if (record.kind === "custom") {
           const count = writeCustom(this.db, record, (bytes, keep) => this.customRoom(record.pebble, bytes, keep), now);
           for (let i = 0; i < count; i++) dropped.push({ pebble: record.pebble, kind: "custom_budget" });
         } else if (record.kind === "metrics") {
-          if (packRed({ ...record.value, gauge_at: 0 }) === "[]") continue;
+          if (item.value === "[]") continue;
           for (const step of [1, 60, 3600, 86400]) {
             const time = Math.floor(record.time / (step * 1000)) * step * 1000;
-            const previous = this.db.query<{ id: number; value: string; bytes: number }, [string, number, number, string]>("SELECT id,value,bytes FROM records WHERE kind='metrics' AND pebble=? AND time=? AND step=? AND traffic=?").get(record.pebble, time, step, record.traffic);
+            const previous = findRollup(this.db, "metrics", record.pebble, time, step, record.traffic);
             if (previous) {
               const value = packRed(mergeRed(unpackRed(previous.value), record.value));
               const bytes = Buffer.byteLength(value) + 64;
-              if (this.room("metrics", bytes - previous.bytes, step, previous.id)) this.db.query("UPDATE records SET value=?,bytes=? WHERE id=?").run(value, bytes, previous.id);
+              if (this.room("metrics", bytes - previous.bytes, step, previous.id)) updateRollup(this.db, previous, value, bytes);
               else dropped.push({ pebble: record.pebble, kind: "budget" });
-            } else if (this.room("metrics", charge(record), step)) this.insert(record, time, step, record.traffic);
+            } else if (this.room("metrics", bytes, step)) this.insert(item, time, step, record.traffic);
             else dropped.push({ pebble: record.pebble, kind: "budget" });
           }
         } else if (record.kind === "resources") {
           if (record.value.source !== "cgroup") continue;
-          if (this.room("metrics", charge(record))) this.insert(record, record.time);
+          if (this.room("metrics", bytes)) this.insert(item, record.time);
           else dropped.push({ pebble: record.pebble, kind: "budget" });
           for (const step of [60, 3600, 86400]) {
             const time = Math.floor(record.time / (step * 1000)) * step * 1000;
-            const previous = this.db.query<{ id: number; value: string; bytes: number }, [string, number, number]>("SELECT id,value,bytes FROM records WHERE kind='resources' AND pebble=? AND time=? AND step=?").get(record.pebble, time, step);
+            const previous = findRollup(this.db, "resources", record.pebble, time, step);
             const old = previous ? unpackResource(previous.value) : null;
             const value = { ...record.value, covered_ms: (old?.covered_ms ?? 0) + record.value.interval_ms,
               cpu_us: record.value.cpu_us === null && old?.cpu_us == null ? null : (old?.cpu_us ?? 0) + (record.value.cpu_us ?? 0),
@@ -201,48 +229,62 @@ export class TelemetryStore {
             const json = packResource(value);
             const bytes = Buffer.byteLength(json) + 64;
             if (previous) {
-              if (this.room("metrics", bytes - previous.bytes, step, previous.id)) this.db.query("UPDATE records SET value=?,bytes=? WHERE id=?").run(json, bytes, previous.id);
+              if (this.room("metrics", bytes - previous.bytes, step, previous.id)) updateRollup(this.db, previous, json, bytes);
               else dropped.push({ pebble: record.pebble, kind: "budget" });
             }
             else if (this.room("metrics", bytes, step)) this.db.query("INSERT INTO records(kind,pebble,time,step,value,bytes) VALUES('resources',?,?,?,?,?)").run(record.pebble, time, step, json, bytes);
             else dropped.push({ pebble: record.pebble, kind: "budget" });
           }
-        } else if (this.room(category(record.kind), charge(record))) this.insert(record, record.time);
+        } else if (this.room(record.kind, bytes)) this.insert(item, record.time);
         else dropped.push({ pebble: record.pebble, kind: "budget" });
       }
-      if (now - this.lastWrite > 2500 || !this.window) {
-        this.window = Number(this.db.query("INSERT INTO windows(start,end) VALUES(?,?)").run(now, now).lastInsertRowid);
-      } else this.db.query("UPDATE windows SET end=? WHERE id=?").run(now, this.window);
-      this.lastWrite = now;
-      this.expire(now);
-      this.db.exec("DELETE FROM windows WHERE id IN (SELECT id FROM windows ORDER BY id DESC LIMIT -1 OFFSET 4096)");
-
+      let window = this.window;
+      if (now - this.lastWrite > 2500 || !window) {
+        window = Number(this.db.query("INSERT INTO windows(start,end) VALUES(?,?)").run(now, now).lastInsertRowid);
+        this.db.exec("DELETE FROM windows WHERE id IN (SELECT id FROM windows ORDER BY id DESC LIMIT -1 OFFSET 4096)");
+      } else this.db.query("UPDATE windows SET end=? WHERE id=?").run(now, window);
+      // Only a late sample can already be older than the shortest retention tier.
+      if (records.some(record => Math.floor(record.time / 1000) * 1000 < now - 300000)) this.expire(now);
+      if (snapshot) this.snapshots(snapshot.boot, snapshot.drops);
+      this.db.exec("PRAGMA incremental_vacuum(64)");
+      return window;
     })();
-    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum(64)");
+    this.window = window;
+    this.lastWrite = now;
     return dropped;
   }
   private expire(now: number) {
     let remaining = 1000 - this.expired;
-    for (const [kind, step, age] of [["metrics", 1, 300000], ["resources", 0, day], ["logs", 0, 7 * day], ["events", 0, 90 * day], ["lifecycle", 0, 90 * day],
-      ...["metrics", "resources", "custom"].flatMap(kind => [[kind, 60, 7 * day], [kind, 3600, 90 * day], [kind, 86400, 365 * day]])] as [string, number, number][]) {
+    // Select the oldest rows first, then free adjacent rowids together. Deleting in timestamp
+    // order fragments pages. Large deletes spill SQLite's statement journal into temporary files.
+    const expired = this.db.query<{ id: number }, [string, number, number, number]>(`SELECT id FROM (
+      SELECT id FROM records WHERE kind=? AND step=? AND time<? ORDER BY time,id LIMIT ?
+    ) ORDER BY id`);
+    const remove = this.db.query("DELETE FROM records WHERE id IN (?,?,?,?)");
+    for (const [kind, step, age] of retention) {
       if (!remaining) break;
-      remaining -= this.db.query("DELETE FROM records WHERE id IN (SELECT id FROM records WHERE kind=? AND step=? AND time<? LIMIT ?)").run(kind, step, now - age, remaining).changes;
+      const rows = expired.all(kind, step, now - age, remaining);
+      for (let i = 0; i < rows.length; i += 4) {
+        remaining -= remove.run(rows[i]!.id, rows[i + 1]?.id ?? null, rows[i + 2]?.id ?? null, rows[i + 3]?.id ?? null).changes;
+      }
     }
     this.expired = 1000 - remaining;
     this.db.query("DELETE FROM custom_definitions WHERE last_seen<? AND NOT EXISTS (SELECT 1 FROM records WHERE kind='custom' AND pebble=custom_definitions.pebble AND json_extract(traffic,'$[0]')=metric AND json_extract(traffic,'$[1]')=version)").run(now - 365 * day);
   }
 
-  private insert(record: Record, time: number, step = 0, traffic = "") {
+  private insert({ record, value, bytes }: ReturnType<typeof prepare>, time: number, step = 0, traffic = "") {
     this.db.query("INSERT INTO records(kind,pebble,time,step,traffic,value,text,bytes) VALUES(?,?,?,?,?,?,?,?)")
-      .run(record.kind, record.pebble, time, step, traffic, record.kind === "metrics" ? packRed(record.value) : record.kind === "resources" ? packResource(record.value) : record.kind === "logs" ? packLog(record) : JSON.stringify(record), record.kind === "logs" ? record.text : "", charge(record));
+      .run(record.kind, record.pebble, time, step, traffic, value, record.kind === "logs" ? record.text : "", bytes);
   }
   query(query: Query) {
     if (query.kind === "custom") return queryCustom(this.db, query, customDefinitions(this.db, query.pebble, query.definitions));
     const params: (string | number)[] = [query.kind, query.pebble, query.from, query.to];
     let filter = "kind=? AND pebble=? AND time>=? AND time<=?";
-    if (query.kind === "metrics" || query.kind === "resources") { filter += " AND step=?"; params.push(query.step); }
+    const rollup = (query.kind === "metrics" || query.kind === "resources") && query.step > 0;
+    const table = rollup ? "records INDEXED BY rollup" : "records";
+    if (rollup) { filter += " AND step>0 AND step=?"; params.push(query.step); }
     else filter += " AND step=0";
-    const coverage = this.db.query(`SELECT min(time) AS from_ms,max(time) AS to_ms FROM records WHERE ${filter}`).get(...params);
+    const coverage = this.db.query(`SELECT min(time) AS from_ms,max(time) AS to_ms FROM ${table} WHERE ${filter}`).get(...params);
     if (query.kind === "logs" && query.watermark) {
       filter += " AND (json_extract(value,'$[2]') IS NOT ? OR json_extract(value,'$[3]')<=?)";
       params.push(query.watermark.boot, query.watermark.sequence);
@@ -250,16 +292,15 @@ export class TelemetryStore {
     if (query.search) { filter += " AND id IN (SELECT rowid FROM logs_fts WHERE logs_fts MATCH ?)"; params.push(query.search); }
     if (query.cursor !== undefined) { filter += " AND id<?"; params.push(query.cursor); }
     let rows: { id: number; time: number; traffic: string; value: string; text: string; pebble: string }[];
-    try { rows = this.db.query<{ id: number; time: number; traffic: string; value: string; text: string; pebble: string }, (string | number)[]>(`SELECT id,time,traffic,value,text,pebble FROM records WHERE ${filter} ORDER BY id DESC LIMIT ?`).all(...params, query.limit + 1); }
+    try { rows = this.db.query<{ id: number; time: number; traffic: string; value: string; text: string; pebble: string }, (string | number)[]>(`SELECT id,time,traffic,value,text,pebble FROM ${table} WHERE ${filter} ORDER BY id DESC LIMIT ?`).all(...params, query.limit + 1); }
     catch (error) { if (!String(error).match(/fts5|syntax|unterminated|no such column/i)) throw error; throw new BedrockError("INVALID_ARGS", "Invalid telemetry search.", "Use an FTS5 query, for example timeout or \"connection reset\"."); }
     const more = rows.length > query.limit; rows = rows.slice(0, query.limit);
     return { rows: rows.map(row => {
       const value = query.kind === "metrics" ? unpackRed(row.value) : query.kind === "resources" ? { kind: "resources", pebble: row.pebble, time: row.time, value: unpackResource(row.value) } : query.kind === "logs" ? { ...unpackLog(row.value), kind: "logs", pebble: row.pebble, time: row.time, text: row.text } : JSON.parse(row.value);
-      return query.kind === "metrics" ? { id: row.id, time: row.time, traffic: row.traffic, ...value, p95: { headers_success: quantile(value.headers_success), headers_failure: quantile(value.headers_failure), lifetime_success: quantile(value.lifetime_success), lifetime_failure: quantile(value.lifetime_failure) } } : { id: row.id, ...value };
+      return query.kind === "metrics" ? { id: row.id, time: row.time, traffic: row.traffic, ...value, p95: percentiles(value) } : { id: row.id, ...value };
     }), range: { from_ms: query.from, to_ms: query.to }, cursor: more ? Buffer.from(`v1:${rows.at(-1)!.id}`).toString("base64url") : null, coverage, resolution_s: query.kind === "metrics" || query.kind === "resources" ? query.step : null,
-      writer_coverage: this.db.query("SELECT start AS from_ms,end AS to_ms FROM windows WHERE end>=? AND start<=? ORDER BY id DESC LIMIT 128").all(query.from, query.to),
+      ...history(this.db, query.pebble, query.from, query.to),
       coverage_note: "Record bounds and writer intervals; sparse data, restart and drop gaps are not zero traffic. Writer intervals may be truncated to the latest 128.",
-      retained_losses: Object.fromEntries(this.db.query<{ reason: string; count: number }, [string]>("SELECT reason,count FROM losses WHERE pebble=?").all(query.pebble).map(row => [row.reason, row.count])),
       histogram: query.kind === "metrics" ? { version: 1, unit: "s", upper_bounds: [...bounds, null], buckets: "noncumulative" } : undefined };
   }
   purge(pebble: string, before: number) {

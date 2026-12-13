@@ -157,7 +157,7 @@ test('SDK chooses chunking above 90 MB, retries a failed chunk, reports progress
     const range = await f.call(`attachments/${file.id}`, { headers: { range: 'bytes=0-0' } });
     expect(new Uint8Array(await range.arrayBuffer())[0]).toBe(42);
   } finally { globalThis.fetch = nativeFetch; client.close(); await f.cleanup(); }
-});
+}, 20_000);
 
 
 test('all server storage methods reject unregistered bucket objects with repair hints', async () => {

@@ -1,10 +1,11 @@
-export {};
+import { join } from "node:path";
 // A stand-in for `codex app-server`: enough of the protocol to exercise the adapter. The prompt picks the behaviour.
 const send = (message: object) => process.stdout.write(JSON.stringify(message) + "\n");
 const hanging = new Map<string, string>();
 let threads = 0;
 const ephemeral = new Map<string, boolean>();
 const deleted: string[] = [];
+const web = process.argv.includes("--web");
 for await (const line of console) {
   if (!line.trim()) continue;
   const { id, method, params } = JSON.parse(line);
@@ -12,17 +13,26 @@ for await (const line of console) {
   else if (method === "config/read") send({ id, result: { config: { mcp_servers: { personal: {} } } } });
   else if (method === "account/read") send({ id, result: { account: process.env.FAKE_SIGNED_OUT ? null : { type: "chatgpt", email: "owner@example.test" } } });
   else if (method === "model/list") send({ id, result: { nextCursor: null, data: [
-    { model: process.env.FAKE_WEB ? "chatgpt-web/sol" : "gpt-test", displayName: "Test", hidden: false, isDefault: true, inputModalities: ["text", "image"], supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }], defaultReasoningEffort: "low" },
+    { model: web ? "chatgpt-web/sol" : "gpt-test", displayName: "Test", hidden: false, isDefault: true, inputModalities: ["text", "image"], supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }], defaultReasoningEffort: "low" },
     { model: "hidden", displayName: "Hidden", hidden: true, inputModalities: ["text"], supportedReasoningEfforts: [], defaultReasoningEffort: "low" },
   ] } });
   else if (method === "account/rateLimits/read") send({ id, result: { rateLimits: { primary: { usedPercent: 12 } } } });
-  else if (method === "thread/start") { const threadId = `t${++threads}`; send({ id, result: { thread: { id: threadId }, model: params.model ?? "fake-model", echo: params } }); ephemeral.set(threadId, params.ephemeral); }
+  else if (method === "thread/start") {
+    const threadId = `t${++threads}`;
+    ephemeral.set(threadId, params.ephemeral);
+    const reply = () => send({ id, result: { thread: { id: threadId }, model: params.model ?? "fake-model" } });
+    if (params.model === "delayed") {
+      await Bun.write(join(process.env.CODEX_HOME!, "starting"), "yes");
+      setTimeout(reply, 150);
+    } else reply();
+  }
   else if (method === "thread/delete") { deleted.push(params.threadId); send({ id, result: {} }); }
   else if (method === "turn/interrupt") {
     send({ id, result: {} });
     if (hanging.delete(params.threadId)) send({ method: "turn/completed", params: { threadId: params.threadId, turn: { id: params.turnId, status: "interrupted", error: null } } });
   } else if (method === "turn/start") {
     const { threadId } = params; const turnId = `turn-${threadId}`; const text: string = params.input[0].text;
+    if (text === "CANCELLED") await Bun.write(join(process.env.CODEX_HOME!, "sent"), "yes");
     send({ id, result: { turn: { id: turnId } } });
     const complete = (status = "completed", error: unknown = null) => send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status, error } } });
     if (text.includes("DIE")) process.exit(1);
@@ -55,12 +65,12 @@ for await (const line of console) {
       complete();
     }
     else if (text.includes("WHERE")) {
-      send({ method: "item/completed", params: { threadId, item: { type: "agentMessage", text: `${process.env.FAKE_WEB ? "web" : "main"}:ephemeral=${ephemeral.get(threadId)}:deleted=${deleted.length}` } } });
+      send({ method: "item/completed", params: { threadId, item: { type: "agentMessage", text: `${web ? "web" : "main"}:ephemeral=${ephemeral.get(threadId)}:deleted=${deleted.length}` } } });
       complete();
     }
     else if (text.includes("LIMIT")) complete("failed", { message: "limit", codexErrorInfo: "usageLimitExceeded" });
     else {
-      const answer = params.outputSchema ? '{"word":"ok"}' : `echo:${text}`;
+      const answer = text === "PID" ? String(process.pid) : params.outputSchema ? '{"word":"ok"}' : `echo:${text}`;
       for (const part of [answer.slice(0, 3), answer.slice(3)]) send({ method: "item/agentMessage/delta", params: { threadId, turnId, delta: part } });
       send({ method: "item/completed", params: { threadId, item: { type: "agentMessage", text: answer } } });
       complete();

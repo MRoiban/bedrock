@@ -67,7 +67,7 @@ export class TunnelSupervisor {
       const timer = setTimeout(() => { if (child.exitCode === null) child.kill("SIGKILL"); }, 3000);
       try { await child.exited; } finally { clearTimeout(timer); }
     }
-    await Promise.allSettled(this.readers);
+    if (this.readers.size) await Promise.race([Promise.allSettled(this.readers), Bun.sleep(1000)]);
     this.logs.close();
   }
 }

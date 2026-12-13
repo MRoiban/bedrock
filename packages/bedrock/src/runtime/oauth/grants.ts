@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import type { PebbleConfig, User } from "../../config";
 import { oauthScopes } from "../../config/token-permissions";
 import { checkAccess } from "../access";
@@ -42,6 +42,8 @@ export function grantScope(pebble: PebbleConfig, requested: string | null): stri
 export const scopePermissions = (scope: string) => scope ? scope.split(" ").map(name => `profile:${name}`) : ["*"];
 
 export function registerClient(sqlite: Database, registration: Registration, now = Date.now()): { id: string; secret: string | null } | OAuthError {
+  const expired = sqlite.query<{ id: string }, [number]>("SELECT id FROM _bedrock_oauth_grants WHERE refresh_expires_at<=? LIMIT 100").all(now);
+  for (const grant of expired) revokeGrant(sqlite, grant.id, now);
   // Registration is anonymous: forget apps that never completed a sign-in or have had no grant for a refresh lifetime.
   sqlite.query("DELETE FROM _bedrock_oauth_clients WHERE used_at IS NULL AND created_at < ?").run(now - DAY);
   sqlite.query("DELETE FROM _bedrock_oauth_clients WHERE used_at < ? AND id NOT IN (SELECT client_id FROM _bedrock_oauth_grants)").run(now - REFRESH_TTL);
@@ -127,14 +129,27 @@ export function refreshGrant(sqlite: Database, pebble: PebbleConfig, client: Cli
   const grantId = REFRESH.exec(refreshToken)?.[1];
   const grant = grantId ? sqlite.query<GrantRow, [string]>("SELECT * FROM _bedrock_oauth_grants WHERE id = ?").get(grantId) : null;
   if (!grant || grant.client_id !== client.id) return invalid;
-  if (!sameHash(sha256(refreshToken), grant.refresh_hash)) { revokeGrant(sqlite, grant.id, now); return invalid; }
+  const hash = sha256(refreshToken);
+  const retry = !sameHash(hash, grant.refresh_hash);
+  const previous = retry ? sqlite.query<{ salt: string }, [string, string, number]>(
+    "SELECT salt FROM _bedrock_oauth_retry WHERE grant_id=? AND previous_hash=? AND until>?"
+  ).get(grant.id, hash, now) : null;
+  if (retry && !previous) { revokeGrant(sqlite, grant.id, now); return invalid; }
   if (resource !== null && resource !== grant.resource) return oauthError("invalid_target", "resource differs from the original authorization.");
   const token = sqlite.query<{ user_json: string; revoked_at: number | null }, [string]>("SELECT user_json, revoked_at FROM _bedrock_tokens WHERE id = ?").get(grant.token_id);
   if (!token || token.revoked_at !== null || grant.refresh_expires_at <= now) { revokeGrant(sqlite, grant.id, now); return invalid; }
   // The account may have lost access since it consented; stop minting tokens for it.
   try { checkAccess(pebble, JSON.parse(token.user_json)); }
   catch { revokeGrant(sqlite, grant.id, now); return oauthError("invalid_grant", "This account no longer has access to the pebble."); }
-  const access = `brk_${random()}`, refresh = `brkr_${grant.id}_${random()}`;
+  // Reconstruct only the immediately preceding rotation across restarts without persisting bearer values.
+  const salt = previous?.salt ?? random();
+  const derive = (kind: string) => createHmac("sha256", refreshToken).update(`bedrock/${kind}/${salt}`).digest("base64url");
+  const access = `brk_${derive("access")}`, refresh = `brkr_${grant.id}_${derive("refresh")}`;
+  if (previous) {
+    if (!sameHash(sha256(refresh), grant.refresh_hash)) { revokeGrant(sqlite, grant.id, now); return invalid; }
+    return tokenSet(access, refresh, grant.scope);
+  }
+  sqlite.query("INSERT OR REPLACE INTO _bedrock_oauth_retry VALUES (?, ?, ?, ?)").run(grant.id, hash, salt, now + 30_000);
   sqlite.query("UPDATE _bedrock_tokens SET hash = ?, expires_at = ? WHERE id = ?").run(sha256(access), now + ACCESS_TTL, grant.token_id);
   sqlite.query("UPDATE _bedrock_oauth_grants SET refresh_hash = ?, refresh_expires_at = ? WHERE id = ?").run(sha256(refresh), now + REFRESH_TTL, grant.id);
   return tokenSet(access, refresh, grant.scope);
@@ -150,9 +165,9 @@ export function revokeToken(sqlite: Database, client: Client, token: string, now
 
 export interface GrantInfo { id: string; client: string; redirect: string; scope: string; createdAt: number; lastUsedAt: number | null }
 export function listGrants(sqlite: Database, userId: string): GrantInfo[] {
-  return sqlite.query<{ id: string; client: string; redirect_uri: string; scope: string; created_at: number; last_used_at: number | null }, [string]>(`SELECT g.id, c.name AS client, g.redirect_uri, g.scope, g.created_at, t.last_used_at
+  return sqlite.query<{ id: string; client: string; redirect_uri: string; scope: string; created_at: number; last_used_at: number | null }, [string, number]>(`SELECT g.id, c.name AS client, g.redirect_uri, g.scope, g.created_at, t.last_used_at
     FROM _bedrock_oauth_grants g JOIN _bedrock_oauth_clients c ON c.id = g.client_id JOIN _bedrock_tokens t ON t.id = g.token_id
-    WHERE g.user_id = ? AND t.revoked_at IS NULL ORDER BY g.created_at DESC, g.id`).all(userId)
+    WHERE g.user_id = ? AND g.refresh_expires_at > ? AND t.revoked_at IS NULL ORDER BY g.created_at DESC, g.id`).all(userId, Date.now())
     .map(row => ({ id: row.id, client: row.client, redirect: row.redirect_uri, scope: row.scope, createdAt: row.created_at, lastUsedAt: row.last_used_at }));
 }
 

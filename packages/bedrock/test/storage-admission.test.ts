@@ -149,3 +149,32 @@ test('different uploads can stream concurrently while one chunk is stalled', asy
     stream.release(); expect((await pending).status).toBe(204);
   } finally { stream.release(); await f.cleanup(); }
 });
+
+test("failed server puts prevent commit even if the caller catches the hook error", async () => {
+  const f = await fixture({ maxSize: 100, access: "public", onStored() { throw new Error("hook failed"); } });
+  try {
+    await expect(f.execute.job(async ctx => {
+      await ctx.storage.put(f.assets, new Blob(["hello"]), { name: "test" }).catch(() => {});
+    })).rejects.toThrow("hook failed");
+    expect(f.db.select().from(files).all()).toEqual([]);
+    expect(await readdir(join(f.temp.dir, "files", "assets"))).toEqual([]);
+  } finally { await f.cleanup(); }
+});
+
+test("completion failure retains chunks and repeated success replays a single receipt", async () => {
+  let hooks = 0;
+  const f = await fixture({ maxSize: 100, access: "public", onStored() { if (!hooks++) throw new Error("temporary"); } });
+  try {
+    const start = await (await f.call("/uploads", { method: "POST", body: JSON.stringify({ name: "resume", size: 5 }) })).json();
+    const path = "/uploads/" + start.uploadId;
+    await f.call(path + "/0", { method: "PUT", body: "hello" });
+    const complete = () => f.call(path + "/complete", { method: "POST" });
+    expect((await complete()).status).toBe(500);
+    expect((await (await f.call(path)).json()).received).toEqual([0]);
+    const file = await (await complete()).json();
+    expect(file.size).toBe(5);
+    expect(await (await complete()).json()).toEqual(file);
+    expect(hooks).toBe(2);
+    expect(f.db.select().from(files).all()).toHaveLength(1);
+  } finally { await f.cleanup(); }
+});

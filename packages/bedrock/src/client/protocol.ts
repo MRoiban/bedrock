@@ -22,7 +22,7 @@ export function socketProtocol(
       if (!pending.complete(message.id, message.ok, message.value, remoteError(message.error, message.status))) return;
     } else if (message.op === "error") {
       pending.complete(message.id, false, undefined, remoteError(message.error, message.status));
-      subscriptions.entries.get(message.id)?.onError?.(remoteError(message.error, message.status));
+      subscriptions.socketError(message.id, remoteError(message.error, message.status));
     }
     settled();
   }

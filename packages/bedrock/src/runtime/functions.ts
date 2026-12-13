@@ -7,27 +7,31 @@ import type { DetachedContext, FunctionContext, PebbleConfig, User } from "../co
 import type { openDatabase } from "../db";
 import { BedrockError, asBedrockError } from "../error";
 import { checkAccess } from "./access";
-import { recordCommit, runSlot, slotInfo, slotOptions, type SlotOptions } from "./slots";
+import { nestedSlot, recordCommit, runSlot, slotInfo, slotOptions, type SlotOptions } from "./slots";
 import { createTokens, requirePermission, storagePermission, type RequestIdentity } from "./tokens";
 import { chooseIdempotencyKey, createIdempotency, idempotencyScope } from "./idempotency";
 
 export interface ExecuteOptions {
   idempotencyKey?: string;
+  http?: boolean;
   /** Names internal slots (route key, job name) in slow-slot warnings. */
   label?: string;
 }
 
 export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof openDatabase>, services: Record<string, any> = {}, slots: SlotOptions = slotOptions(pebble.name, true)) {
+  const filesRoot = join(database.dataDir, "files");
   const metrics = serverMetrics(pebble.metrics);
   const tokens = createTokens(pebble, database.sqlite, database.db);
   const idempotency = createIdempotency(database.sqlite);
   let tail: Promise<unknown> = Promise.resolve();
   let closed = false;
   let pending = 0;
+  const nested = () => new BedrockError("NESTED_SLOT", "A database operation would wait on its own queue.", "Use the current context or call the service outside the transaction.");
   const detachedRuns = new Set<Promise<unknown>>();
   const listeners = new Set<(writes: Set<string>) => void>();
   function execute(kind: "query" | "mutation", name: string, args: unknown, request: Request, identity?: { user: User | null; token?: RequestIdentity["token"]; validated?: boolean }, handler?: (ctx: FunctionContext) => unknown, permission?: string, options?: ExecuteOptions) {
     if (closed) return Promise.reject(new BedrockError("PEBBLE_STOPPED", "The pebble has stopped.", "Start a new pebble runtime before executing functions."));
+    if (nestedSlot(database)) return Promise.reject(nested());
     pending++;
     const run = tail.then(() => runSlot(slots, slotInfo(kind, name, !!handler, options?.label), async () => {
       if (kind === "mutation") await database.checkpoints.beforeWrite();
@@ -49,21 +53,36 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
         args = result.value;
       }
       const invalidated = new Set<string>();
-      const ctx: FunctionContext = { metrics: metrics.handle, services, db: database.db, user, token, tokens: tokens.api(resolved, kind === "mutation"), pebble, storage: null!, request, invalidate(tables) {
-        if (kind === "query") throw new BedrockError("READ_ONLY", "Queries cannot invalidate tables.", "Call invalidate inside a mutation, route, or job.");
-        for (const table of tables) {
-          const name = typeof table === "string" ? table : getTableName(table);
-          if (!database.tableNames.has(name)) throw new BedrockError("UNKNOWN_TABLE", `Unknown table: ${name}`, "Pass a registered Drizzle table object or its SQL table name; register tables in the pebble schema.");
-          invalidated.add(name);
-        }
-      } };
       const effects: StorageEffects = { rollback: [], commit: [] };
-      ctx.storage = createStorage(join(database.dataDir, "files"), pebble.storage ?? [], ctx, kind === "mutation", effects);
+      let storage: FunctionContext["storage"] | undefined, tokenApi: FunctionContext["tokens"] | undefined;
+      const ctx: FunctionContext = {
+        metrics: metrics.handle, services, db: database.db, user, token, pebble, request,
+        get tokens() { return tokenApi ??= tokens.api(resolved, kind === "mutation"); },
+        set tokens(value) { tokenApi = value; },
+        get storage() { return storage ??= createStorage(filesRoot, pebble.storage ?? [], ctx, kind === "mutation", effects); },
+        set storage(value) { storage = value; },
+        invalidate(tables) {
+          if (kind === "query") throw new BedrockError("READ_ONLY", "Queries cannot invalidate tables.", "Call invalidate inside a mutation, route, or job.");
+          for (const table of tables) {
+            const name = typeof table === "string" ? table : getTableName(table);
+            if (!database.tableNames.has(name)) throw new BedrockError("UNKNOWN_TABLE", `Unknown table: ${name}`, "Pass a registered Drizzle table object or its SQL table name; register tables in the pebble schema.");
+            invalidated.add(name);
+          }
+        },
+      };
       const { sqlite, tracker } = database;
       let committed = false;
       try {
         if (kind === "query") sqlite.exec("PRAGMA query_only=ON");
         sqlite.exec(kind === "query" ? "BEGIN DEFERRED" : "BEGIN IMMEDIATE");
+        if (kind === "mutation" && name === "storage" && token) {
+          // Keep the request's identity stable, but verify the grant inside the commit transaction.
+          const fresh = tokens.identify(request);
+          if (fresh.token?.id !== token.id || fresh.user?.id !== user?.id) {
+            throw new BedrockError("UNAUTHENTICATED", "The upload identity changed.", "Authenticate again and retry the upload.");
+          }
+          requirePermission(fresh.token, storagePermission(request));
+        }
         const opened = kind === "mutation" && !handler
           ? idempotency.open(idempotencyScope(resolved), name, chooseIdempotencyKey(options?.idempotencyKey, definition, args), args)
           : null;
@@ -74,12 +93,15 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
         }
         let flushed = () => {};
         const result = await tracker.capture(() => {
-          if (kind === "mutation") flushed = tokens.flush();
+          if (kind === "mutation" && tokens.hasPending()) flushed = tokens.flush();
           return definition.run(ctx, args);
         });
+        if (effects.failure) throw effects.failure.error;
         for (const table of invalidated) result.writes.add(table);
-        // Detect unserializable results before committing any writes.
-        JSON.stringify({ ok: true, value: result.value ?? null });
+        // Serialize before COMMIT so a bad result still rolls back. HTTP can send that exact response.
+        const envelope = { ok: true, value: result.value ?? null };
+        const response = options?.http ? Response.json(envelope) : undefined;
+        if (!response) JSON.stringify(envelope);
         opened?.record(result.value);
         const commitStarted = performance.now();
         sqlite.exec("COMMIT");
@@ -87,7 +109,7 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
         committed = true;
         flushed();
         for (const cleanup of effects.commit) await cleanup().catch(error => console.error("Storage cleanup failed", error));
-        return { ...result, args };
+        return response ? { ...result, args, response } : { ...result, args };
       } catch (error) {
         reportServerError(error, handler ? name : kind);
         if (sqlite.inTransaction) sqlite.exec("ROLLBACK");
@@ -99,7 +121,7 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
       } finally {
         if (kind === "query") sqlite.exec("PRAGMA query_only=OFF");
       }
-    })).catch(error => { reportServerError(error, handler ? name : kind); throw error; });
+    }, database)).catch(error => { reportServerError(error, handler ? name : kind); throw error; });
     // Rejections must not poison the queue for later requests.
     tail = run.then(() => { pending--; }, () => { pending--; });
     // Observers run outside the queue slot, so they can safely enqueue queries.
@@ -143,6 +165,7 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
   // Authentication reads are safe here because the queue has no open slot or
   // transaction; detached handlers and WS upgrades must use this path too.
   function identify(request: Request) {
+    if (nestedSlot(database)) return Promise.reject(nested());
     const run = tail.then(() => tokens.identify(request));
     tail = run.catch(() => {});
     return run;
@@ -150,7 +173,11 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
   return Object.assign(execute, {
     identify,
     pending: () => pending + detachedRuns.size,
-    flushTokens() { return execute("mutation", "tokens", null, new Request("http://localhost"), { user: null }, () => {}); },
+    async flushTokens() {
+      if (nestedSlot(database)) throw nested();
+      await tail;
+      if (tokens.hasPending()) await execute("mutation", "tokens", null, new Request("http://localhost"), { user: null }, () => {});
+    },
     detached,
     storage(kind: "query" | "mutation", request: Request, handler: (ctx: FunctionContext) => unknown, identity?: RequestIdentity) {
       return execute(kind, "storage", null, request, identity, handler, undefined, { label: new URL(request.url).pathname });

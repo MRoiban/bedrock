@@ -8,11 +8,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { BedrockError, asBedrockError } from "../error";
-import { startDaemon } from "../daemon";
 import { bedrockHome, readConfig } from "../daemon/config";
 import { createArchive } from "../daemon/archive";
 import { encodeProvenance } from "../daemon/provenance";
-import { loadPebble } from "../runtime/load";
 import { plain } from "./terminal";
 import { usageError } from "./args";
 import type { Handler, Parsed } from "./spec";
@@ -59,7 +57,6 @@ export async function call(flags: Record<string, string | true>, path: string, i
   return response;
 }
 
-export const daemonCommands = ["daemon", "deploy", "ls", "logs", "start", "stop", "restart", "rollback", "rm", "token", "whoami", "status", "metrics"];
 export const daemonCommand = (async (parsed: Parsed, json: boolean, options: { open?: typeof openBrowser; tty?: boolean } = {}): Promise<unknown> => {
   const { positionals, flags } = parsed;
   const command = parsed.path[0]!;
@@ -70,6 +67,7 @@ export const daemonCommand = (async (parsed: Parsed, json: boolean, options: { o
       throw usageError(parsed.path, `Invalid value '${plain(String(port))}' for --port; use an integer from 0 to 65535.`);
     // An unattended host must still boot when the unit cannot be refreshed (full disk, no user bus).
     await refreshLinuxService({ home: bedrockHome() }).catch(error => console.warn("Could not refresh the systemd unit; continuing.", asBedrockError(error).toJSON()));
+    const { startDaemon } = await import("../daemon");
     const running = await startDaemon({ ...(flags["--port"] ? { port: Number(flags["--port"]) } : {}) });
     const value = { command, url: `http://bedrock.localhost:${running.server.port}`, home: running.home };
     console.log(json ? JSON.stringify({ ok: true, ...value }) : `Bedrock daemon: ${value.url}`);
@@ -86,6 +84,7 @@ export const daemonCommand = (async (parsed: Parsed, json: boolean, options: { o
   }
   if (command === "deploy") {
     const dir = resolve(name ?? process.cwd());
+    const { loadPebble } = await import("../runtime/load");
     const pebble = await loadPebble(dir);
     const status = (await (await call(flags, "/api/status")).json()).value;
     checkDaemonFeatures(pebble, status);
@@ -125,6 +124,7 @@ export const daemonCommand = (async (parsed: Parsed, json: boolean, options: { o
     const input = { ...(flags["--name"] ? { name: flags["--name"] } : {}), ...(pebbles ? { scope: { pebbles, actions } } : {}) };
     const id = positionals[0];
     if (action === "revoke" && !/^[a-f0-9]{64}$/.test(id ?? "")) throw usageError(parsed.path, `Invalid token ID '${id}'; expected 64 lowercase hexadecimal characters.`);
+    if (action === "revoke" && !flags["--yes"]) throw new BedrockError("CONFIRM_REQUIRED", "Revoking a deploy token removes its access.", "Run bedrock token revoke <id> --yes to confirm.");
     return { command: `token ${action}`, ...(await (await call(flags, action === "revoke" ? `/api/tokens/${id}` : "/api/tokens", { method: action === "create" ? "POST" : action === "revoke" ? "DELETE" : "GET", ...(action === "create" ? { headers: { "content-type": "application/json" }, body: JSON.stringify(input) } : {}) })).json()) };
   }
   if (command === "metrics" || command === "logs") {

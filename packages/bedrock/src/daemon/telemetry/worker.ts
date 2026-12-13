@@ -1,6 +1,6 @@
-import { customDefinitions } from "./custom-store";
+import { customSummary } from "./custom-store";
+import { readStatus } from "./status";
 import { ErrorWorker, type ErrorWork } from "../errors/worker";
-import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { requireSpace } from "../../disk";
 import { asBedrockError, type BedrockError } from "../../error";
@@ -19,7 +19,7 @@ const redact = (pebble: string, text: string) => {
   for (const secret of secrets.get(pebble) ?? []) text = text.replaceAll(secret, "[REDACTED]");
   return text;
 };
-const handle = async ({ data }: MessageEvent<{ op: string; id: number; home: string; records: Record[]; query: Query; pebble: string; secrets: string[]; groups: ResourceGroup[]; fault: "full" | "crash" | null; retryMs: number; boot: string; drops: { [pebble: string]: object }; before?: number; definitions: import("../../metrics/declarations").MetricMap } & ErrorWork>) => {
+const handle = async ({ data }: MessageEvent<{ op: string; id: number; home: string; records: Record[]; query: Query; to: number; measurable: boolean; pebble: string; secrets: string[]; groups: ResourceGroup[]; fault: "full" | "crash" | null; retryMs: number; boot: string; drops: { [pebble: string]: object }; before?: number; definitions: import("../../metrics/declarations").MetricMap } & ErrorWork>) => {
   if (data.op === "init") { home = data.home; self.postMessage({ op: "ready" }); return; }
   if (data.op === "forget" && data.before === undefined) secrets.delete(data.pebble);
   if (data.op === "protect") { secrets.set(data.pebble, data.secrets); return; }
@@ -40,7 +40,12 @@ const handle = async ({ data }: MessageEvent<{ op: string; id: number; home: str
       store = new TelemetryStore(join(home, "observability.sqlite"));
     }
     if (data.op === "custom.declare") { store.declareCustom(data.pebble, data.definitions); self.postMessage({ id: data.id, value: true }); return; }
-    if (data.op === "custom.summary") { const definitions = customDefinitions(store.db, data.pebble); self.postMessage({ id: data.id, value: { count: new Set(definitions.map(d => d.name)).size, last_seen: definitions.length ? Math.max(...definitions.map(d => d.last_seen)) : null } }); return; }
+    if (data.op === "custom.summary") { self.postMessage({ id: data.id, value: customSummary(store.db, data.pebble) }); return; }
+    if (data.op === "status") {
+      const summary = readStatus(store.db, data.pebble, data.to, data.measurable);
+      self.postMessage({ id: data.id, value: { ...summary, historical_drops: store.historicalDrops(data.pebble, data.boot) } });
+      return;
+    }
     if (data.op === "forget") {
       const before = data.before ?? store.db.query<{ id: number }, []>("SELECT coalesce(max(id),0) AS id FROM records").get()!.id;
       const removed = store.purge(data.pebble, before);
@@ -55,12 +60,9 @@ const handle = async ({ data }: MessageEvent<{ op: string; id: number; home: str
     if (data.op === "batch" || data.op === "resources") {
       if (fault === "full") throw Object.assign(new Error("Injected full telemetry filesystem"), { code: "SQLITE_FULL" });
       await requireSpace(home, 4 * 1024 ** 2);
-      const wal = await stat(join(home, "observability.sqlite-wal")).catch(() => null);
-      if (wal && wal.size >= 64 * 1024 ** 2) throw new Error("Telemetry WAL budget reached");
       const records = data.op === "resources" ? await sampleResources(data.groups) : data.records;
       for (const record of records) if (record.kind === "logs") record.text = redact(record.pebble, record.text);
-      const dropped = store.write(records);
-      if (data.drops) store.snapshots(data.boot, data.drops);
+      const dropped = store.write(records, Date.now(), data.drops ? { boot: data.boot, drops: data.drops } : undefined);
       self.postMessage({ id: data.id, value: { dropped } });
     }
   } catch (error) {

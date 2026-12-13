@@ -63,6 +63,7 @@ export function storageClient(base: URL, options: ClientOptions, isClosed: () =>
         if (uploadId) {
           try {
             const status = await send(`${path}/uploads/${uploadId}`, 'GET', undefined, signal);
+            if (status.completed && status.size !== file.size) throw new BedrockError("UPLOAD_NOT_FOUND", "That upload already completed.", "Start a new upload.");
             if (status.size !== file.size) throw new BedrockError('UPLOAD_PROTOCOL', 'Resume file size differs from the upload.', 'Select the original file.');
             chunkSize = status.chunkSize; received = status.received;
           } catch (error) { if (!(error instanceof BedrockError) || error.code !== 'UPLOAD_NOT_FOUND') throw error; uploadId = undefined; knownUploadId = undefined; }

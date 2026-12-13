@@ -42,13 +42,14 @@ function isAllowedTool(name: string, builtIn: string[], mcpNames: string[]) {
 type Query = typeof sdkQuery;
 
 export class ClaudeAdapter implements Adapter {
+  private queries = new Set<ReturnType<Query>>();
   constructor(private options: { bin?: string; query?: Query } = {}) {}
 
   async status(): Promise<ProviderStatus> {
     const bin = this.options.bin ?? Bun.which("claude");
     if (!bin) return { available: false, reason: "The Claude Code CLI is not installed for the daemon user." };
     try {
-      const child = Bun.spawn([bin, "auth", "status"], { env: agentEnv(), stdout: "pipe", stderr: "ignore", timeout: 15_000 });
+      const child = Bun.spawn([bin, "auth", "status"], { env: agentEnv({}, bin), stdout: "pipe", stderr: "ignore", timeout: 15_000 });
       const status = JSON.parse(await new Response(child.stdout).text()) as { loggedIn?: boolean; email?: string };
       return status.loggedIn ? { available: true, ...(status.email ? { account: status.email } : {}) }
         : { available: false, reason: "Claude is not signed in on this host. Run `claude auth login` as the daemon user." };
@@ -64,7 +65,7 @@ export class ClaudeAdapter implements Adapter {
     try {
       const idle = (async function* (): AsyncGenerator<SDKUserMessage> { await new Promise(resolve => abort.signal.addEventListener("abort", resolve)); })();
       const session = (this.options.query ?? sdkQuery)({ prompt: idle, options: {
-        abortController: abort, cwd, env: agentEnv(), settingSources: [], mcpServers: {}, strictMcpConfig: true, tools: [], persistSession: false, pathToClaudeCodeExecutable: bin,
+        abortController: abort, cwd, env: agentEnv({}, bin), settingSources: [], mcpServers: {}, strictMcpConfig: true, tools: [], persistSession: false, pathToClaudeCodeExecutable: bin,
       } });
       const models = await Promise.race([session.supportedModels(), Bun.sleep(20_000).then(() => { throw new Error("Claude did not list its models in time."); })]);
       return models.map(model => ({
@@ -101,6 +102,7 @@ export class ClaudeAdapter implements Adapter {
     if (agent && request.session && !await Bun.file(sessionFile(cwd, request.session)).exists()) throw sessionGone();
     let model: string | null = request.model ?? null;
     let broke: Error | undefined;
+    let messages: ReturnType<Query> | undefined;
     let session: string | undefined;
     const plan = new Plan(emit);
     // Tool calls this run was allowed, by id, with when they started: only these get a `tool_done`.
@@ -113,8 +115,9 @@ export class ClaudeAdapter implements Adapter {
       emit({ type: "tool_done", id, ok, durationMs: Math.round(durationMs ?? Date.now() - call.at), ...Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== undefined)) });
     };
     try {
-      const messages = (this.options.query ?? sdkQuery)({ prompt: claudePrompt(request), options: {
-        abortController: abort, cwd, env: agentEnv(),
+      if (signal.aborted) throw fail("AGENT_CANCELLED", "The run was cancelled.", "Start it again if needed.");
+      messages = (this.options.query ?? sdkQuery)({ prompt: claudePrompt(request), options: {
+        abortController: abort, cwd, env: agentEnv({}, bin),
         // Same harness identity a person gets in Claude Code; no personal settings, hooks or MCP servers.
         systemPrompt: { type: "preset", preset: "claude_code", append }, settingSources: [], mcpServers, strictMcpConfig: true,
         tools: allowed, allowedTools,
@@ -134,6 +137,7 @@ export class ClaudeAdapter implements Adapter {
         ...(request.reasoning ? { thinking: { type: "adaptive" as const, display: "summarized" as const } } : {}),
         ...(request.schema ? { outputFormat: { type: "json_schema", schema: request.schema } } : {}),
       } });
+      this.queries.add(messages);
       for await (const message of messages) {
         if (message.type === "system" && message.subtype === "init") {
           model = message.model ?? model;
@@ -172,6 +176,9 @@ export class ClaudeAdapter implements Adapter {
         } else if (message.type === "result") {
           if (broke) throw broke;
           if (message.subtype !== "success" || message.is_error) throw resultError(message.subtype, "result" in message ? String(message.result) : "");
+          if (request.schema && message.structured_output === undefined) {
+            throw fail("AGENT_BAD_OUTPUT", "Claude did not return structured output.", "Retry, or simplify the schema.");
+          }
           return { text: message.result, model, ...(request.schema ? { value: message.structured_output } : {}), ...(session ? { session } : {}) };
         }
       }
@@ -183,6 +190,7 @@ export class ClaudeAdapter implements Adapter {
       if (agent && request.session && !session && /no conversation found|session/i.test((error as Error).message)) throw sessionGone();
       throw resultError("exception", (error as Error).message);
     } finally {
+      if (messages) { this.queries.delete(messages); messages.close?.(); }
       signal.removeEventListener("abort", cancel);
       if (!agent) await rm(cwd, { recursive: true, force: true }).catch(() => {});
     }
@@ -198,7 +206,7 @@ export class ClaudeAdapter implements Adapter {
     if (!left.some(name => name.endsWith(".jsonl"))) await rm(dir, { recursive: true, force: true });
   }
 
-  async stop() {}
+  async stop() { for (const query of this.queries) query.close?.(); }
 }
 
 /** A plain prompt, or one user message whose pictures come before its text (Anthropic's advice for image prompts). */

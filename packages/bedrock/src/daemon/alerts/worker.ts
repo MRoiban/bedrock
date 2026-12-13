@@ -27,7 +27,8 @@ const handle = async ({ data }: MessageEvent) => {
       evaluator = new AlertEvaluator(new AlertStore(join(home, "alerts.sqlite"), config.domain, () => testClock ? now : Date.now()), config.alerts?.criticalJobs);
       webhook = config.alerts?.webhook;
       evaluator.store.prune();
-      for (const row of evaluator.store.db.query<{ pebble: string }, []>("SELECT DISTINCT pebble FROM runs WHERE state='started'").all()) evaluator.jobs.interrupt(row.pebble);
+      const active = new Set<string>(data.activeJobs);
+      for (const row of evaluator.store.db.query<{ pebble: string }, []>("SELECT DISTINCT pebble FROM runs WHERE state='started'").all()) evaluator.jobs.interrupt(row.pebble, active);
       if (!testClock) { timer = setInterval(() => void delivery(), 1000); timer.unref(); }
     } else {
       if (!evaluator) throw new BedrockError("ALERTS_UNAVAILABLE", "Alert store is unavailable.", "Restart the daemon and inspect its logs.");

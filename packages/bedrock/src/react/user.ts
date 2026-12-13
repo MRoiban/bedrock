@@ -1,9 +1,23 @@
 import type { User } from "../config/types";
 import { asBedrockError, type BedrockError } from "../error";
 import type { Browser } from "../client/browser";
+import type { Client } from "../client";
 
 export interface UserState { user: User | null; isLoading: boolean; error: BedrockError | undefined }
 export const initialUser: UserState = { user: null, isLoading: true, error: undefined };
+
+type IdentityClient = Pick<Client, "user">;
+const checking = new WeakMap<IdentityClient, Promise<User | null>>();
+
+// The account menu and sign-in gate often mount together. A later mount must recheck the session.
+export function checkUser(client: IdentityClient) {
+  const request = checking.get(client);
+  if (request) return request;
+  const next = client.user();
+  checking.set(client, next);
+  queueMicrotask(() => checking.delete(client));
+  return next;
+}
 
 export function watchUser(load: () => Promise<User | null>, changed: (state: UserState) => void, browser?: Browser) {
   let state = initialUser;

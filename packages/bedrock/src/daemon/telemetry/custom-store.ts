@@ -1,3 +1,4 @@
+import { findRollup, updateRollup } from "./rollup";
 import type { Database } from "bun:sqlite";
 import { mergeMetric } from "../../metrics/aggregate";
 import { normalized, type MetricMap } from "../../metrics/declarations";
@@ -30,19 +31,24 @@ export function declareCustom(db: Database, pebble: string, definitions: MetricM
 export function writeCustom(db: Database, record: CustomRecord, room: (bytes: number, keep?: number) => boolean, now: number) {
   declareCustom(db, record.pebble, { [record.definition.name]: record.definition }, now, room);
   if (!db.query("SELECT 1 FROM custom_definitions WHERE pebble=? AND metric=? AND version=?").get(record.pebble, record.definition.name, record.version)) return 1;
+  const traffic = JSON.stringify([record.definition.name, record.version, record.labels]);
   let dropped = 0;
   for (const step of [60, 3600, 86400]) {
     if (record.time < now - ({ 60: 7, 3600: 90, 86400: 365 }[step]! * 86400000)) continue;
     const time = Math.floor(record.time / (step * 1000)) * step * 1000;
-    const traffic = JSON.stringify([record.definition.name, record.version, record.labels]);
-    const old = db.query<{ id: number; value: string; bytes: number }, [string, number, number, string]>("SELECT id,value,bytes FROM records WHERE kind='custom' AND pebble=? AND time=? AND step=? AND traffic=?").get(record.pebble, time, step, traffic);
+    const old = findRollup(db, "custom", record.pebble, time, step, traffic);
     const value = JSON.stringify(old ? mergeMetric(JSON.parse(old.value), record.value) : record.value), bytes = Buffer.byteLength(value) + Buffer.byteLength(traffic) + 128;
     if (!room(bytes - (old?.bytes ?? 0), old?.id)) { dropped++; continue; }
-    if (old) db.query("UPDATE records SET value=?,bytes=? WHERE id=?").run(value, bytes, old.id);
+    if (old) updateRollup(db, old, value, bytes);
     else db.query("INSERT INTO records(kind,pebble,time,step,traffic,value,bytes) VALUES('custom',?,?,?,?,?,?)").run(record.pebble, time, step, traffic, value, bytes);
   }
   return dropped;
 }
+export function customSummary(db: Database, pebble: string) {
+  return db.query<{ count: number; last_seen: number | null }, [string]>(
+    "SELECT count(DISTINCT metric) AS count,max(last_seen) AS last_seen FROM custom_definitions WHERE pebble=?").get(pebble)!;
+}
+
 export function customDefinitions(db: Database, pebble: string, current?: MetricMap) {
   return db.query<{ metric: string; version: string; value: string; first_seen: number; last_seen: number }, [string]>("SELECT metric,version,value,first_seen,last_seen FROM custom_definitions WHERE pebble=? ORDER BY metric,first_seen").all(pebble).map(row => {
     const active = !!current && Object.hasOwn(current, row.metric) && metricVersion(current[row.metric]!) === row.version;
@@ -51,11 +57,11 @@ export function customDefinitions(db: Database, pebble: string, current?: Metric
 }
 export function queryCustom(db: Database, query: Query, definitions: ReturnType<typeof customDefinitions>) {
   const params: (string | number)[] = [query.pebble, query.from, query.to, query.step];
-  let filter = "kind='custom' AND pebble=? AND time>=? AND time<=? AND step=?";
+  let filter = "kind='custom' AND pebble=? AND time>=? AND time<=? AND step=? AND step>0";
   if (query.metric) { filter += " AND json_extract(traffic,'$[0]')=?"; params.push(query.metric); }
-  const coverage = db.query(`SELECT min(time) AS from_ms,max(time) AS to_ms FROM records WHERE ${filter}`).get(...params);
+  const coverage = db.query(`SELECT min(time) AS from_ms,max(time) AS to_ms FROM records INDEXED BY rollup WHERE ${filter}`).get(...params);
   if (query.cursor !== undefined) { filter += " AND id<?"; params.push(query.cursor); }
-  const page = db.query<{ id: number; time: number; traffic: string; value: string }, (string | number)[]>(`SELECT id,time,traffic,value FROM records WHERE ${filter} ORDER BY id DESC LIMIT ?`).all(...params, query.limit + 1);
+  const page = db.query<{ id: number; time: number; traffic: string; value: string }, (string | number)[]>(`SELECT id,time,traffic,value FROM records INDEXED BY rollup WHERE ${filter} ORDER BY id DESC LIMIT ?`).all(...params, query.limit + 1);
   const rows = page.slice(0, query.limit).map(row => {
     const [metric, version, labels] = JSON.parse(row.traffic), value = JSON.parse(row.value);
     return { time: row.time, step: query.step, metric, version, labels, value, ...(value.hist ? { p50: quantile(value.hist, .5), p95: quantile(value.hist, .95) } : {}) };

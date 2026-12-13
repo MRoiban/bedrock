@@ -111,5 +111,5 @@ export function createTokens(pebble: PebbleConfig, sqlite: Database, db: Functio
     for (const [id, usedAt] of entries) db.update(pebbleTokens).set({ lastUsedAt: usedAt }).where(eq(pebbleTokens.id, id)).run();
     return () => { for (const [id, usedAt] of entries) { flushed.set(id, Date.now()); if (pending.get(id) === usedAt) pending.delete(id); } };
   }
-  return { identify, api, flush };
+  return { identify, api, flush, hasPending: () => pending.size > 0 };
 }

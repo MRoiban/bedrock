@@ -2,6 +2,7 @@ import { copyFile, chmod, lstat, mkdir, readdir, readlink, realpath, rename, rm,
 import type { Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { BedrockError } from "../error";
+import { lockDataRoot } from "./data-lock";
 import { atomicWrite, openDataRoot, readConfig } from "./config";
 
 // Pebble data and logs are the categories that follow dataDir; releases and secrets stay in home.
@@ -13,7 +14,10 @@ async function daemonRunning(home: string) {
   const config = await readConfig(home);
   const state = await Bun.file(join(home, "daemon.json")).json().catch(() => null);
   const port = state?.port ?? config.port;
-  return fetch(`http://127.0.0.1:${port}/api/status`, { signal: AbortSignal.timeout(1000) }).then(() => true, () => false);
+  return fetch(`http://127.0.0.1:${port}/api/status`, { signal: AbortSignal.timeout(1000) }).then(() => true, error => {
+    if (error?.code === "ConnectionRefused" || error?.code === "ECONNREFUSED" || port === 0) return false;
+    throw new BedrockError("DAEMON_STATUS_UNKNOWN", "Could not verify daemon shutdown.", "Stop the daemon and check the local status port before moving data.");
+  });
 }
 
 export const inside = (parent: string, child: string) => {
@@ -22,7 +26,9 @@ export const inside = (parent: string, child: string) => {
 };
 const overlap = (a: string, b: string) => inside(a, b) || inside(b, a);
 
-async function exists(path: string) { return !!await lstat(path).catch(() => null); }
+async function exists(path: string) {
+  return !!await lstat(path).catch(error => { if (error.code === "ENOENT") return null; throw error; });
+}
 // Symlinks can make lexically separate paths the same place on disk.
 export async function physical(path: string): Promise<string> {
   const real = await realpath(path).catch(() => null);
@@ -85,6 +91,12 @@ async function freeBytes(path: string, disk: typeof statfs) {
 }
 
 export async function moveData(home: string, directory: string, options: MoveOptions = {}) {
+  const unlock = await lockDataRoot(home);
+  try { return await copyData(home, directory, options); }
+  finally { unlock(); }
+}
+
+async function copyData(home: string, directory: string, options: MoveOptions) {
   const config = await readConfig(home);
   const from = await openDataRoot(home, config);
   const to = resolve(directory);
@@ -121,20 +133,26 @@ export async function moveData(home: string, directory: string, options: MoveOpt
   const free = await freeBytes(to, options.disk ?? statfs);
   if (free < bytes) throw new BedrockError("DATA_DIR_FULL", `The new data directory needs ${bytes} bytes but has ${free} free.`, "Free space on the target disk or choose another directory.");
   await mkdir(toPebbles, { recursive: true, mode: 0o700 });
+  const verified = new Map<string, string>();
   for (const move of moves) {
     options.progress?.(`Copying ${move.source}`);
     const expected = await digest(move.source);
+    verified.set(move.source, expected);
     // A completed copy from an interrupted earlier run is accepted only when identical.
     if (move.copied) {
       if (await digest(move.target) === expected) continue;
       throw new BedrockError("DATA_DIR_NOT_EMPTY", `${move.target} already exists with different contents.`, "Remove or rename it after checking it is a stale copy, then retry.");
     }
-    const partial = `${move.target}.partial`;
-    await rm(partial, { recursive: true, force: true });
+    const partial = `${move.target}.partial-${crypto.randomUUID()}`;
     await mkdir(dirname(partial), { recursive: true, mode: 0o700 });
-    await copyTree(move.source, partial);
-    if (await digest(partial) !== expected) throw new BedrockError("DATA_COPY_MISMATCH", `The copy of ${move.source} does not match its source.`, "Check the target disk for errors, then retry; the current data directory is unchanged.");
-    await rename(partial, move.target);
+    try {
+      await copyTree(move.source, partial);
+      if (await digest(partial) !== expected) throw new BedrockError("DATA_COPY_MISMATCH", `The copy of ${move.source} does not match its source.`, "Check the target disk for errors and retry.");
+      await rename(partial, move.target);
+    } finally { await rm(partial, { recursive: true, force: true }); }
+  }
+  for (const [source, expected] of verified) {
+    if (await digest(source) !== expected) throw new BedrockError("DATA_COPY_MISMATCH", `${source} changed during the move.`, "Stop all writers and retry with an empty destination.");
   }
   if (to === home) delete config.dataDir;
   else config.dataDir = to;

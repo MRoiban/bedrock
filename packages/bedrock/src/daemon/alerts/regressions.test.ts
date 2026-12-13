@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 import { tempDirectory } from "../../../test/helpers";
 import { AlertStore } from "./store";
 import { AlertEvaluator } from "./evaluator";
@@ -139,4 +140,57 @@ test("R2-2 external webhooks retain their URL and generic headers with a local p
       { url: "https://nested.comms.example.test/messages", host: null },
     ]);
   } finally { h.close(); }
+});
+
+test("run count retention follows actual rows across id gaps and keeps unconsumed evidence", () => {
+  const h = fixture(), db = h.store.db;
+  try {
+    db.exec(`WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<100003)
+      INSERT INTO runs(id,pebble,job,run,state,at,scheduled,pending)
+      SELECT 2*x,'notes','sync','run-'||x,CASE WHEN x=2 THEN 'started' ELSE 'succeeded' END,${h.now()},${h.now()},x=1 FROM n`);
+    h.store.prune();
+    expect(db.query("SELECT id FROM runs ORDER BY id LIMIT 4").all()).toEqual([{ id: 2 }, { id: 4 }, { id: 8 }, { id: 10 }]);
+    db.exec("UPDATE runs SET pending=0 WHERE id=2");
+    h.store.prune();
+    expect(db.query("SELECT count(*) AS n FROM runs").get()).toEqual({ n: 100001 });
+    expect(db.query("SELECT min(id) AS oldest FROM runs").get()).toEqual({ oldest: 4 });
+  } finally { h.close(); }
+}, 15000);
+
+test("delivery backoff still opens the delivery alarm when nothing is due", async () => {
+  const h = fixture();
+  try {
+    h.store.enqueue(null, "test", "Delivery check");
+    h.store.db.query("UPDATE outbox SET due=?, attempts=1").run(h.now() + 3600000);
+    h.advance(600001);
+    expect(h.store.pending()).toHaveLength(0);
+    await deliver(h.evaluator, h.temp.dir, "http://127.0.0.1/messages");
+    expect(h.store.open().map(row => row.rule)).toEqual(["alert-delivery"]);
+    h.store.db.exec("UPDATE outbox SET state='accepted'");
+    await deliver(h.evaluator, h.temp.dir, "http://127.0.0.1/messages");
+    expect(h.store.open()).toHaveLength(0);
+  } finally { h.close(); }
+});
+
+test("optional indexes cannot block opening a full legacy alert store", () => {
+  const temp = tempDirectory(), path = join(temp.dir, "alerts.sqlite");
+  // Exercise the real page limit without allocating 64 MiB in every test run.
+  const seed = new Database(path, { create: true });
+  seed.exec("PRAGMA page_size=512; CREATE TABLE fixture (padding BLOB)");
+  seed.close();
+  let store = new AlertStore(path, "example.test");
+  try {
+    const id = store.enqueue(null, "test", "Pending");
+    store.db.exec(`DROP INDEX run_expiry;
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000)
+      INSERT INTO runs(run,pebble,job,state,at,scheduled,pending)
+        SELECT i,'notes','sweep','succeeded',${Date.now()},${Date.now()},1 FROM n`);
+    const pages = store.db.query<{ page_count: number }, []>("PRAGMA page_count").get()!.page_count;
+    store.db.query("INSERT INTO fixture VALUES(zeroblob(?))").run((16384 - pages - 8) * (512 - 4));
+    store.close();
+    store = new AlertStore(path, "example.test");
+    expect(store.db.query("SELECT name FROM sqlite_master WHERE name='run_expiry'").get()).toBeNull();
+    expect(store.pending().map(row => row.id)).toEqual([id]);
+    expect(store.db.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+  } finally { store.close(); temp.cleanup(); }
 });

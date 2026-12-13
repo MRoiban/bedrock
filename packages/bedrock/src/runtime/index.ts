@@ -9,7 +9,7 @@ import type { PebbleConfig } from "../config";
 import { definePebble, socketSize, DEFAULT_SOCKET_MESSAGE_SIZE } from "../config";
 import { openDatabase, defaultDataDir, applyMigrations } from "../db";
 import { BedrockError, asBedrockError } from "../error";
-import { createSync, type SocketData } from "../sync";
+import type { SocketData } from "../sync";
 import { requirePermission } from "./tokens";
 import { checkAccess } from "./access";
 import { createExecutor } from "./functions";
@@ -18,7 +18,6 @@ import { loadWeb } from "./web";
 import { animaPrefix, createAnimaHandler } from "./anima";
 import { errorResponse, functionHandler } from "./http";
 import { loadPebble } from "./load";
-import { oauthMigration, oauthRoutes } from "./oauth";
 import { oauthScopes } from "../config/token-permissions";
 
 export type StartPebbleOptions = ({ dir: string; pebble?: never } | { pebble: PebbleConfig; dir?: string }) & {
@@ -41,22 +40,36 @@ export async function startPebble(options: StartPebbleOptions) {
   const services = createServices(pebble.services ?? {});
   let executor: ReturnType<typeof createExecutor> | undefined;
   try {
-    if (oauthScopes(pebble)) database.sqlite.exec(oauthMigration);
-    await applyMigrations(database.sqlite, join(dir, "migrations"));
+    const oauth = oauthScopes(pebble) ? await import("./oauth") : null;
+    if (oauth) database.sqlite.exec(oauth.oauthMigration);
+    await applyMigrations(database.sqlite, join(dir, "migrations"), process.env.BEDROCK_LIVE_MIGRATION === "1");
     database.refreshTracking();
     const execute = executor = createExecutor(pebble, database, services.values, slotOptions(pebble.name, options.strictSlots ?? true));
     const serviceContext = await execute.detached(new Request("http://localhost"), ctx => ctx, { user: null }, undefined, "services");
     const ctx = { metrics: serviceContext.metrics, pebble, dataDir: database.dataDir, read: serviceContext.read, write: serviceContext.write, log: (...values: unknown[]) => console.log(`[${pebble.name}]`, ...values) };
     await services.start(ctx);
-    const startExclusive = () => services.startExclusive(ctx);
-    if (!options.deferExclusive) await startExclusive();
+    // Retiring a scheduler prevents overlap, but a replacement can still tick in the same minute.
+    async function claimMinute(name: string, scheduled: number) {
+      const result = await execute.job(() => {
+        database.sqlite.exec("CREATE TABLE IF NOT EXISTS _bedrock_job_minutes (name TEXT PRIMARY KEY, minute INTEGER NOT NULL)");
+        return database.sqlite.query("INSERT INTO _bedrock_job_minutes VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET minute=excluded.minute WHERE minute != excluded.minute").run(name, scheduled).changes;
+      }, name);
+      return result.value === 1;
+    }
     const jobs = createJobs(pebble.jobs ?? {}, (name, _handler, definition) => definition.transaction === false
       ? execute.detached(new Request("http://localhost/_bedrock/jobs"), definition.run, { user: null }, undefined, `job ${name}`)
-      : execute.job(definition.run, name), undefined, undefined, options.onJob);
+      : execute.job(definition.run, name), undefined, undefined, options.onJob, options.deferExclusive && !options.dev ? claimMinute : undefined);
+    let stopping: Promise<void> | undefined;
+    const startExclusive = async () => {
+      const result = await services.startExclusive(ctx);
+      if (!stopping && options.cron !== false) jobs.start();
+      return result;
+    };
+    if (!options.deferExclusive) await services.startExclusive(ctx);
     const files = createFileHandler(pebble, execute, join(database.dataDir, "uploads"));
     await files.cleanup();
     const release = process.env.BEDROCK_RELEASE_ID || `local-${crypto.randomUUID().slice(0, 8)}`;
-    const sync = pebble.sync === true ? createSync(execute, release) : undefined;
+    const sync = pebble.sync === true ? (await import("../sync")).createSync(execute, release) : undefined;
     const appSockets = createApplicationSockets(pebble, execute);
     const web = await loadWeb(dir, pebble.web, options.dev === true);
     // Bun's generated bundle assets outrank root params and bypass our handler wrappers.
@@ -89,7 +102,7 @@ export async function startPebble(options: StartPebbleOptions) {
         routes[path].HEAD ??= web.staticResponse;
       }
     }
-    Object.assign(routes, oauthRoutes(pebble, execute));
+    if (oauth) Object.assign(routes, oauth.oauthRoutes(pebble, execute));
     routes["/_bedrock/files/*"] = files.handle;
     routes[`${animaPrefix}*`] = createAnimaHandler(dir);
     routes["/_bedrock/health"] = { GET: () => Response.json({ ok: true, metrics: pebble.metrics ?? {}, exclusive_services: services.exclusiveNames, name: pebble.name, access: pebble.access ?? "public", stopTimeout: services.stopTimeout, public_routes: publicRouteKeys(pebble.routes), oauth: oauthScopes(pebble) !== null, backup: pebble.backup ?? null, jobs: Object.keys(pebble.jobs ?? {}), job_schedules: Object.entries(pebble.jobs ?? {}).map(([name, job]) => ({ name, cron: job.cron })), services: Object.keys(pebble.services ?? {}) }) };
@@ -141,8 +154,7 @@ export async function startPebble(options: StartPebbleOptions) {
     storageCleanup.unref();
     const tokenCleanup = pebble.tokens ? setInterval(() => { void execute.flushTokens().catch(error => console.error("Token usage flush failed", error)); }, 60_000) : undefined;
     tokenCleanup?.unref();
-    if (options.cron !== false) jobs.start();
-    let stopping: Promise<void> | undefined;
+    if (!options.deferExclusive && options.cron !== false) jobs.start();
     return {
       server, pebble, startExclusive,
       readiness() {
@@ -162,10 +174,12 @@ export async function startPebble(options: StartPebbleOptions) {
           const draining = server.stop(false);
           sync?.close();
           appSockets.close();
+          const jobsDone = jobs.stop();
+          await Promise.race([jobsDone, Bun.sleep(500)]);
           await services.stop();
           await server.stop(true);
           await draining;
-          await jobs.stop();
+          await jobsDone;
           await execute.close();
           await database.closeAsync(checkpointDeadline);
         })();

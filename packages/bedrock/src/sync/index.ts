@@ -18,6 +18,7 @@ interface Subscription {
   query: string;
   args: unknown;
   reads: Set<string>;
+  validated?: boolean;
   hash?: string;
   timer?: ReturnType<typeof setTimeout>;
   active: boolean;
@@ -45,7 +46,7 @@ export function createSync(execute: ReturnType<typeof createExecutor>, release: 
     try {
       const result = await execute("query", sub.query, sub.args, sub.socket.data.request, sub.socket.data.token ? undefined : { user: sub.user, validated });
       if (!sub.active) return;
-      sub.args = result.args;
+      if (!sub.socket.data.token) { sub.args = result.args; sub.validated = true; }
       sub.reads = result.reads;
       const next = hash(result.value);
       if (next !== sub.hash) {
@@ -54,6 +55,7 @@ export function createSync(execute: ReturnType<typeof createExecutor>, release: 
       }
     } catch (error) {
       if (sub.active) send(sub.socket, { op: "error", id: sub.id, ...failure(error) });
+      delete sub.hash;
       // Failed queries may not have a complete read-set; retry on any write.
       sub.reads = new Set(["*"]);
     }
@@ -64,7 +66,7 @@ export function createSync(execute: ReturnType<typeof createExecutor>, release: 
         if (sub.timer || ![...sub.reads].some(table => table === "*" || writes.has(table))) continue;
         sub.timer = setTimeout(() => {
           delete sub.timer;
-          if (sub.active) void refresh(sub, sub.hash !== undefined);
+          if (sub.active) void refresh(sub, !!sub.validated);
         }, 16);
       }
     }
@@ -108,7 +110,7 @@ export function createSync(execute: ReturnType<typeof createExecutor>, release: 
                 if (![...sub.reads].some(table => table === "*" || result.writes.has(table))) continue;
                 clearTimeout(sub.timer);
                 delete sub.timer;
-                await refresh(sub, sub.hash !== undefined);
+                await refresh(sub, !!sub.validated);
               }
               send(socket, { op: "result", id, ok: true, value: result.value ?? null });
             } catch (error) { send(socket, { op: "result", id, ok: false, ...failure(error) }); }

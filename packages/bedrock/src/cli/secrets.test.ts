@@ -13,7 +13,8 @@ test("secrets CLI keeps values off argv and responses; stdin and hidden prompts 
   expect(JSON.parse(calls[0]!.init.body as string)).toEqual({ set: { DISCORD_TOKEN: value }, restart: true });
   await secretsCommand(parse(["secrets"], ["set", "upty", "DISCORD_TOKEN"]), true, { tty: true, prompt: async () => "prompted", request });
   expect(JSON.parse(calls[1]!.init.body as string).set.DISCORD_TOKEN).toBe("prompted");
-  expect(await secretsCommand(parse(["secrets"], ["unset", "upty", "DISCORD_TOKEN", "OTHER"]), true, { request })).toEqual({ command: "secrets unset", secrets: [{ name: "DISCORD_TOKEN", updatedAt: 1 }] });
+  await expect(secretsCommand(parse(["secrets"], ["unset", "upty", "DISCORD_TOKEN"]), true, { request })).rejects.toMatchObject({ code: "CONFIRM_REQUIRED" });
+  expect(await secretsCommand(parse(["secrets"], ["unset", "upty", "DISCORD_TOKEN", "OTHER", "--yes"]), true, { request })).toEqual({ command: "secrets unset", secrets: [{ name: "DISCORD_TOKEN", updatedAt: 1 }] });
   expect(JSON.parse(calls[2]!.init.body as string)).toEqual({ unset: ["DISCORD_TOKEN", "OTHER"] });
   expect(await secretsCommand(parse(["secrets"], ["ls", "upty"]), true, { request })).toEqual({ command: "secrets ls", secrets: [{ name: "DISCORD_TOKEN", updatedAt: 1 }] });
   expect(calls[3]!.init.body).toBeUndefined();

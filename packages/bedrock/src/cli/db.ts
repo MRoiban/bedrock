@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { assertConcurrentWalSafe } from "../db/sqlite-version";
-import { mkdir, readdir } from "node:fs/promises";
+import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { is, Table } from "drizzle-orm";
 import type { SQLiteTable } from "drizzle-orm/sqlite-core";
@@ -21,7 +21,7 @@ export async function dbCommand(parsed: Parsed, _json = false, dir = process.cwd
     const name = slug(options.name ?? "");
     if (!name) throw usageError(parsed.path, `Invalid migration name '${options.name}'; use letters or digits.`);
     const file = await reserveFile(migrations, name);
-    await Bun.write(join(migrations, file), `-- ${name}: hand-written migration; Bedrock applies it in one transaction.\n`);
+    await publish(migrations, file, `-- ${name}: hand-written migration; Bedrock applies it in one transaction.\n`);
     return { command: "db new", file: `migrations/${file}` };
   }
   const pebble = await loadPebble(dir);
@@ -69,8 +69,16 @@ async function generate(dir: string, tables: Record<string, SQLiteTable>, option
   } catch (error) {
     throw new BedrockError("GENERATE_FAILED", `Generated migration does not apply cleanly: ${error instanceof Error ? error.message : String(error)}`, "Write this change by hand with bedrock db new <name>, then run bedrock db check.");
   }
-  await Bun.write(join(dir, "migrations", file), sql);
+  await publish(join(dir, "migrations"), file, sql);
   return { ...base, file: `migrations/${file}`, statements: diff.statements.length, dataLoss: diff.dataLoss };
+}
+
+async function publish(dir: string, file: string, sql: string) {
+  try { await writeFile(join(dir, file), sql, { flag: "wx" }); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new BedrockError("MIGRATION_EXISTS", `${file} already exists.`, "Another generator wrote first. Review its migration and retry.");
+    throw error;
+  }
 }
 
 function slug(name: string) {
@@ -80,12 +88,15 @@ function slug(name: string) {
 // Timestamped names sort after legacy 0000_* files and keep parallel branches from colliding.
 async function reserveFile(migrations: string, name: string) {
   await mkdir(migrations, { recursive: true });
-  const stamps = (await readdir(migrations)).map(file => /^(\d{14})_/.exec(file)?.[1]).filter(Boolean) as string[];
+  const names = (await readdir(migrations)).filter(n => n.endsWith(".sql") && !n.startsWith("."));
+  const stamps = names.map(file => /^(\d{14})_/.exec(file)?.[1]).filter(Boolean) as string[];
   const latest = stamps.sort().at(-1);
   let time = Math.floor(Date.now() / 1000) * 1000;
   // A later stamp from the clock or a merged branch must still sort before this file.
   if (latest && stamp(time) <= latest) time = parseStamp(latest) + 1000;
-  return `${stamp(time)}_${name}.sql`;
+  const file = `${stamp(time)}_${name}.sql`;
+  if (names.some(n => n >= file)) throw new BedrockError("MIGRATION_ORDER", "A timestamped migration would run before existing SQL.", "Use a hand-written migration with a name that sorts after the existing files.");
+  return file;
 }
 
 const stamp = (time: number) => new Date(time).toISOString().replace(/\D/g, "").slice(0, 14);

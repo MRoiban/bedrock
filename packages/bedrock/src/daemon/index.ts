@@ -1,6 +1,7 @@
 import { ingestMetrics } from "./telemetry/custom-ingest";
 import { databaseReadable } from "../db/readable";
 import { Alerts } from "./alerts";
+import { lockDataRoot } from "./data-lock";
 import { ingestErrors } from "./errors/ingest";
 import { Telemetry, type RequestObservation } from "./telemetry";
 import { detectCgroups } from "./cgroups";
@@ -36,10 +37,17 @@ export interface StartDaemonOptions { /** Internal test clock override; never re
 export async function startDaemon(options: StartDaemonOptions = {}) {
   const home = resolve(options.home ?? bedrockHome());
   if (options.dev && options.domain !== "localhost") throw new BedrockError("INVALID_DEV_DOMAIN", "Development auth requires the explicit localhost domain.", "Use bedrock dev; never enable development auth on a production domain.");
-  const stored = options.dev && !await Bun.file(join(home, "config.json")).exists()
-    ? { domain: "localhost", creators: [], port: 3000 } : await readConfig(home);
-  if (options.dev && stored.domain !== "localhost") throw new BedrockError("INVALID_DEV_DOMAIN", "Development auth cannot use a production configuration.", "Use bedrock dev with its local .bedrock directory.");
-  const config = validateConfig({ ...stored, port: options.port ?? stored.port, domain: options.domain ?? stored.domain });
+  const unlock = await lockDataRoot(home);
+  try {
+    const stored = options.dev && !await Bun.file(join(home, "config.json")).exists()
+      ? { domain: "localhost", creators: [], port: 3000 } : await readConfig(home);
+    if (options.dev && stored.domain !== "localhost") throw new BedrockError("INVALID_DEV_DOMAIN", "Development auth cannot use a production configuration.", "Use bedrock dev with its local .bedrock directory.");
+    const config = validateConfig({ ...stored, port: options.port ?? stored.port, domain: options.domain ?? stored.domain });
+    return await startLocked(options, home, config, unlock);
+  } catch (error) { unlock(); throw error; }
+}
+
+async function startLocked(options: StartDaemonOptions, home: string, config: ReturnType<typeof validateConfig>, unlock: () => void) {
   const data = await openDataRoot(home, config);
   const db = await openDaemonDatabase(home);
   const dev = options.dev === true;
@@ -88,12 +96,14 @@ export async function startDaemon(options: StartDaemonOptions = {}) {
           const host = request.headers.get("host") ?? "";
           const target = hostTarget(host, config.domain);
           const url = new URL(request.url);
-          const origin = `${dev || host.split(":")[0]!.endsWith(".localhost") ? "http" : "https"}://${host}`;
+          const hostname = host.split(":", 1)[0]!;
+          const protocol = dev || hostname.endsWith(".localhost") ? "http" : "https";
+          const origin = `${protocol}://${host}`;
           if (target === "bedrock" && request.method === "GET" && url.pathname === "/healthz") {
             const viable = databaseReadable(db.db, "pebbles");
             return new Response(viable ? "bedrock-health-v1\n" : "bedrock-unavailable-v1\n", { status: viable ? 200 : 503, headers: { "cache-control": "no-store, max-age=0", "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" } });
           }
-          if (target === "bedrock" || host.split(":")[0] === "127.0.0.1" && url.pathname.startsWith("/api/")) {
+          if (target === "bedrock" || hostname === "127.0.0.1" && url.pathname.startsWith("/api/")) {
             if (request.method === "GET" && url.pathname === "/") return dashboard(request, origin, config, db, sessions, dev);
             if (request.method === "POST" && url.pathname === "/sign-out") return signOut(auth.logout(request, origin));
             if (dev && url.pathname === "/_bedrock/dev-login") return await auth.devLogin(request, origin);
@@ -103,7 +113,7 @@ export async function startDaemon(options: StartDaemonOptions = {}) {
             if (url.pathname.startsWith("/api/")) server.timeout(request, 0);
             return await api(request);
           }
-          if (target === "auth" && host.split(":")[0] === `auth.${config.domain}`) return await auth.handle(request, origin);
+          if (target === "auth" && hostname === `auth.${config.domain}`) return await auth.handle(request, origin);
           if (!target || ["auth", "www"].includes(target)) return notFound(request);
           if (url.pathname === "/_bedrock/session" && db.get(target)) return await links.handle(request, origin, target);
           if (["/_bedrock/errors", "/_bedrock/metrics"].includes(url.pathname)) {
@@ -113,7 +123,7 @@ export async function startDaemon(options: StartDaemonOptions = {}) {
             requireOrigin(request, origin);
             // Access is read from the retained release rather than asking a sleeping child.
             const access = supervisor.child(target)?.access ?? (record ? (await Bun.file(join(record.release, ".bedrock-idle.json")).json().catch(() => null))?.access ?? "creators" : "public");
-            enforceAccess(access, sessions.resolve(cookieToken(request))?.user ?? null, config.creators);
+            enforceAccess(access, sessions.resolve(cookieToken(request), false)?.user ?? null, config.creators);
             request.headers.delete("cookie"); request.headers.delete("authorization");
             if (url.pathname === "/_bedrock/metrics") {
               const metrics = supervisor.child(target)?.metrics ?? (record ? (await Bun.file(join(record.release, ".bedrock-idle.json")).json().catch(() => null))?.metrics : {}) ?? {};
@@ -121,7 +131,8 @@ export async function startDaemon(options: StartDaemonOptions = {}) {
             }
             return await ingestErrors(request, target, telemetry.errors);
           }
-          if (telemetry.enabled && (supervisor.child(target) || db.get(target) || options.devPebble?.name === target)) observation = telemetry.begin(target, request.method, url.pathname, request.headers.get("upgrade")?.toLowerCase() === "websocket" ? "websocket" : url.pathname.startsWith("/_bedrock/") ? "control" : "ordinary");
+          const websocket = request.headers.get("upgrade")?.toLowerCase() === "websocket";
+          if (telemetry.enabled && (supervisor.child(target) || db.get(target) || options.devPebble?.name === target)) observation = telemetry.begin(target, request.method, url.pathname, websocket ? "websocket" : url.pathname.startsWith("/_bedrock/") ? "control" : "ordinary");
           // Cold starts may exceed Bun's default request timeout on a slow disk.
           server.timeout(request, 0);
           let child;
@@ -135,15 +146,13 @@ export async function startDaemon(options: StartDaemonOptions = {}) {
           }
           observation?.route(child.publicRoutes);
           if (dev && url.pathname === "/_bedrock/dev-login") return await auth.devLogin(request, origin);
-          const websocket = request.headers.get("upgrade")?.toLowerCase() === "websocket";
           if (!websocket && matchesPublicRoute(child.publicRoutes, request.method, url.pathname)) {
             request.headers.delete("cookie");
             request.headers.delete("authorization");
             for (const name of [...request.headers.keys()]) if (name.startsWith("x-bedrock-")) request.headers.delete(name);
-            server.timeout(request, 0);
             const complete = supervisor.activity(child);
             proxied = true;
-            return await proxyHttp(request, child.port, child.releaseId, complete, { "x-forwarded-proto": new URL(origin).protocol.slice(0, -1) }, observation);
+            return await proxyHttp(request, child.port, child.releaseId, complete, { "x-forwarded-proto": protocol }, observation);
           }
           if (child.oauth && !websocket && isOAuthMachinePath(url.pathname)) {
             request.headers.delete("cookie");
@@ -152,11 +161,11 @@ export async function startDaemon(options: StartDaemonOptions = {}) {
             for (const name of [...request.headers.keys()]) if (name.startsWith("x-bedrock-")) request.headers.delete(name);
             const complete = supervisor.activity(child);
             proxied = true;
-            return await proxyHttp(request, child.port, child.releaseId, complete, { "x-forwarded-proto": new URL(origin).protocol.slice(0, -1) }, observation);
+            return await proxyHttp(request, child.port, child.releaseId, complete, { "x-forwarded-proto": protocol }, observation);
           }
-          const hasSessionCookie = (request.headers.get("cookie") ?? "").split(";").some(part => part.trim().split("=", 1)[0] === "bedrock_session");
+          const hasSessionCookie = request.headers.get("cookie")?.split(";").some(part => part.trim().split("=", 1)[0] === "bedrock_session") ?? false;
           const bearer = !hasSessionCookie && request.headers.get("authorization")?.startsWith("Bearer brk_") === true;
-          const token = cookieToken(request);
+          const token = hasSessionCookie ? cookieToken(request) : null;
           const session = sessions.resolve(token, !websocket);
           if (url.pathname === "/_bedrock/logout" && request.method === "POST") return auth.logout(request, origin);
           if (url.pathname === "/_bedrock/sign-out" && request.method === "POST") return signOut(auth.logout(request, origin));
@@ -191,7 +200,7 @@ export async function startDaemon(options: StartDaemonOptions = {}) {
           // route that answers its challenge. Any cookie counts: a pebble may run its own cookie auth.
           if (needsOrigin && child.oauth && (request.headers.has("cookie") || request.headers.has("authorization"))) requireOrigin(request, origin);
           if (hasSessionCookie) request.headers.delete("authorization");
-          const identity = { ...(session ? signIdentity(session.user, deriveIdentitySecret(master, target)) : {}), "x-forwarded-proto": new URL(origin).protocol.slice(0, -1) };
+          const identity = { ...(session ? signIdentity(session.user, deriveIdentitySecret(master, target)) : {}), "x-forwarded-proto": protocol };
           if (websocket) {
             const complete = supervisor.activity(child);
             try {
@@ -204,7 +213,6 @@ export async function startDaemon(options: StartDaemonOptions = {}) {
               return response;
             } catch (error) { complete(); observation?.finish(request.signal.aborted ? "abort" : "failure"); throw error; }
           }
-          server.timeout(request, 0);
           const complete = supervisor.activity(child);
           proxied = true;
           const response = await proxyHttp(request, child.port, child.releaseId, complete, identity, observation);
@@ -258,6 +266,7 @@ export async function startDaemon(options: StartDaemonOptions = {}) {
           await alerts.close();
           await telemetry.close();
           db.close();
+          unlock();
         })();
       },
     };

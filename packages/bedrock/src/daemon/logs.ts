@@ -8,14 +8,17 @@ const MAX_PENDING_LINE = 64 * 1024;
 
 export class PebbleLogs {
   readonly path: string;
-  private secrets = new Set<string>();
+  private secrets: string[] = [];
   // Short values such as "300" or "true" would mangle ordinary log text, so they are not redacted.
   protect(values: string[]) {
-    for (const value of values) if (value.length >= MIN_SECRET_LENGTH) { this.secrets.add(value); this.secrets.add(JSON.stringify(value).slice(1, -1)); }
-    this.telemetry?.store.protect(this.telemetry.name, [...this.secrets].sort((a, b) => b.length - a.length));
+    const secrets = new Set(this.secrets);
+    for (const value of values) if (value.length >= MIN_SECRET_LENGTH) { secrets.add(value); secrets.add(JSON.stringify(value).slice(1, -1)); }
+    // Sort once per secret change so a shorter value never exposes the suffix of a longer one.
+    this.secrets = [...secrets].sort((a, b) => b.length - a.length);
+    this.telemetry?.store.protect(this.telemetry.name, this.secrets);
   }
   redact(value: string) {
-    for (const secret of [...this.secrets].sort((a, b) => b.length - a.length)) value = value.replaceAll(secret, "[REDACTED]");
+    for (const secret of this.secrets) value = value.replaceAll(secret, "[REDACTED]");
     return value;
   }
   private listeners = new Set<(chunk: Uint8Array) => void>();
@@ -39,19 +42,23 @@ export class PebbleLogs {
     }
     return stamped;
   }
+  // Include the line terminator during redaction in case a secret was loaded with a trailing newline.
+  private redactLine = (line: string) => this.redact(line + "\n").replace(/\n$/, "");
+  private emitLine(line: string, stream: string, run: string, redact?: (text: string) => string) {
+    const { store, name } = this.telemetry!;
+    const accepted = store.log(name, line, stream, run, redact);
+    if (accepted === false || !this.listeners.size) return;
+    const stamped = new TextEncoder().encode(`${new Date().toISOString()} ${accepted}\n`);
+    for (const listener of this.listeners) listener(stamped);
+  }
   write(chunk: Uint8Array, stream = "stdout", run = "") {
     if (this.telemetry) {
-      const text = this.redact(new TextDecoder().decode(chunk));
-      const lines = text.split("\n"); if (lines.at(-1) === "") lines.pop();
-      for (const line of lines) {
-        const accepted = this.telemetry.store.log(this.telemetry.name, line, stream, run);
-        if (accepted === false) continue;
-        const stamped = new TextEncoder().encode(`${new Date().toISOString()} ${accepted}\n`);
-        for (const listener of this.listeners) listener(stamped);
-      }
+      const lines = this.redact(new TextDecoder().decode(chunk)).split("\n");
+      if (lines.at(-1) === "") lines.pop();
+      for (const line of lines) this.emitLine(line, stream, run);
       return;
     }
-    if (this.secrets.size || this.timestamps) {
+    if (this.secrets.length || this.timestamps) {
       const text = this.redact(new TextDecoder().decode(chunk));
       chunk = new TextEncoder().encode(this.timestamps ? this.stamp(text) : text);
     }
@@ -80,15 +87,20 @@ export class PebbleLogs {
   }
   private async pumpTelemetry(stream: ReadableStream<Uint8Array>, source: string, run: string) {
     const decoder = new TextDecoder();
-    let pending = "", truncated = false, lastYield = performance.now();
+    let pending = "", bytes = 0, lastYield = performance.now();
     const consume = (text: string) => {
       const parts = text.split("\n");
       for (let i = 0; i < parts.length; i++) {
-        if (!truncated) {
-          pending += parts[i]!;
-          if (Buffer.byteLength(pending) > MAX_PENDING_LINE) { pending = Buffer.from(pending).subarray(0, MAX_PENDING_LINE).toString("utf8"); truncated = true; }
+        if (bytes < MAX_PENDING_LINE) {
+          const part = parts[i]!;
+          pending += part;
+          bytes += Buffer.byteLength(part);
+          if (bytes > MAX_PENDING_LINE) pending = Buffer.from(pending).subarray(0, MAX_PENDING_LINE).toString("utf8");
         }
-        if (i < parts.length - 1) { this.write(new TextEncoder().encode(pending + "\n"), source, run); pending = ""; truncated = false; }
+        if (i < parts.length - 1) {
+          this.emitLine(pending, source, run, this.secrets.length ? this.redactLine : undefined);
+          pending = ""; bytes = 0;
+        }
       }
     };
     for await (const chunk of stream) {
@@ -96,7 +108,7 @@ export class PebbleLogs {
       if (performance.now() - lastYield >= 4) { await Bun.sleep(1); lastYield = performance.now(); }
     }
     consume(decoder.decode());
-    if (pending) this.write(new TextEncoder().encode(pending), source, run);
+    if (pending) this.emitLine(this.redact(pending), source, run);
   }
   async pump(stream: ReadableStream<Uint8Array>, source = "stdout", run = "") {
     if (this.telemetry) return this.pumpTelemetry(stream, source, run);

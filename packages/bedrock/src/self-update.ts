@@ -33,9 +33,26 @@ export async function updateCheckout(options: { checkout?: string; run?: typeof 
   let output: string;
   try { output = await execute([platform === "win32" ? "git.exe" : "git", "pull", "--ff-only"], { cwd: checkout }); }
   catch (error) { throw new BedrockError("UPDATE_PULL_FAILED", `Could not fast-forward Bedrock. ${error instanceof Error ? redactOutput(error.message) : ""}`, "Resolve divergent history or Git connectivity on the server, then retry self-update."); }
-  output += "\n" + await execute([process.execPath, "install"], { cwd: checkout });
-  output += "\n" + await linkCheckout(checkout, execute);
   const after = await buildInfo(checkout, execute, platform);
   if (!after.commit) throw new BedrockError("CHECKOUT_REQUIRED", "Could not read the updated commit.", "Inspect the server checkout before restarting.");
+  async function install() {
+    output += "\n" + await execute([process.execPath, "install", "--frozen-lockfile"], { cwd: checkout });
+    output += "\n" + await linkCheckout(checkout, execute);
+  }
+  try { await install(); }
+  catch (failure) {
+    if (after.commit === before.commit) throw failure;
+    const current = await buildInfo(checkout, execute, platform);
+    const hint = `Check the checkout and reinstall dependencies for ${before.commit} before starting new children.`;
+    if (current.commit !== after.commit || current.branch !== before.branch || current.dirty !== false) {
+      throw new BedrockError("UPDATE_RECOVERY_REQUIRED", "Installation failed and the checkout changed during update.", hint);
+    }
+    try {
+      // Only rewind our own clean fast-forward. --keep refuses conflicting local edits.
+      await execute([platform === "win32" ? "git.exe" : "git", "reset", "--keep", before.commit], { cwd: checkout });
+      await install();
+    } catch { throw new BedrockError("UPDATE_RECOVERY_REQUIRED", "Installation and recovery both failed.", hint); }
+    throw new BedrockError("UPDATE_INSTALL_FAILED", "Installation failed. The previous revision was restored.", "Check package availability and disk space before retrying.");
+  }
   return { from: before.commit, to: after.commit, updated: before.commit !== after.commit, output: redactOutput(output.trim()) };
 }

@@ -7,10 +7,11 @@ export interface TableUsage {
 }
 
 // Ignore literals and comments so user data cannot masquerade as a table name.
-export function sqlTokens(sql: string): string[] {
-  const parts = sql.match(/--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]|[A-Za-z_][\w$]*|[.;]/g) ?? [];
-  return parts.filter(p => !p.startsWith("--") && !p.startsWith("/*") && !p.startsWith("'"))
-    .map(p => p.startsWith('"') ? p.slice(1, -1).replaceAll('""', '"')
+export function sqlTokens(sql: string, pragma = false): string[] {
+  const parts = sql.match(/--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]|[A-Za-z_][\w$]*|[0-9]+|[.;]/g) ?? [];
+  return parts.filter(p => !p.startsWith("--") && !p.startsWith("/*") && (pragma || !p.startsWith("'")))
+    .map(p => p.startsWith("'") ? p
+      : p.startsWith('"') ? p.slice(1, -1).replaceAll('""', '"')
       : p.startsWith("`") || p.startsWith("[") ? p.slice(1, -1) : p);
 }
 
@@ -64,7 +65,8 @@ export class TableTracker implements Logger {
         (token === "table" && lower.some(t => ["create", "drop", "alter"].includes(t)));
       if (!isTarget) continue;
       let offset = i + 1;
-      while (["or", "abort", "fail", "ignore", "replace", "rollback", "if", "not", "exists"].includes(lower[offset] ?? "")) offset++;
+      if (token === "update" && lower[offset] === "or" && ["abort", "fail", "ignore", "replace", "rollback"].includes(lower[offset + 1] ?? "")) offset += 2;
+      if (token === "table" && lower[offset] === "if") offset += lower[offset + 1] === "not" ? 3 : 2;
       if (lower[offset + 1] === ".") offset += 2;
       const name = this.known.get(lower[offset] ?? "");
       if (name) usage.writes.add(name);

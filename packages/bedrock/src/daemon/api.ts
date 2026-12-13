@@ -1,8 +1,9 @@
+import { backupState as readBackupState } from "../backup/state";
 import { suggestDaemonError } from "./suggestions";
 import { readConfig } from "./config";
 import { alertsApi } from "./alerts/api";
 import { errorApi } from "./errors/api";
-import { telemetryQuery, telemetryStatus } from "./telemetry/api";
+import { collectStatus, telemetryQuery } from "./telemetry/api";
 import { tokenCreator } from "./creator";
 import type { SessionLinks } from "../auth/session-links";
 import { join } from "node:path";
@@ -113,19 +114,19 @@ export function createApi(db: DaemonDatabase, releases: Releases, supervisor: Su
       value = await Promise.all(records().map(async record => ({ ...record, memory: await supervisor.memory(record.name), next_retry_at: supervisor.nextRetryAt(record.name), public_routes: supervisor.child(record.name)?.publicRoutes ?? await Bun.file(join(record.release, ".bedrock-public-routes.json")).json().catch(() => []), port: supervisor.child(record.name)?.port ?? null, pid: supervisor.child(record.name)?.process.pid ?? null })));
     } else if (request.method === "GET" && url.pathname === "/api/status") {
       const backupConfig = (await readConfig(db.home).catch(() => config))?.backup;
-      const backupState = await Bun.file(join(db.home, "backup-state.json")).json().catch(() => null);
-      const observations = new Map<string, unknown>();
+      const backupState = await readBackupState(db.home, backupConfig);
+      const visible = records();
       const measurable = new Set(supervisor.resourceGroups().map(group => group.pebble));
-      const custom = new Map<string, unknown>();
-      for (const record of records()) {
-        observations.set(record.name, await telemetryStatus(supervisor.telemetry, record.name, measurable.has(record.name)));
-        custom.set(record.name, await supervisor.telemetry?.customSummary(record.name).catch(() => ({ count: 0, last_seen: null })) ?? { count: 0, last_seen: null });
-      }
-      value = { ...maintenance?.info, instanceId, features: daemonFeatures, domain: config?.domain, user: db.tokenEmail(token) ?? "server creator token", creatorSignedIn: !scope && !!config?.creators.some(email => db.db.query("SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id WHERE u.email=? AND s.expires_at>? LIMIT 1").get(email, Date.now())), ...(!scope ? { tunnel: tunnelStatus() } : {}), pebbles: await Promise.all(records().map(async record => {
+      const observations = await collectStatus(supervisor.telemetry, visible, measurable);
+      value = { ...maintenance?.info, instanceId, features: daemonFeatures, domain: config?.domain, user: db.tokenEmail(token) ?? "server creator token", creatorSignedIn: !scope && !!config?.creators.some(email => db.db.query("SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id WHERE u.email=? AND s.expires_at>? LIMIT 1").get(email, Date.now())), ...(!scope ? { tunnel: tunnelStatus() } : {}), pebbles: await Promise.all(visible.map(async record => {
         const child = supervisor.child(record.name);
         let healthy = false;
-        if (child) try { healthy = (await fetch(`http://127.0.0.1:${child.port}/_bedrock/health`, { signal: AbortSignal.timeout(2000) })).ok; } catch {}
-        return { name: record.name, custom_metrics: custom.get(record.name), backup: { last_success_at: backupState?.pebbles?.[record.name] ?? null, interval_ms: backupConfig ? (backupConfig.intervalMinutes ?? 60) * 60000 : null }, readiness: supervisor.alerts?.status(record.name, record.status) ?? { state: "starting", observed_at: null }, telemetry: observations.get(record.name), memory: await supervisor.memory(record.name), status: record.status, next_retry_at: supervisor.nextRetryAt(record.name), healthy, provenance: record.provenance };
+        if (child) try {
+          const response = await fetch(`http://127.0.0.1:${child.port}/_bedrock/health`, { signal: AbortSignal.timeout(2000) });
+          healthy = response.ok;
+          await response.body?.cancel();
+        } catch {}
+        return { name: record.name, ...observations.get(record.name), backup: { last_success_at: backupState?.pebbles?.[record.name] ?? null, interval_ms: backupConfig ? (backupConfig.intervalMinutes ?? 60) * 60000 : null }, readiness: supervisor.alerts?.status(record.name, record.status) ?? { state: "starting", observed_at: null }, memory: await supervisor.memory(record.name), status: record.status, next_retry_at: supervisor.nextRetryAt(record.name), healthy, provenance: record.provenance };
       })) };
     } else if (request.method === "POST" && url.pathname === "/api/self-update" && maintenance) {
       value = await maintenance.update();

@@ -98,7 +98,10 @@ export interface Adapter {
   stop(): Promise<void>;
 }
 
-export const fail = (code: string, message: string, hint: string) => new BedrockError(code, message, hint);
+export const fail = (code: string, message: string, hint: string) => new BedrockError(code, message, hint, undefined, {
+  status: code === "AGENT_ACTOR_NOT_OWNER" ? 403
+    : code === "AGENTS_NOT_CONFIGURED" || code === "AGENT_INTERRUPTED" ? 503 : undefined,
+});
 
 /** A run in a profile used something the profile forbids. The run is stopped: an answer made with extra reach is not returned. */
 export const violation = (provider: Provider, what: string) =>

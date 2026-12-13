@@ -83,3 +83,31 @@ test("backup setup keeps credentials in a separate private file and validates re
     expect((await backupSetup(temp.dir, { type: "fs", directory: temp.dir, keep: 3 })).target).toMatchObject({ keep: 3 });
   } finally { temp.cleanup(); }
 });
+
+test("reused blobs are verified, and one bad manifest blocks pruning but allows explicit recovery", async () => {
+  const f = await fixture();
+  try {
+    await Bun.write(join(f.data, "docs/report"), "day one");
+    const capture = (day: number) => snapshot(f.target, "notes", join(f.data, "db.sqlite"), join(f.data, "files"), new Date(Date.UTC(2026, 0, day)), { directories: ["docs"] });
+    const first = await capture(1);
+    const blob = "pebbles/notes/files/" + first.directories!.docs![0]!.sha256;
+    await f.target.put(blob, new Uint8Array([0]));
+    const second = await capture(2);
+    expect(new TextDecoder().decode(await f.target.get(blob))).toBe("day one");
+    await f.target.put("pebbles/notes/manifests/broken.json", new TextEncoder().encode("{"));
+    await expect(prune(f.target, "notes", 1)).rejects.toMatchObject({ code: "BACKUP_CORRUPT" });
+    expect(await f.target.exists(first.db)).toBe(true);
+    f.database.close();
+    await restoreData(f.target, "notes", f.data, second.timestamp);
+    expect(await Bun.file(join(f.data, "docs/report")).text()).toBe("day one");
+  } finally { f.database.close(); f.temp.cleanup(); }
+});
+
+test.skipIf(process.platform === "win32")("invalid descendant names never reach a published manifest", async () => {
+  const f = await fixture();
+  try {
+    await Bun.write(join(f.data, "docs/meeting 11:30"), "notes");
+    await expect(snapshot(f.target, "notes", join(f.data, "db.sqlite"), join(f.data, "files"), new Date(), { directories: ["docs"] })).rejects.toMatchObject({ code: "INVALID_BACKUP_DIRECTORY" });
+    expect(await manifests(f.target, "notes")).toEqual([]);
+  } finally { f.database.close(); f.temp.cleanup(); }
+});

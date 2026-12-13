@@ -53,8 +53,7 @@ const Body = v.object({
   effort: v.optional(v.pipe(v.string(), v.regex(/^[a-z][a-z0-9_-]{0,31}$/, "Effort must be a level name such as low or high."))),
   schema: v.optional(v.record(v.string(), v.unknown())),
   timeoutMs: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1000), v.maxValue(45 * MINUTE)), 2 * MINUTE),
-  /** The person whose action started the run, or null for a job. */
-  actor: v.optional(v.nullable(v.object({ email: v.string() })), null),
+  actor: v.union([v.object({ email: v.string() }), v.literal("job")]),
   reasoning: v.optional(v.boolean()),
   images: v.optional(v.pipe(
     v.array(v.object({ mime: v.picklist(IMAGE_MIMES), data: v.pipe(v.string(), v.minLength(1), v.maxLength(IMAGE_CHARS), v.regex(/^[A-Za-z0-9+/]+={0,2}$/, "Image data must be base64 without a data: prefix.")) })),
@@ -79,7 +78,7 @@ export class Runs {
   private live = new Set<AbortController>();
   private stopping = false;
   private listed: Partial<Record<Provider, { until: number; value: Promise<ModelInfo[]> }>> = {};
-  private statusCache?: { at: number; value: Promise<Record<Provider, ProviderStatus & { load: Gate["load"] }>> };
+  private statusCache?: { at: number; value: Promise<Record<Provider, ProviderStatus>> };
 
   /** Questions agents are waiting on, by id, with the caller allowed to answer them. */
   private questions = new Map<string, { caller: string; resolve(answers: RunAnswers | null): void }>();
@@ -97,9 +96,9 @@ export class Runs {
   async handle(request: Request, ctx: DetachedContext): Promise<Response> {
     try {
       const parsed = v.safeParse(Body, await request.json().catch(() => null));
-      if (!parsed.success) throw fail("INVALID_AGENT_RUN", `The run request is not valid: ${parsed.issues[0].message}`, "Send { prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor?, images?, reasoning? }.");
+      if (!parsed.success) throw fail("INVALID_AGENT_RUN", `The run request is not valid: ${parsed.issues[0].message}`, "Send { prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor, images?, reasoning? }.");
       const { actor, images, mcpServers, workspace, web, session, ...rest } = parsed.output;
-      this.checkActor(ctx, actor);
+      this.checkOwner(ctx, actor);
       const caller = ctx.token?.name ?? ctx.user?.email ?? "unknown";
       if (rest.profile === "agent" && !this.agentCallers.has(caller)) {
         throw fail("AGENT_PROFILE_FORBIDDEN", "The agent profile gives a model an unsandboxed shell on this host; this caller may not use it.", "The owner can list the calling token's name in the agents secret AGENTS_AGENT_CALLERS.");
@@ -116,25 +115,30 @@ export class Runs {
         ...(mcpServers && Object.keys(mcpServers).length ? { mcpServers } : {}),
         ...(workspace ? { workspace } : {}), ...(web !== undefined ? { web } : {}), ...(session ? { session } : {}),
       };
+      this.checkOwner(ctx, actor);
       return this.stream(run as RunRequest, caller, ctx, request.signal);
     } catch (error) {
       const known = error instanceof BedrockError ? error : fail("AGENT_FAILED", (error as Error).message, "Check `bedrock logs agents`.");
-      const status = known.code === "AGENT_ACTOR_NOT_OWNER" || known.code === "AGENT_PROFILE_FORBIDDEN" ? 403 : known.code === "INVALID_AGENT_RUN" || known.code === "AGENT_EFFORT_UNSUPPORTED" ? 400 : 500;
+      const status = known.code === "AGENT_ACTOR_NOT_OWNER" || known.code === "AGENT_PROFILE_FORBIDDEN" ? 403 : known.code === "INVALID_AGENT_RUN" || known.code === "AGENT_EFFORT_UNSUPPORTED" ? 400
+        : known.code === "AGENTS_NOT_CONFIGURED" || known.code === "AGENT_INTERRUPTED" ? 503 : 500;
       return Response.json({ ok: false, error: known.toJSON() }, { status });
     }
   }
 
-  status() {
+  async status(ctx: DetachedContext) {
+    this.checkOwner(ctx);
     if (!this.statusCache || Date.now() - this.statusCache.at > MINUTE) {
-      const value = Promise.all(PROVIDERS.map(async name => [name, { ...await this.adapters[name].status(), load: this.gates[name].load }] as const))
-        .then(entries => Object.fromEntries(entries) as Record<Provider, ProviderStatus & { load: Gate["load"] }>);
+      const value = Promise.all(PROVIDERS.map(async name => [name, await this.adapters[name].status()] as const))
+        .then(entries => Object.fromEntries(entries) as Record<Provider, ProviderStatus>);
       this.statusCache = { at: Date.now(), value };
     }
-    return this.statusCache.value;
+    const statuses = await this.statusCache.value;
+    return Object.fromEntries(PROVIDERS.map(name => [name, { ...statuses[name], load: this.gates[name].load }]));
   }
 
   /** The models each vendor offers, kept for ten minutes. A vendor that cannot list them offers none. */
-  async models() {
+  async models(ctx: DetachedContext) {
+    this.checkOwner(ctx);
     const lists = await Promise.all(PROVIDERS.map(async name => [name, await this.list(name)] as const));
     return Object.fromEntries(lists) as Record<Provider, ModelInfo[]>;
   }
@@ -182,19 +186,16 @@ export class Runs {
   async stop() {
     this.stopping = true;
     for (const run of this.live) run.abort();
-    for (let i = 0; i < 100 && this.live.size > 0; i++) await Bun.sleep(20);
+    const deadline = Date.now() + 9000;
     await Promise.all(Object.values(this.adapters).map(adapter => adapter.stop()));
+    while (this.live.size && Date.now() < deadline) await Bun.sleep(20);
   }
 
-  /**
-   * The vendors' subscription terms let a plan answer its owner's requests, not other people's. The owner is
-   * the AGENTS_OWNER email; without it, whoever minted the calling token. Both the token's user and the person
-   * who started the run must be the owner. Jobs (no actor) act for the token's user.
-   */
-  private checkActor(ctx: DetachedContext, actor: { email: string } | null) {
-    const same = (a: string | undefined, b: string | undefined) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
-    const owner = this.owner ?? ctx.user?.email;
-    if (!same(ctx.user?.email, owner) || (actor && !same(actor.email, owner))) {
+  private checkOwner(ctx: DetachedContext, actor?: { email: string } | "job") {
+    if (this.stopping) throw fail("AGENT_INTERRUPTED", "The provider is stopping.", "Retry after the restart.");
+    const owner = this.owner?.trim().toLowerCase();
+    if (!owner) throw fail("AGENTS_NOT_CONFIGURED", "No agent owner is configured.", "Set AGENTS_OWNER on the agents pebble and restart it.");
+    if (ctx.user?.email?.toLowerCase() !== owner || (actor && actor !== "job" && actor.email.toLowerCase() !== owner)) {
       throw fail("AGENT_ACTOR_NOT_OWNER", "Agent runs use the host owner's AI subscriptions and only run for the owner.", "Sign in as the owner, or hide this feature from other users.");
     }
   }
@@ -214,6 +215,7 @@ export class Runs {
 
   /** Answers a question an agent run is waiting on. Only the caller that started the run may answer. */
   async answer(request: Request, ctx: DetachedContext): Promise<Response> {
+    this.checkOwner(ctx);
     const parsed = v.safeParse(Answer, await request.json().catch(() => null));
     if (!parsed.success) return Response.json({ ok: false, error: fail("INVALID_AGENT_ANSWER", `The answer is not valid: ${parsed.issues[0].message}`, "Send { question, answers: { <question id>: [labels or text] } }.").toJSON() }, { status: 400 });
     const waiting = this.questions.get(parsed.output.question);
@@ -265,7 +267,16 @@ export class Runs {
     const encoder = new TextEncoder();
     const body = new ReadableStream<Uint8Array>({
       start: controller => {
-        const write = (text: string) => { try { controller.enqueue(encoder.encode(text)); } catch { /* reader left */ } };
+        const write = (text: string) => {
+          if (controller.desiredSize === null) return;
+          const bytes = encoder.encode(text);
+          if (bytes.length > controller.desiredSize) {
+            controller.error(fail("AGENT_OUTPUT_LIMIT", "The response buffer is full.", "Read events promptly or request a shorter response."));
+            stop.abort();
+            return;
+          }
+          controller.enqueue(bytes);
+        };
         const send = (event: RunEvent) => write(JSON.stringify(event) + "\n");
         // A run can be silent for minutes (waiting for a slot, for the person's answer, for a long command); a blank
         // line now and then keeps the connection from timing out on the way (Bun's fetch gives up after 5 idle minutes).
@@ -273,7 +284,7 @@ export class Runs {
         void this.execute(run, caller, ctx, send, stop, gone).finally(() => { clearInterval(keepAlive); try { controller.close(); } catch { /* already closed */ } });
       },
       cancel: () => { clearInterval(keepAlive); stop.abort(); },
-    });
+    }, new ByteLengthQueuingStrategy({ highWaterMark: 8 * 1024 * 1024 }));
     return new Response(body, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-store" } });
   }
 
@@ -284,12 +295,13 @@ export class Runs {
     let model: string | null = run.model ?? null;
     let timedOut = false;
     const leave = () => stop.abort();
-    gone.addEventListener("abort", leave, { once: true });
+    if (gone.aborted) leave(); else gone.addEventListener("abort", leave, { once: true });
     this.live.add(stop);
     let release: (() => void) | undefined;
     let timer: Timer | undefined;
     try {
       release = await this.gates[run.provider].enter(run.timeoutMs > LONG_MS, stop.signal);
+      if (stop.signal.aborted) throw fail("AGENT_CANCELLED", "The run was cancelled.", "Start it again if needed.");
       began = Date.now();
       timer = setTimeout(() => { timedOut = true; stop.abort(); }, run.timeoutMs);
       const sent = (event: RunEvent) => {

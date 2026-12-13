@@ -150,3 +150,31 @@ test("SQLITE_FULL rolls back safely, serves reads and recovers without restartin
     expect((await execute("query", "count", null, request)).value).toEqual({ n: 1 });
   } finally { await execute.close(); database.close(); temp.cleanup(); }
 });
+
+test("HTTP functions serialize once before commit, roll back failures and replay recorded responses", async () => {
+  const temp = tempDirectory(), database = openDatabase(temp.dir);
+  database.sqlite.exec("CREATE TABLE writes (n INTEGER)");
+  let serializations = 0;
+  const execute = createExecutor(definePebble({
+    name: "test",
+    mutations: {
+      once: mutation(({ db }) => {
+        db.run("INSERT INTO writes VALUES (1)");
+        return { toJSON() { return { calls: ++serializations, inTransaction: database.sqlite.inTransaction }; } };
+      }),
+      bad: mutation(({ db }) => { db.run("INSERT INTO writes VALUES (2)"); return 1n; }),
+      safe: mutation(({ db }) => { db.run("INSERT INTO writes VALUES (3)"); return ["saved"]; }),
+    },
+  }), database);
+  const call = (name: string, key?: string) => functionHandler(execute, "mutation")(Object.assign(new Request("http://localhost/", {
+    method: "POST", body: "null", headers: key ? { "idempotency-key": key } : {},
+  }), { params: { name } }));
+  try {
+    expect(await (await call("once")).json()).toEqual({ ok: true, value: { calls: 1, inTransaction: true } });
+    expect(serializations).toBe(1);
+    expect((await call("bad")).status).toBe(500);
+    for (let attempt = 0; attempt < 2; attempt++)
+      expect(await (await call("safe", "retry")).json()).toEqual({ ok: true, value: ["saved"] });
+    expect(database.sqlite.query("SELECT n FROM writes ORDER BY n").all()).toEqual([{ n: 1 }, { n: 3 }]);
+  } finally { await execute.close(); database.close(); temp.cleanup(); }
+});

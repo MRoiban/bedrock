@@ -22,6 +22,7 @@ export async function secretsCommand(parsed: Parsed, _json: boolean, options: { 
     const value = (options.tty ?? process.stdin.isTTY) ? await (options.prompt ?? promptSecret)(keys[0]!, false) : await (options.stdin ?? (() => Bun.stdin.text()))();
     body.set = { [keys[0]!]: value };
   }
+  if (action === "unset" && !flags["--yes"]) throw new BedrockError("CONFIRM_REQUIRED", "Removing secrets changes the next launch.", "Run bedrock secrets unset <pebble> <NAME> --yes to confirm.");
   if (action === "unset") body.unset = keys;
   if (flags["--restart"]) body.restart = true;
   const response = await (options.request ?? call)(flags, `/api/pebbles/${name}/secrets`, action === "ls" ? {} : { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { BedrockError } from "../error";
 import { fakeBrowser } from "../client/browser-fake";
-import { watchUser, type UserState } from "./user";
+import { checkUser, watchUser, type UserState } from "./user";
 
 const drain = async () => { for (let n = 0; n < 10; n++) await Promise.resolve(); };
 const user = { id: "me", name: "Me", email: "me@test" };
@@ -45,4 +45,24 @@ test("user retry queues one immediate attempt while a request is in flight and c
   watcher.retry(); watcher.retry(); expect(calls).toBe(1);
   resolve(user); await drain(); expect(calls).toBe(2);
   watcher.close(); resolve(null); await drain(); expect(states).toHaveLength(1);
+});
+
+test("account checks share only a simultaneous mount for the same client", async () => {
+  let calls = 0;
+  let resolve!: (value: typeof user) => void;
+  const client = { user() {
+    calls++;
+    return calls === 1 ? new Promise<typeof user>(done => { resolve = done; }) : Promise.resolve(null);
+  } };
+  const menu = checkUser(client);
+  const gate = checkUser(client);
+  expect(calls).toBe(1);
+  expect(menu).toBe(gate);
+  expect(await checkUser({ user: async () => null })).toBeNull();
+  // A later check must see a sign-out, even when the previous request is still in flight.
+  expect(await checkUser(client)).toBeNull();
+  resolve(user);
+  expect(await gate).toEqual(user);
+  expect(await checkUser(client)).toBeNull();
+  expect(calls).toBe(3);
 });

@@ -1,7 +1,8 @@
 # Building pebbles with Bedrock
 
-Requires Bun ≥ 1.2, TypeScript and ESM. Run everything with Bun: the package ships
-TypeScript source. `pebble.ts` default-exports `definePebble(...)` and is the single
+Requires Bun ≥ 1.2, TypeScript and ESM. Use Bun ≥ 1.2.3 on development and daemon
+hosts because earlier builds ignore the HTTP routes. The package ships TypeScript
+source. Run everything with Bun. `pebble.ts` default-exports `definePebble(...)` and is the single
 source of truth. The repository's `ARCHITECTURE.md` holds principles;
 `docs/reference.md` holds implementation detail. This guide ships in the package; `llms.txt` is a short index.
 
@@ -155,7 +156,10 @@ heuristic to declare background work: model it as a job or service.
 `mutation(standardSchema, fn)`, and `mutation({ args, idempotencyKey?, run })` retain argument/result types. Standard Schema v1
 validation may be async and transform input. Function names start with a letter,
 then letters/digits/underscores; prototype names are rejected. Results must be
-JSON-serializable: Dates cross the wire as strings, `undefined` becomes `null`.
+JSON-serializable. Dates cross the wire as strings and `undefined` becomes `null`.
+Bedrock prepares the HTTP result before commit. A serialization error rolls back
+the write. Keep `toJSON` free of side effects, including when a mutation also
+records its result for idempotent replay.
 
 Handlers receive `FunctionContext`:
 
@@ -185,6 +189,11 @@ service, then use `ctx.write` for the database part (see Detached routes and
 jobs). Do not open nested transactions or schedule
 detached writes after your handler returns. External network side effects cannot
 be rolled back with SQLite.
+
+Finalize raw `db.$client.prepare()` statements when finished. Bedrock closes
+outstanding statements at shutdown, including on older Bun versions that leave
+them open. If `DATABASE_CLOSE_FAILED` persists, check for cursors still held by
+services and upgrade Bun.
 
 Pebble commits normally leave WAL checkpointing to a short-lived Bun Worker at
 about 1,000 pages. There is no checkpoint option. Readers and `VACUUM INTO`
@@ -297,7 +306,12 @@ Rebuilds drop the table's triggers, so recreate them in the same migration.
 `bedrock db plan` previews pending SQL; `bedrock db migrate` applies it locally.
 Dev/deploy apply migrations automatically. Never edit applied SQL: checksums are
 recorded in `_bedrock_migrations`. Put each schema change in a new migration.
-Bedrock owns migration transaction boundaries.
+Bedrock atomically applies the pending batch. Keep all applied files and give
+new files later names. Check merged migrations on populated data when warned about order. A batch that requests disabled foreign keys runs without
+automatic cascades and checks references after every file. While an older
+release is enabled, Bedrock rejects table and column removals. Keep other
+changes compatible with both versions. Successful migrations persist if a later
+startup step fails. Stop the pebble first for an incompatible maintenance change.
 
 Deploy archives exclude `node_modules`, `.bedrock`, `.git`, `._*`, `.DS_Store`,
 `.env` and `.env.*` at every depth, plus the archive itself. `.envoy/` and
@@ -689,7 +703,15 @@ upload. `POST .../uploads/<uid>/complete`
 accepts no body or `{ sha256 }`. Digests are lowercase hex SHA-256; if declared at
 start or completion, each must match the assembled bytes or completion throws
 `UPLOAD_CHECKSUM_MISMATCH`. Size is always verified. Upload state expires after
-24 hours and survives restarts.
+24 hours and survives restarts. A failed commit keeps completed chunks available
+for retry. Successful completion stores a receipt in the same transaction. Retrying
+completion with the same upload ID returns the same file while it exists. An
+explicit cancel still removes an unfinished upload. Startup isolates malformed
+manifests. Cleanup runs hourly and at upload creation. Token-backed uploads keep
+their original hook identity and recheck the grant at commit.
+A failed server-side `storage.put` aborts the transaction even if its caller
+catches the error. A service called inside a slot must use the current context.
+Awaiting another read or write on the same queue raises `NESTED_SLOT`.
 
 ## Jobs
 
@@ -705,7 +727,10 @@ Cron has five fields: minute (0–59), hour (0–23), day (1–31), month (1–1
 (0–7, 0/7 Sunday). Supports numbers, `*`, comma lists, inclusive ranges, `/steps`;
 `5/20` means 5,25,45. Uses local server time. If both day and weekday are restricted,
 either matching is sufficient (traditional cron). No named weekdays/months,
-seconds field or catch-up. The daemon persists execution history and expected deadlines. Each process schedules
+seconds field or catch-up. The daemon persists execution history and expected deadlines.
+Production scheduling waits for release selection and exclusive startup. A job
+claims its minute in SQLite before running so a restart cannot repeat it.
+A crash after the claim can skip that run. Each process schedules
 once per observed minute; skipped minutes are not replayed. DST follows the local
 clock: missing local minutes are skipped and repeated local minutes can run twice.
 
@@ -760,7 +785,7 @@ routes: { "POST /api/rewrite": detached(async (request, _server, ctx) => {
   const { text } = await request.json();
   const answer = await agents.run({
     prompt: `Rewrite this more plainly:\n\n${text}`,
-    user: ctx.user,                 // required: who asked. Pass null from a job.
+    user: ctx.user,                 // anonymous requests are refused
     schema: { type: "object", properties: { rewrite: { type: "string" } }, required: ["rewrite"], additionalProperties: false },
     signal: request.signal,         // the run stops when the browser goes away
   });
@@ -768,8 +793,8 @@ routes: { "POST /api/rewrite": detached(async (request, _server, ctx) => {
 }) },
 ```
 
-Options: `provider` (`"codex"` default, `"claude"`, `"antigravity"`), `profile` (`"text"` default: the agent sees
-only your prompt; `"web"`: it may also search the web; Antigravity has no `web`), `model`, `effort`
+Options include `provider` (`"codex"` by default or `"claude"`), `profile` (`"text"` default: the agent sees
+only your prompt; `"web"`: it may also search the web), `model`, `effort`
 (one of the `efforts` that `agents.models()` lists for the model; any other throws `AGENT_EFFORT_UNSUPPORTED`,
 and a model with no `efforts` runs without one), `schema` (JSON Schema, answer returned parsed as `value`), `timeoutMs` (default 2 minutes, at
 most 45), `images` (up to 16 `{ mime, data }`: base64 PNG/JPEG/WebP/GIF without a `data:` prefix, 20 MB each,
@@ -784,20 +809,26 @@ to continue an earlier run (forked; sessions idle 26 h are deleted, `AGENT_SESSI
 `agents.status()` tells you which providers can run and why not; `agents.models()` lists each provider's models
 (`{ id, name, description?, efforts, defaultEffort?, images, default? }`) for a picker. Codex also lists ChatGPT
 Web models (`chatgpt-web/...`) when the provider has `AGENTS_CODEX_WEB_HOME` set.
+Status includes live queue counts and vendor details cached for up to one minute. Antigravity remains disabled.
 
 Rules:
 
 - Call it from a detached route, a `{ transaction: false }` job, a socket or a service: a run takes seconds to
   minutes and must never hold a database slot.
-- Runs use the host owner's AI subscriptions and only run for the owner (the provider's `AGENTS_OWNER`). A run started by anyone else throws
-  `AGENT_ACTOR_NOT_OWNER`: hide AI features from other users rather than passing `user: null`.
-- There are no threads. Put the history you need in the prompt (and its pictures in `images`), and keep it in your own tables.
-- Agents get no tools from your pebble and cannot touch files. Fetch what the agent needs and put it in the prompt.
+- Runs, answers, models and status require the provider's `AGENTS_OWNER` email. For user actions always pass `user: ctx.user`.
+  Anonymous or non-owner runs throw `AGENT_ACTOR_NOT_OWNER`. Hide AI features from other users.
+  For an owner job use `agents.run({ prompt, job: true })`. Never forward a client-supplied job flag or actor.
+- For text and web runs, keep history in your tables and include it in the prompt.
+- Text and web runs have no shell or file tools. Supply only the MCP servers a run needs. The agent profile has full host access.
 - Errors are `BedrockError`s with codes such as `AGENT_BUSY`, `AGENT_TIMEOUT`, `AGENT_RATE_LIMITED`,
   `AGENT_SIGNED_OUT`, `AGENT_UNAVAILABLE`, `AGENT_INTERRUPTED`, `AGENT_PROFILE_VIOLATION`; show the message, and
   retry only `AGENT_BUSY` and `AGENT_INTERRUPTED`.
 
-Setup, once per pebble (the owner runs this on the host):
+On the provider, set the required `AGENTS_OWNER` secret to the subscription owner's creator email and
+restart. Codex refuses a home containing `AGENTS.md` or `AGENTS.override.md`. In that case sign in to a
+clean Codex home and set `AGENTS_CODEX_HOME` on the provider.
+
+The owner then configures each caller on the host.
 
 ```sh
 bedrock pebble-token create agents --name <pebble> --permissions profile:caller --as <owner email> --json
@@ -1037,7 +1068,10 @@ createRoot(document.getElementById("root")!).render(
 
 All hooks need BedrockProvider. `useQuery` returns `{ data, error, isLoading, connection }`;
 `useMutation` returns `{ mutate, error, isPending }`; `useUser` returns
-`{ user, isLoading, error, retry }`; errors preserve the last user and retry with backoff.
+`{ user, isLoading, error, retry }`. Errors preserve the last user and retry with backoff.
+A menu and sign-in gate mounting together share one account check for the same
+client. Later mounts check again. Changing the provider client hides the previous
+user and query results immediately.
 `useConnection()` returns the client connection state. `useUpload<typeof pebble>("attachments")` returns
 `{ upload, progress, error, isUploading }` and passes all upload options through. Args without a schema are `undefined`.
 HTML references `./app.tsx` with a module script; Bun bundles it. Keep `react` and
@@ -1050,7 +1084,15 @@ No setup is needed unless the pebble has its own `bunfig.toml`; then list
 Combobox and DatePicker; overlays such as Dialog, Sheet, Menu, Popover, Tooltip
 and Command; collections such as Listbox, Tree, VirtualList and Table; layout
 such as Stack, Panel, Toolbar and SplitView) and AppShell, UserMenu, SignInGate,
-UploadButton. Import its stylesheet once; no Tailwind setup is needed.
+UploadButton. Import its stylesheet once. No Tailwind setup is needed.
+
+`AppShell` is optional. It aligns the header and content and includes a keyboard
+skip link. Pass a `className`, `style`, `dir` or other div attributes. A class
+such as `.notebook { --bedrock-content-width: 46rem; --bedrock-gutter: 1rem; }`
+adjusts the shared column and side spacing. Keep your layout in app CSS, as in
+the React starter's `web/styles.css`. Ordinary unlayered rules override Bedrock's
+layer. Compose Onyx controls directly if you need your own header or navigation.
+
 `UploadButton<typeof pebble>` takes `bucket="attachments"` and
 `onUpload={metadata => ...}`, with optional `accept`, `disabled`, `label`,
 `onError`, `onUploadingChange`. It uploads immediately; link the returned id in
@@ -1076,6 +1118,32 @@ the runtime every control is plain Onyx.
 Onyx and Golem come from published releases (`@mroiban/onyx`, `@mroiban/golem`); maintainers upgrade one by
 changing its release URL in `packages/ui/package.json`, then running `bun install`
 and `bun run build:css` in `packages/ui`.
+
+### Operational safeguards
+
+- Deploy preserves a compatible standalone `bun.lock` after removing host-owned
+  dependencies. Workspace and legacy locks may require fresh resolution.
+  `.bedrock-install.json` records host provenance, Bun and the resolved lock hash.
+  First-party imports still follow the host checkout. Daemon and child verify
+  the IPC protocol. Restart the daemon after updating the host. A failed
+  self-update tries to restore and reinstall the previous revision only when
+  the checkout is still clean and unchanged since the fast-forward.
+- During boot, requests and lifecycle actions join pending startup. Stop cancels
+  stale launches. Shutdown closes scheduler admission before stopping services.
+  Data relocation requires exclusive ownership of the home and checks the source
+  again before switching. Remove abandoned staging directories only after inspection.
+- A successful save still reports refresh errors through the subscription.
+  A later equal value clears the error. The SDK disregards older HTTP refreshes
+  after socket delivery and shares one retry budget across transports.
+- Agent concurrency must be a whole number from 1 to 16. Timed-out RPC children
+  are retired. Provider streams buffer up to 8 MiB. On Windows, process-tree
+  termination is best effort. A CLI helper can survive if its parent exits first.
+- Alert setup pairs the bearer with its destination. Restart after changing
+  receivers. Planned downtime resets expected job deadlines. Impossible cron
+  schedules have no expected occurrence. A restarted alert Worker preserves
+  known active runs. Gauge catch-up is limited to 60 seconds per observation,
+  with omitted seconds counted as `gauge_seconds`. Stream classification transfers
+  up to the last minute of pre-header occupancy. Error batches commit together.
 
 ## Host operations and backups
 
@@ -1166,7 +1234,7 @@ bedrock dev
 bedrock deploy             # prints/opens URL; --no-open disables opening
 bedrock whoami
 bedrock status --json
-bedrock self-update        # local clean checkout: git pull --ff-only, bun install, bun link, service restart
+bedrock self-update        # local clean checkout: git pull --ff-only, bun install --frozen-lockfile, bun link, service restart
 bedrock self-update --remote # logged-in daemon: update, restart, poll new boot/commit (120 s)
 bedrock backup run
 bedrock backup ls notes --json
@@ -1279,7 +1347,12 @@ db key/checksum, file id→SHA-256, package version and migration name/hash list
 Manifests publish last. Retention keeps the newest `keep` snapshots (default 24)
 and collects blobs unreferenced by retained manifests. Failed uploads may leave
 orphans until the next successful pruning pass. A concurrent file deletion may
-fail a live snapshot; the daemon logs it and retries at the next interval.
+fail a live snapshot. Failures are isolated per pebble, including during
+deploys. The next full retry is due within five minutes or one interval.
+Changing the destination resets recorded successes. Capture checks descendant
+names and verifies existing content before reuse. A release without backup
+metadata must start once before backup. Repair unreadable manifests before
+pruning. Use an intact snapshot's exact timestamp for recovery.
 
 Configure plain directory trees with
 `definePebble({ backup: { directories: ["workspaces"], exclude: ["**/node_modules/**"] }, ... })`.
@@ -1302,7 +1375,7 @@ stages a data directory beside the old one, renames the old one to
 `data.before-restore-<timestamp>-<suffix>`, and starts the currently selected
 release. Retained old data is not automatically removed. The two directory
 renames run while stopped; a host crash between them requires selecting the
-preserved directory manually. Restore can reapply current-code migrations; choose
+preserved directory manually. A `data.restore-pending` marker guards the gap. Restore can reapply current-code migrations; choose
 compatible code before restoring an older schema. Releases, config and credentials
 are not included in snapshots. Daemon DB recovery requires an offline procedure;
 there is no live daemon identity restore command.
@@ -1573,7 +1646,12 @@ hibernate, stop and deploy/retire.
 
 The daemon's Worker owns `$BEDROCK_HOME/observability.sqlite`; it stays on the
 home filesystem across `dataDir` moves and is excluded from backups. Writes
-batch every second/256 records in a bounded queue and never hold up serving.
+batch every second or 256 records in a bounded queue and never hold up serving.
+Status drains the queue once for all visible pebbles. The Worker merges all
+traffic classes over the same five-minute range and returns compact summaries.
+The telemetry WAL can span batches. Leave it alongside the database. A truncating
+checkpoint runs before a batch when the WAL reaches 2 MiB on standard 4 KiB
+pages. An external reader that blocks a required checkpoint can cause drops.
 Byte budgets apply before time retention: total 512 MiB, logs 224, custom 32, events 64,
 metrics/resources 160, lifecycle 32. Metrics reserve 4/32/96/22/6 MiB for
 status/raw resources/minute/hour/day tiers; oldest rows within the affected tier
@@ -1618,7 +1696,8 @@ GET `/api/pebbles/:name/metrics|resources|lifecycle` require scoped `status`;
 ```sh
 bedrock secrets ls upty --json
 printf '%s' "$DISCORD_TOKEN" | bedrock secrets set upty DISCORD_TOKEN --restart
-bedrock secrets unset upty DISCORD_TOKEN --restart
+bedrock secrets unset upty DISCORD_TOKEN --yes --restart
+bedrock token revoke <id> --yes
 bedrock token create --name manager --pebbles "upty,bot-*" --actions deploy,lifecycle,logs,secrets,status,service-tokens --json
 ```
 

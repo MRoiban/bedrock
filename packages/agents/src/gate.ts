@@ -9,11 +9,14 @@ export class Gate {
   private long = 0;
   private waiting: { long: boolean; grant(): void }[] = [];
 
-  constructor(private cap: number, private queueMax = 16) {}
+  constructor(private cap: number, private queueMax = 16) {
+    if (!Number.isSafeInteger(cap) || cap < 1) throw fail("INVALID_AGENT_CAP", "Invalid provider concurrency.", "Use a positive integer.");
+  }
 
   get load() { return { running: this.running, waiting: this.waiting.length, cap: this.cap }; }
 
   async enter(long: boolean, signal: AbortSignal): Promise<() => void> {
+    if (signal.aborted) throw fail("AGENT_CANCELLED", "The run was cancelled.", "Start it again if needed.");
     if (!this.fits(long)) {
       if (this.waiting.length >= this.queueMax) throw fail("AGENT_BUSY", "Too many agent runs are already waiting.", "Retry in a moment.");
       await new Promise<void>((resolve, reject) => {

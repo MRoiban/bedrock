@@ -43,7 +43,7 @@ export class ErrorStore {
     if (result?.busy) throw new BedrockError("ERRORS_UNAVAILABLE", "Error storage has a pinned reader.", "Close external errors.sqlite readers and retry.");
   }
   write(pebble: string, event: PreparedError, now = Date.now()): ErrorTransition | null {
-    this.maintain(now);
+    if (!this.db.inTransaction) this.maintain(now);
     let transition: ErrorTransition | null = null;
     this.db.transaction(() => {
       if (this.db.query("SELECT 1 FROM seen WHERE id=?").get(event.id)) return;
@@ -81,7 +81,7 @@ export class ErrorStore {
         transition = { id, pebble, issue: issue.id, kind, time: now, delivery: "digest" };
       }
     })();
-    this.checkpoint(); return transition;
+    return transition;
   }
   maintain(now = Date.now()) {
     this.db.exec("DELETE FROM seen WHERE rowid IN (SELECT rowid FROM seen ORDER BY time DESC LIMIT -1 OFFSET 20000)");

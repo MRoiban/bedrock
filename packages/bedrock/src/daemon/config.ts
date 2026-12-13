@@ -1,9 +1,10 @@
 import { validateAlerts, type AlertsConfig } from "./alerts/config";
-import { mkdir, open, rename, rm, stat } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { BedrockError, asBedrockError } from "../error";
-import { privateFile } from "../private-file";
+import { atomicWrite } from "../atomic-write";
+export { atomicWrite };
 
 export interface LocalTunnel { mode: "local"; tunnelId: string; name: string; credentialsFile: string; configFile: string }
 export interface RemoteTunnel { mode?: "remote"; accountId: string; zoneId: string; tunnelId: string; dnsRecordId: string; name: string }
@@ -33,21 +34,6 @@ export function validateConfig(config: DaemonConfig) {
   if (config.cloudflare && (config.cloudflare.mode === "local" ? [config.cloudflare.tunnelId, config.cloudflare.name, config.cloudflare.credentialsFile, config.cloudflare.configFile] : [config.cloudflare.accountId, config.cloudflare.zoneId, config.cloudflare.tunnelId, config.cloudflare.dnsRecordId, config.cloudflare.name]).some(value => typeof value !== "string" || !value)) throw new BedrockError("INVALID_DAEMON_CONFIG", "Invalid Cloudflare configuration.", "Run bedrock tunnel setup again.");
   if (config.alerts !== undefined) validateAlerts(config.alerts);
   return config;
-}
-
-export async function atomicWrite(path: string, value: string, mode = 0o600) {
-  const temporary = `${path}.${crypto.randomUUID()}.tmp`;
-  const file = await open(temporary, "wx", mode);
-  try {
-    await file.writeFile(value);
-    await file.close();
-    if (process.platform === "win32" && mode === 0o600) await privateFile(temporary);
-    await rename(temporary, path);
-  } catch (error) {
-    await file.close().catch(() => {});
-    await rm(temporary, { force: true });
-    throw error;
-  }
 }
 
 export async function readConfig(home: string): Promise<DaemonConfig> {

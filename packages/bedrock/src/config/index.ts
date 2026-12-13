@@ -4,7 +4,7 @@ export type { Metrics, MetricMap, MetricDefinition } from "../metrics/declaratio
 import { isPublicRoute, publicRouteKeys, validatePublicRouteKey } from "./public-route";
 import { socketSize } from "./hosting";
 import { validateTokenProfiles } from "./token-permissions";
-import { validateDirectories } from "../backup/directories";
+import { validateDirectories } from "../backup/paths";
 import { validateBucket, validateBuckets } from "../storage/config";
 import { is, Table, getTableName } from "drizzle-orm";
 import { BedrockError } from "../error";

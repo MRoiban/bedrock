@@ -15,7 +15,7 @@ Every dependency must be small and must not own our data model.
 
 | Concern        | Choice                                   |
 |----------------|------------------------------------------|
-| Runtime        | Bun ≥ 1.2 (`bun:sqlite`, `Bun.serve`, WebSockets) |
+| Runtime        | Bun ≥ 1.2 (`bun:sqlite`, `Bun.serve`, WebSockets). Serving pebbles requires Bun ≥ 1.2.3 for [HTTP routing](https://bun.com/blog/bun-v1.2.3). |
 | Database       | SQLite (WAL), **one file per pebble**    |
 | Schema / SQL   | Drizzle ORM (re-exported, not wrapped)    |
 | Migrations     | drizzle-kit diffs the schema against replayed SQL; bedrock writes and applies it |
@@ -25,6 +25,11 @@ Every dependency must be small and must not own our data model.
 | Storage        | Local filesystem behind a driver interface |
 | Network        | Cloudflare Tunnel (`cloudflared`), the only external host dependency |
 | Backups        | Built-in VACUUM INTO + gzip + content-addressed files → R2 or disk (no Litestream/restic) |
+
+Bun 1.2.0 through 1.2.2 silently ignore the HTTP route table. Setup warns
+about those builds, `doctor` reports a failed runtime check, and the supervisor
+returns `BUN_TOO_OLD` before launching a child. CLI commands such as help,
+version and completion can still run without loading the server or database.
 
 No Postgres, no Redis, no Docker, no reverse proxy.
 
@@ -57,7 +62,7 @@ packages/
       cli/            the `bedrock` binary
     test/
   ui/                 "@bedrock/ui" — Onyx-based components (React only)
-  agents/             the `agents` provider pebble: runs Codex, Claude and Antigravity for other pebbles (§10)
+  agents/             the `agents` provider pebble: runs Codex and Claude for other pebbles (§10)
 examples/
   notes/              reference pebble, used by e2e tests
 ```
@@ -140,7 +145,7 @@ Rules:
 - `query(fn)` / `query(schema, fn)` and `mutation(fn)` / `mutation(schema, fn)`. Args are validated with the Standard Schema if given.
 - `tokens: true` opts into per-user bearer tokens; disabled by default.
 - Function context: `{ db, user, token, tokens, pebble, storage, request, invalidate, services }`. `user` is `null` when anonymous.
-- Queries are read-only (enforced: run inside a read transaction). Mutations run inside a write transaction.
+- Queries run in a read-only transaction. Mutations run in a write transaction. Bedrock prepares a function's HTTP response before commit. If JSON encoding fails, the transaction rolls back. Keep `toJSON` deterministic because idempotent writes also encode a replay value.
 - Types flow end-to-end: the client infers query/mutation names, args and results from `typeof pebble`.
 
 ### Errors
@@ -199,15 +204,16 @@ the previous release remains selected when deployment fails before activation.
 - On SQLite builds safe from the WAL-reset bug, pebble writers set `wal_autocheckpoint=0`. SQLite 3.7.0 through 3.51.2 is vulnerable, except patched 3.44.x ≥ 3.44.6 and 3.50.x ≥ 3.50.7. Bedrock reads `sqlite_version()` from the writer; vulnerable or unrecognized versions keep 1,000-page auto-checkpoint, never start a checkpoint Worker (including shutdown), and log one `DATABASE_CHECKPOINT_UNSAFE_SQLITE` warning per open with an upgrade hint. Upgrade Bun / use a Bun build with newer SQLite; Bun on macOS may use system SQLite. See [SQLite WAL-reset bug](https://www.sqlite.org/wal.html#walresetbug). Bedrock samples WAL size asynchronously every 250 ms, rather than statting on each commit, and starts a short-lived Bun Worker around 1,000 pages (normally 4 MiB). Its separate connection performs a PASSIVE checkpoint without waiting for readers. On SQLite versions with NOOP support it first checks the pending frame count, so reusing an allocated WAL does not cause premature checkpoints. At the backstop it also attempts a non-waiting TRUNCATE to reclaim the file. Attempts are at least one second apart; idle pebbles have no checkpoint Worker. The daemon's `bedrock.sqlite` keeps SQLite's normal auto-checkpoint behavior.
 - A slow checkpoint can also fall behind an active writer; each Worker makes up to three PASSIVE passes to catch up. At 64 MiB of sampled WAL, the next queued write holds its slot for up to 5 seconds while a TRUNCATE checkpoint runs, so writes and queued reads pause instead of failing. If a held reader still blocks it, that write fails with `DATABASE_WAL_BUSY`, and later writes fail immediately for 5 seconds so the queue does not back up; reads continue. Finish held read transactions, including backups, and retry. This backstop permits one polling interval and one transaction of overshoot; keep transactions short. Raw `db.$client` writes inside queue slots share the protection. Standalone scripts bypass the queue's admission check: yield between bounded batches, and avoid long-lived readers. SQLite auto-checkpoint also cannot bound a WAL pinned by a reader.
 - A Worker startup/runtime failure or a 30-second checkpoint watchdog restores the writer's 1,000-page SQLite auto-checkpoint and logs `DATABASE_CHECKPOINT_FAILED` with a repair hint. Commits can pause in this degraded mode. Bedrock retries automatically after 30 seconds, doubling after each failure up to 10 minutes, even on an idle WAL. Repeated failures in one degraded episode do not repeat the warning. Only a successfully completed Worker restores `wal_autocheckpoint=0` and logs `DATABASE_CHECKPOINT_RECOVERED` once; a new episode resets the backoff. Shutdown/close cancels retries. The 64 MiB admission backstop remains active in degraded and unsafe-build modes: while holding the queue slot, the writer attempts a non-waiting TRUNCATE without another connection, then applies the same bounded wait and `DATABASE_WAL_BUSY` behavior. Fix Worker support, permissions or storage to allow recovery. Off-thread checkpoints remove automatic checkpoint work from normal commits, but SQLite locks, WAL reuse and storage contention can still delay a write.
+- Finalize raw statements from `db.$client.prepare()` when finished. Before the first daemon or pebble writer opens, a single in-memory check determines whether strict close releases prepared statements. On older runtimes that leave them open, Bedrock tracks them weakly and finalizes outstanding handles at shutdown. If a native finalizer is still pending, Bedrock collects garbage and retries a locked strict close once. A persistent lock reports `DATABASE_CLOSE_FAILED`. Native strict close needs no statement tracking.
 - Runtime shutdown stops monitoring and hands the final checkpoint and last-connection close to a Worker, with up to 500 ms inside the supervisor's extra shutdown allowance. An unfinished checkpoint is cancelled and logs `DATABASE_CHECKPOINT_STOPPED`; committed WAL data remains recoverable. Forced exits need no Worker cleanup for recovery. Preserve `db.sqlite` and its `-wal` together when moving a stopped database; never delete a WAL by hand. `bedrock dev` uses the same lifecycle. Backup Workers open the source read-only: `VACUUM INTO` writes only the separate destination, so it does not introduce a source writer/checkpointer. Rollback migration inspection also opens read-only. Closing the last writable connection can checkpoint, but SQLite coordinates last-close cleanup with other connections; it is not a concurrent background checkpoint while a writer remains open. `bedrock data move` requires a stopped daemon and copies files without opening SQLite; doctor does not open pebble databases. Release deploy/restart/rollback refuses to launch alongside a live child on vulnerable builds (`DATABASE_UNSAFE_SQLITE`); upgrade Bun or stop the pebble first. Local `db plan`/`db migrate` also require a fixed build, since they open a writable connection (including internal migrations) to a file a dev process may own. Generate/check use scratch databases. These guards do not police external SQL tools; avoid concurrent external writers/checkpointers on vulnerable SQLite. `VACUUM INTO` backups and manual `db.$client.exec("PRAGMA wal_checkpoint(TRUNCATE)")` remain supported; a held reader can postpone checkpoint completion.
-- Migrations live in `<pebble>/migrations/*.sql`. The files are the baseline: there is no `meta/` journal or snapshot (an old `migrations/meta/` is ignored and can be deleted). The runner applies every unapplied `*.sql` in name order, tracked by name and SHA-256 in `_bedrock_migrations`, including a file that sorts before one already applied.
+- Migrations live in `<pebble>/migrations/*.sql`. The files are the baseline: there is no `meta/` journal or snapshot (an old `migrations/meta/` is ignored and can be deleted). The runner applies every unapplied `*.sql` in name order, tracked by name and SHA-256 in `_bedrock_migrations`, and checks a clean replay when merged files sort before applied history. `MIGRATION_ORDER` warns that data changes may execute in a different order. Generation checks the final filename order and uses exclusive creation.
 - `bedrock db generate [name] [--allow-data-loss]` replays every migration into an in-memory SQLite database with the runner's own code (foreign keys on, same validation), then diffs it with the Drizzle tables in `pebble.schema` using `pushSQLiteSchema` from `drizzle-kit/api` (the drizzle-kit installed beside `bedrock` when there is one, else the pebble's; `DRIZZLE_KIT_MISSING` otherwise). drizzle-kit's spinner and prompts are suppressed. No difference: nothing is written. Otherwise it writes `migrations/<UTC YYYYMMDDHHMMSS>_<slug>.sql` (slug from `name`, reduced to `[a-z0-9_]`, default `schema`), stamped one second after the newest timestamped file if the clock is not later. Legacy `0000_*` names sort first. Before writing, the new SQL must pass migration validation, replay after the existing files, and leave an empty diff (`GENERATE_FAILED` otherwise).
 - Generate refuses with `MIGRATION_DATA_LOSS` when the SQL drops columns, unless `--allow-data-loss`; a NOT NULL column added to an existing table without a SQL default fails with `MIGRATION_NOT_NULL` (SQLite rejects it once the table has rows, and push would wipe the table). A table that both loses and gains columns fails with `MIGRATION_AMBIGUOUS`, because a rename and a drop plus add look alike. Tables and views the migrations create but `pebble.schema` does not declare are reported as `unmanagedTables` and never diffed, so generate never drops a table; drop it by hand.
 - `bedrock db new <name>` writes an empty timestamped file with a one-line SQL comment, for renames, backfills and drops.
 - `bedrock db check` replays and diffs the same way. It fails with `MIGRATION_REPLAY_FAILED` naming the file when a migration no longer applies (two merged branches that added the same column), and with `SCHEMA_DRIFT` when the schema changed without a migration. `bedrock dev` runs it at startup and prints these as warnings on stderr.
-- Table rebuilds (`__new_<table>`, copy, drop, rename) are generated for changes SQLite cannot `ALTER`. When other tables reference the rebuilt one, the file contains `PRAGMA foreign_keys=OFF` … `ON`. Because that pragma is a no-op inside a transaction, the runner turns foreign keys off before the transaction of any migration containing `PRAGMA foreign_keys=OFF`, runs `PRAGMA foreign_key_check` before commit (`MIGRATION_FOREIGN_KEY`, rolled back, on violations), and turns them back on. Without this, dropping the old table would cascade deletes. The copy names only columns the old table has, so a column added in the same rebuild gets its default (drizzle-kit would copy the column's name as a string literal). Rebuilds drop the table's triggers.
-- Migrations are applied in order on deploy and on `bedrock dev` start. A failed migration aborts the deploy and leaves the previous version running.
-- `bedrock db plan` prints pending SQL without applying it; `bedrock db migrate` applies it to `.bedrock/db.sqlite`. `bedrock db shell <pebble>` opens a SQL REPL.
+- Table rebuilds (`__new_<table>`, copy, drop, rename) are generated for changes SQLite cannot `ALTER`. When other tables reference the rebuilt one, the file contains `PRAGMA foreign_keys=OFF` … `ON`. Because that pragma is a no-op inside a transaction, the runner turns foreign keys off around the pending batch if a migration requests it (including numeric, quoted, parenthesized and schema-qualified forms). It runs `PRAGMA foreign_key_check` after each file (`MIGRATION_FOREIGN_KEY`, rolled back, on violations), and restores enforcement on exit. Avoid relying on automatic cascades in a batch containing a rebuild. Without this, dropping the old table would cascade deletes. The copy names only columns the old table has, so a column added in the same rebuild gets its default (drizzle-kit would copy the column's name as a string literal). Rebuilds drop the table's triggers.
+- Migrations are applied in order on deploy and on `bedrock dev` start. All pending SQL and its history commit together. An ordinary deploy refuses missing applied files. While a previous release is enabled, removing a table or column aborts the batch. Use additive changes compatible with both releases or stop the pebble for a maintenance deployment. A later startup or health failure can leave a successful migration applied. Names alone cannot establish semantic compatibility.
+- `bedrock db plan` prints pending SQL without applying it; `bedrock db migrate` applies it to `.bedrock/db.sqlite`.
 - Tables starting with `_bedrock_` are reserved.
 
 ## 5. Auth and access
@@ -424,9 +430,12 @@ pebble's access policy applies to the approving account.
   and expiry change, the old access token stops working at once. Presenting any
   earlier refresh token of a grant revokes it, except that for 30 seconds the
   token just rotated returns the same answer again (concurrent refreshes and retries
-  after a lost response; per child process); `resource`, when sent, must equal
+  after a lost response, including across child replacement); `resource`, when sent, must equal
   the original one (`invalid_target`). A refresh for an account the access policy no longer admits
-  revokes the grant. Confidential clients authenticate with Basic or
+  revokes the grant. The previous token hash and a random salt let a retry
+  reconstruct the same answer using the presented token. The database retains
+  no plaintext bearer values. Grant lists exclude expired grants, and registration
+  retires up to 100 expired grants at a time. Confidential clients authenticate with Basic or
   `client_secret_post`; public clients with `client_id` alone.
 - **Revocation.** Revoking an access or refresh token, the grant from the grants
   page, or the token row through `ctx.tokens.revoke(id)` all end the grant.
@@ -496,8 +505,7 @@ retry safe: the first committed result is stored and replayed.
   for all attempts. Over WS, a sent mutation whose socket closes (`CONNECTION_LOST`) or
   that gets no result within 30 s (`MUTATION_TIMEOUT`) is resent with the same key after
   reconnecting (or over the HTTP fallback), up to 3 attempts in total; then the last error
-  surfaces. HTTP mutations retry the same way, with a 250 ms × attempt pause, only when no
-  response arrived; an error response is never retried. A new `mutate()` call is a new key.
+  surfaces. HTTP mutations retry the same way, with a 250 ms × attempt pause, on missing responses or unreadable success bodies. HTTP errors are final even when the response is plain text. Both transports share one budget. A new `mutate()` call is a new key.
 
 ### Seamless
 
@@ -524,7 +532,9 @@ the ~16 ms debounce. Guarantee: When mutate() resolves, over WS or HTTP, every s
 HTTP mutations refresh every active subscription in parallel (`Promise.allSettled`)
 before resolving, including queued mutations falling back to HTTP and clients with
 polling disabled. Refresh errors reach subscriptions without rejecting a committed
-mutation.
+mutation. A refresh failure leaves the subscription in an error state until
+a successful delivery, including an unchanged value. Late HTTP replies cannot
+replace newer socket data. Token subscriptions validate the original wire input.
 The ordinary write listener must not push the same data to that socket twice.
 
 **Stale tabs reload themselves.** Browser clients (not token clients) know the page's
@@ -584,6 +594,17 @@ their real path in the Bedrock checkout and the page would render blank
 React falls back to normal resolution. A pebble's own `bunfig.toml` replaces
 Bedrock's (Bun reads one config), so it must list the plugin itself:
 `[serve.static] plugins = ["bedrock/bundler", …]`; `bedrock doctor` warns otherwise.
+
+**Shared layout.** `@bedrock/ui` is optional. `AppShell` provides a home link,
+a `userMenu` slot, a keyboard skip link to the main content, and a footer.
+It forwards ordinary div attributes such as `className`, `style` and `dir`.
+The header and main content share a 60rem maximum content width and fluid
+side gutters. Set `--bedrock-content-width` and `--bedrock-gutter` on the shell
+or an ancestor to change them. Onyx supplies theme, density, typography and
+focus colors. Bedrock's layout rules live in the `bedrock` cascade layer, so
+unlayered app CSS wins regardless of import order. Use the components on their
+own for a different page structure. The React starter keeps its layout in
+`web/styles.css`. Other frontends need no shell or React dependency.
 
 **Motion (Golem).** `@bedrock/ui` exports the motion-enabled controls of
 [`@mroiban/golem`](https://github.com/MRoiban/golem) in place of Onyx's, by name and
@@ -697,7 +718,11 @@ answer or error. Errors preserve the last known user (initially null) and retry
 at 1, 2, 4, 8, 16, then 30 seconds repeatedly. Online, becoming visible, and retry()
 attempt immediately; overlapping retry requests coalesce into one next attempt.
 A successful answer clears error and resets backoff. Effects clean up retries and
-ignore late answers after unmount or client replacement. There is no onUser API.
+ignore late answers after unmount or client replacement. Sibling hooks starting
+a check in the same synchronous turn share one `/_bedrock/me` request for the
+same client. The next microtask clears the shared reference, even if the request
+is still pending. Later mounts and retries check again. Changing clients hides
+the previous account and query results immediately. There is no onUser API.
 
 Future (do not build yet): row-level diffs, optimistic updates, caches shared across clients.
 
@@ -774,7 +799,15 @@ chunks, with the same user/bucket authorization. `POST .../uploads/<uid>/complet
 accepts no body or `{ sha256 }`. Digests are lowercase hex SHA-256; if declared at
 start or completion, each must match the assembled bytes or completion throws
 `UPLOAD_CHECKSUM_MISMATCH`. Size is always verified. Upload state expires after
-24 hours and survives restarts.
+24 hours and survives restarts. A failed commit keeps completed chunks available
+for retry. Successful completion stores a receipt in the same transaction. Retrying
+completion with the same upload ID returns the same file while it exists. An
+explicit cancel still removes an unfinished upload. Startup isolates malformed
+manifests. Cleanup runs hourly and at upload creation. Token-backed uploads keep
+their original hook identity and recheck the grant at commit.
+A failed server-side `storage.put` aborts the transaction even if its caller
+catches the error. A service called inside a slot must use the current context.
+Awaiting another read or write on the same queue raises `NESTED_SLOT`.
 
 `client.upload(bucket, file, { onProgress?, signal?, meta?, uploadId?, onUploadId? })`
 uses XHR byte-level progress in browsers and fetch transport-boundary progress in
@@ -825,12 +858,13 @@ $BEDROCK_HOME (default ~/.bedrock)
   reports the data directory and its free space (`data-dir` check).
 - `bedrock data move <dir>` relocates existing data while the daemon is stopped
   (`DAEMON_RUNNING` otherwise). For each `pebbles/<name>/{data,logs}` in the
-  current data root it copies into `<dir>/pebbles/<name>/<category>.partial`
+  current data root it copies into `<dir>/pebbles/<name>/<category>.partial-<uuid>`
   (files, modes, mtimes, symlinks verbatim; sockets and FIFOs skipped), compares
   SHA-256 of every file, symlink target and directory against the source
   (`DATA_COPY_MISMATCH`), then renames it into place. Only after every copy
-  verifies does it write `dataDir` (`<dir>` equal to home removes the key). The
-  old copy is never deleted: remove it after checking the pebbles, or revert by
+  verifies and a final source check passes does it write `dataDir` (`<dir>` equal to home removes the key). The
+  daemon and mover hold mutually exclusive SQLite locks in `data-lock.sqlite`.
+  Unknown staging paths are preserved. The old copy is never deleted: remove it after checking the pebbles, or revert by
   restoring the previous `dataDir`. It refuses overlapping directories
   (`INVALID_DATA_DIR`), too little free space (`DATA_DIR_FULL`) and an existing
   target that differs from the source (`DATA_DIR_NOT_EMPTY`); an identical
@@ -1040,8 +1074,9 @@ $BEDROCK_HOME (default ~/.bedrock)
   over saved remote credentials. An explicit URL can use a saved token only for
   its matching origin. Tokens are never forwarded through HTTP redirects.
 - `bedrock logout` revokes the saved token remotely before deleting credentials;
-  offline failure retains credentials for retry. `bedrock token create|ls|revoke <id>`
-  manages hashed deploy tokens; ls returns IDs, names, creation times, owner user IDs and scope, never raw tokens.
+  offline failure retains credentials for retry. Manage hashed deploy tokens with `bedrock token create`, `bedrock token ls`
+  and `bedrock token revoke <id> --yes`. Secret removal also requires `--yes`.
+  Token listing returns IDs, names, creation times, owner user IDs and scope, never raw tokens.
   Unscoped creator deploy tokens grant full daemon operations, including token management.
 - `bedrock doctor` checks Bun, local daemon/configuration, domain/creators, OAuth,
   cloudflared installation/process, tunnel ingress/DNS via the API when a transient
@@ -1382,9 +1417,11 @@ metrics/lifecycle. RED is aggregated without sampling before enqueueing; losing 
 batch loses its aggregate counters and increments explicit drops. Serving never
 waits for this Worker. Telemetry API reads can wait for preceding batches (up to
 the 5 s Worker watchdog); they do not hold a reader open while streaming.
-SQLite uses WAL/NORMAL, an 8 MiB cache, nonwaiting locks, bounded deletion and
-incremental vacuum. A single connection avoids concurrent WAL reset/checkpoint
-races, including on older SQLite builds. The Worker checkpoints after batches.
+The telemetry connection uses WAL with `synchronous=FULL`, an 8 MiB cache,
+nonwaiting locks, bounded deletion and incremental vacuum. A batch commits
+samples, writer coverage and any drop snapshot together. Committed frames can
+survive in the WAL until checkpoint or close. A single connection handles both
+writes and checkpoints. Pebble database settings are independent.
 
 Logical budgets precede time retention: logs **224 MiB**, diagnostic events
 **64 MiB**, metrics including resources **160 MiB**, lifecycle **32 MiB**, custom metrics **32 MiB**.
@@ -1397,12 +1434,15 @@ encoding on disk; API fields and histogram arrays are unchanged. Older payloads
 are compacted incrementally when opening/writing the store. Other categories
 evict their oldest records. If space cannot be reclaimed within a bounded pass,
 new records drop. Independently,
-the SQLite page limit caps the DB at 248 MiB. Dirty-page spills are disabled,
-and each batch must first truncate its WAL: even a transaction rewriting the
-whole DB fits with its WAL below the **512 MiB** physical budget. This conservative
-physical cap can shorten coverage before all logical budgets fill. It remains
-248 MiB to cover a worst-case full-DB WAL transaction (including frame overhead)
-without relying on a soft WAL size limit. Physical pressure reclaims raw
+the SQLite page limit caps the DB at 248 MiB. Dirty-page spills are disabled.
+Before each batch the Worker checks the WAL and runs a truncating checkpoint
+when it reaches 2 MiB. Smaller WALs can span batches so repeated changes to
+the same pages need fewer database writes. Stores with pages smaller than
+4 KiB checkpoint before every batch. The threshold is a trigger, and a single
+batch can exceed it. The page cap leaves space for a full rewrite, frame headers
+and the existing WAL within **512 MiB**. A pinned checkpoint stops ingestion
+until the reader leaves and storage retries. Physical limits can shorten
+coverage before all logical budgets fill. Physical pressure reclaims raw
 resources/logs/events/lifecycle and custom minutes, then custom hour/day history,
 then ordinary minute/hour/day history, and the status
 tier last. Ingestion also stops at a 64 MiB WAL backstop, including externally pinned readers. Disk
@@ -1490,8 +1530,11 @@ bedrock logs notes --follow
 ```
 
 `status` adds `telemetry` per pebble: now, last 5 min RED by class, latest
-resources/lifecycle, coverage and drops. Human output summarizes these observations;
-JSON preserves the existing status fields and Bedrock envelope. Idle pebbles
+resources/lifecycle, coverage and drops. All visible pebbles in a status
+request share one queue drain and one cutoff for historical data. The Worker
+merges per-second histograms for each traffic class before computing percentiles,
+including windows larger than a public results page. The human view summarizes
+these observations. JSON preserves the existing status fields and Bedrock envelope. Idle pebbles
 remain asleep. `metrics` and JSON/search `logs` return `{ok:true,value:{rows,
 cursor,range,coverage,writer_coverage,drops,historical_drops,retained_losses,…}}`
 (with CLI command/name metadata). Cursors are opaque; pass `--cursor` unchanged.
@@ -1526,7 +1569,7 @@ CLI (all accept `--json`, `--url` and `--token`):
 bedrock secrets ls upty --json
 printf '%s' "$DISCORD_TOKEN" | bedrock secrets set upty DISCORD_TOKEN --restart
 bedrock secrets set upty DISCORD_TOKEN   # hidden prompt on a terminal
-bedrock secrets unset upty DISCORD_TOKEN OTHER_SECRET --restart
+bedrock secrets unset upty DISCORD_TOKEN --yes OTHER_SECRET --restart
 bedrock token create --name manager --pebbles "upty,bot-*" \
   --actions deploy,lifecycle,logs,secrets,status,service-tokens --json
 bedrock token ls --json
@@ -1719,7 +1762,9 @@ inhibition retain the incident evidence. There is no acknowledgment API yet.
 
 Webhook URL uses HTTPS (HTTP only for loopback), no URL credentials, query or
 fragment. `alerts-secret` is an atomic 0600 file in BEDROCK_HOME, like backup
-credentials. It never enters a child environment or API response. Destinations
+credentials. Setup binds the destination and secret in that file. A Worker
+  with an older destination cannot use the new secret. Restart after changing
+  the receiver. The file never enters a child environment or API response. Destinations
 in this daemon's `<pebble>.<domain>` namespace use its actual loopback proxy port,
 preserving Host/path and normal access checks, including waking idle pebbles.
 They never traverse cloudflared; external webhooks keep their configured URL.
@@ -1923,7 +1968,11 @@ ctx.invalidate([audit.schema.auditLog]);
   By default, jobs execute in the pebble's write queue with `user: null` (bypassing pebble
   access, retaining bucket policies), invalidate sync after commit, log named
   failures, and skip overlapping runs of the same job. There is no catch-up;
-  overlap protection is process-local. The daemon retains execution history and
+  manual overlap protection is process-local. In production the scheduler
+  starts after selection, retirement of the old child and exclusive startup.
+  A SQLite claim prevents a second scheduled dispatch for the same job and
+  minute across replacement. A crash after claiming may skip the occurrence.
+  Keep external effects idempotent. The daemon retains execution history and
   expected deadlines (see [Readiness, jobs and alerts](#readiness-jobs-and-alerts)).
 - `bedrock jobs ls <pebble>` and `jobs run <pebble> <job>` use the authenticated
   daemon API and the IPC control channel to the child.
@@ -1997,8 +2046,8 @@ host) through `bedrock/agents`:
 import { agents } from "bedrock/agents";
 
 const { text, value, model } = await agents.run({
-  prompt, user: ctx.user,          // null from a job
-  provider: "codex",               // "codex" (default) | "claude" | "antigravity"
+  prompt, user: ctx.user,          // for an owner job omit user and pass job: true
+  provider: "codex",               // "codex" (default) | "claude"
   profile: "text",                 // "text" (default): prompt only. "web": may search the web
   model, effort,                   // optional; effort is one of the levels agents.models() lists for the model
   images,                          // optional [{ mime, data }]: base64 PNG, JPEG, WebP or GIF the agent looks at
@@ -2011,7 +2060,7 @@ const { text, value, model } = await agents.run({
 `onEvent` receives `{ type: "text", text, commentary? }` answer chunks, `{ type: "tool", name, id?, input? }` when
 the agent uses a tool its profile allows, `{ type: "tool_done", id, ok, durationMs?, input?, summary?, sources? }`
 when that call ends, and `{ type: "reasoning", text }` chunks of the model's visible reasoning (Codex reasoning
-summaries, Claude thinking, ACP thought chunks), when the vendor shows any.
+summaries, Claude thinking), when the vendor shows any.
 
 - `commentary: true` marks text the model says on its way to the answer ("I'll check the census"); only Codex
   says which messages are commentary. The run's `text` is the final answer without it.
@@ -2027,7 +2076,7 @@ summaries, Claude thinking, ACP thought chunks), when the vendor shows any.
   `web_fetch` (the API's own web tools, allowed by the same `web` profile) and `mcp__<server>__<tool>`. `agents.models()` returns
 `{ codex, claude, antigravity }`, each a list of `{ id, name, description?, efforts, defaultEffort?, images,
 default? }` from the vendor's own client interface (Codex `model/list`, the Agent SDK's `supportedModels()`
-on a session that is never prompted, ACP's session model list), cached ten minutes; a vendor that cannot list
+on a session that is never prompted), cached ten minutes; a vendor that cannot list
 its models gives an empty list and is asked again after a minute.
 
 **Effort.** The provider keeps no list of effort levels: the vendor's model list is the only source, so a level a
@@ -2046,20 +2095,23 @@ A run that names no model is judged by the vendor's default model. `effort` itse
 at most 32 characters (`INVALID_AGENT_RUN` otherwise).
 
 `agents.status()` returns `{ codex, claude, antigravity }`, each `{ available, reason?, account?, version?,
-limits?, load }`. `agents.use(backend)` replaces the provider with a function for tests and returns an undo
+limits?, load }`. The provider caches vendor information for up to one minute and reads
+`load: { running, waiting, cap }` on every request. `agents.use(backend)` replaces the provider with a function for tests and returns an undo
 function. Call `run` from a detached route, a `{ transaction: false }` job, a socket or a service.
 
-**Configuration.** The caller reads two secrets: `AGENTS_URL` (`https://agents.<domain>`) and `AGENTS_TOKEN`, a
-pebble token on `agents` with `profile:caller` (`route:POST /v1/runs`, `route:GET /v1/status`, `route:GET /v1/models`), minted with
+**Configuration.** Set `AGENTS_OWNER` on the provider to the subscription owner's creator email.
+Runs, answers, models and status require that identity. Missing or blank values disable access with
+`AGENTS_NOT_CONFIGURED`. The caller reads two secrets: `AGENTS_URL` (`https://agents.<domain>`) and `AGENTS_TOKEN`, a
+pebble token on `agents` with `profile:caller` (`route:POST /v1/runs`, `route:GET /v1/status`, `route:GET /v1/models`, `route:POST /v1/runs/answer`), minted with
 `bedrock pebble-token create agents --name <caller> --permissions profile:caller --as <owner>`. The token's name
 is the caller name in the run log. When `BEDROCK_API_URL` is set (every deployed child), requests go to the
 daemon's loopback port with the provider's `Host`, never through the tunnel. Missing secrets throw
 `AGENTS_NOT_CONFIGURED`.
 
-**Wire format.** `POST /v1/runs` takes `{ prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor?, images?, reasoning? }`
-(`actor` is `{ email }` or null; `images` is at most 16 `{ mime, data }` with base64 `data` and no `data:` prefix,
+**Wire format.** `POST /v1/runs` takes `{ prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor, images?, reasoning? }`
+(`actor` is `{ email }` or the literal `"job"`. The field `images` is at most 16 `{ mime, data }` with base64 `data` and no `data:` prefix,
 20 MB each and 50 MB together before encoding). Rejections before the run are an ordinary error envelope (400
-`INVALID_AGENT_RUN`, 400 `AGENT_EFFORT_UNSUPPORTED`, 403 `AGENT_ACTOR_NOT_OWNER`). Otherwise the response is `application/x-ndjson`: zero or more
+`INVALID_AGENT_RUN`, 400 `AGENT_EFFORT_UNSUPPORTED`, 403 `AGENT_ACTOR_NOT_OWNER` or `AGENT_PROFILE_FORBIDDEN`, 503 `AGENTS_NOT_CONFIGURED` or `AGENT_INTERRUPTED`). Otherwise the response is `application/x-ndjson`: zero or more
 `{ type: "text", text, commentary? }` / `{ type: "tool", name, id?, input? }` / `{ type: "tool_done", id, ok, durationMs?, input?, summary?, sources? }` /
 `{ type: "reasoning", text }` / `{ type: "session", id }` / `{ type: "plan", steps, explanation? }` / `{ type: "question", id, questions }`
 lines, then exactly one `{ type: "done", text, value?, model, session? }`
@@ -2070,27 +2122,27 @@ when no run of this caller waits on that question.
 
 **Errors** (`BedrockError` codes thrown by `agents.run`): `AGENT_ACTOR_NOT_OWNER`, `AGENT_BUSY` (16 runs already
 waiting for that provider), `AGENT_CANCELLED`, `AGENT_TIMEOUT`, `AGENT_SIGNED_OUT`, `AGENT_RATE_LIMITED`,
-`AGENT_UNAVAILABLE` (CLI missing or not answering), `AGENT_PROFILE_VIOLATION`, `AGENT_PROFILE_UNSUPPORTED`,
-`AGENT_BAD_OUTPUT` (schema answer was not JSON), `AGENT_PROFILE_FORBIDDEN` (the agent profile for a caller not in
-`AGENTS_AGENT_CALLERS`), `AGENT_SESSION_GONE` (the `session` was deleted; start again without it), `AGENT_IMAGES_UNSUPPORTED` (the ACP agent does not accept
-images), `AGENT_MODEL_UNAVAILABLE` (a `chatgpt-web/` model without `AGENTS_CODEX_WEB_HOME`), `AGENT_EFFORT_UNSUPPORTED` (the model does not list that effort), `AGENT_INTERRUPTED` (runtime or provider stopped mid-run),
+`AGENT_UNAVAILABLE` (provider unreachable or CLI missing or not answering), `AGENT_PROFILE_VIOLATION`, `AGENT_PROFILE_UNSUPPORTED`,
+`AGENT_BAD_OUTPUT` (missing structured output or invalid JSON), `AGENT_PROFILE_FORBIDDEN` (the agent profile for a caller not in
+`AGENTS_AGENT_CALLERS`), `AGENT_SESSION_GONE` (the `session` was deleted; start again without it), `AGENT_OUTPUT_LIMIT` (the reader fell behind), `AGENT_MODEL_UNAVAILABLE` (a `chatgpt-web/` model without `AGENTS_CODEX_WEB_HOME`), `AGENT_EFFORT_UNSUPPORTED` (the model does not list that effort), `AGENT_INTERRUPTED` (runtime or provider stopped mid-run),
 `AGENT_FAILED`.
 
 **Provider behaviour.**
 
-- Owner only: the owner is the email in the provider's `AGENTS_OWNER` secret. The calling token's user and
-  `actor.email` must both be that email; `actor: null` (jobs) runs as the token's user. Without the secret the
-  owner is whoever minted the calling token, so any creator's token is accepted.
-- Vendors and how each is driven: Codex through `codex app-server` (one shared process, `clientInfo.name`
-  `bedrock`); Claude through Anthropic's Agent SDK with the `claude_code` preset (one CLI process per run);
-  Antigravity through ACP, `agy acp` (one process per run). The provider uses the logins already on the host
-  for the daemon user and never reads their token files.
-- Profiles: `text` disables every tool the vendor lets a client disable (Codex features and the login's MCP
-  servers per thread, read-only sandbox, approvals never; Claude `tools: []`, no settings, hooks or MCP servers,
-  `dontAsk`; ACP no file or terminal capability, permission requests refused). A run that still starts a
-  forbidden tool is stopped with `AGENT_PROFILE_VIOLATION`. Antigravity has no switch for its built-in tools, so
-  its `text` profile relies on that stop alone: a read-only tool may have run before the stop. `web` allows only web search (Codex live search;
-  Claude WebSearch and WebFetch); Antigravity refuses it.
+- For a user action, pass `user: ctx.user`. The client rejects anonymous users or users without email.
+  The provider checks both the caller's authenticated identity and the actor's email against its owner.
+  For an owner's background job, pass `job: true` instead of `user`. Only trusted caller code can make
+  that distinction. Never let a browser choose the actor or job flag. Null and missing actors are invalid.
+- Codex uses a shared `codex app-server` registered as `bedrock`. Claude uses Anthropic's Agent SDK with
+  the `claude_code` preset and one CLI process per run. Both use the daemon user's vendor login.
+  Bedrock never reads vendor token files.
+- `text` disables tools where possible. Codex uses read-only ephemeral threads, no approvals, explicit
+  base and developer instructions, disabled project docs, tools and personal MCP servers. Codex homes containing
+  `AGENTS.md` or `AGENTS.override.md` are refused with `AGENT_UNAVAILABLE`. Sign in to a clean home
+  and point `AGENTS_CODEX_HOME` at it. Without caller-supplied MCP servers, Claude uses no tools, settings, hooks or MCP servers and `dontAsk`.
+  `web` adds live search on Codex and WebSearch and WebFetch on Claude. Forbidden tool use stops a run
+  with `AGENT_PROFILE_VIOLATION`. Antigravity cannot disable built-in tools before execution. It reports
+  unavailable and refuses all profiles with `AGENT_PROFILE_UNSUPPORTED` without starting a CLI.
 - The `agent` profile gives the vendor's own harness with full access and no sandbox, by the owner's decision
   (docs/design/agents/DESIGN.md): the model runs shell commands and edits files as the daemon user, with the
   network, in `workspace` (an existing absolute directory the caller owns, required). Only callers whose token
@@ -2110,22 +2162,23 @@ images), `AGENT_MODEL_UNAVAILABLE` (a `chatgpt-web/` model without `AGENTS_CODEX
     any answer can be continued. Sessions unused for 26 hours are deleted by an hourly job, each only after its
     forks; a later `session` then fails with `AGENT_SESSION_GONE`.
 - Images go to each vendor in its own shape: Codex `image` input items with a data URL; Claude one user message
-  with base64 image blocks before the text; ACP `image` prompt blocks, only when the agent's
-  `promptCapabilities.image` says it accepts them.
+  with base64 image blocks before the text.
 - ChatGPT Web models: with `AGENTS_CODEX_WEB_HOME` set to the Codex home that
   [codex-chatgpt-web](https://github.com/MRoiban/codex-chatgpt-web) manages, models named `chatgpt-web/...` run
   in a second Codex app-server on that home, and `models()` lists them under `codex`. That home keeps its
   threads (not ephemeral) while they run: the bridge reads each turn's sandbox from Codex's own record and refuses
   turns it cannot find. Each is deleted (`thread/delete`) when its run ends. Every other model runs in the usual home, so callers that never name a Web model are unaffected.
-- Each `text` or `web` run works in an empty temporary directory; an `agent` run in its `workspace`. Every run gets the
+- Each `text` or `web` run works in an empty temporary directory, an `agent` run in its `workspace`. Every run gets the
   pebble's environment without `AGENTS_*` and `BEDROCK_*`.
-- Limits per provider: Codex 4, Claude 2, Antigravity 2 runs at once (`AGENTS_CODEX_RUNS`, `AGENTS_CLAUDE_RUNS`,
-  `AGENTS_ANTIGRAVITY_RUNS`, 1–16), 16 waiting. Runs with `timeoutMs` over 3 minutes may not take the last slot.
-- The Codex app-server is replaced after 200 threads and stopped after 10 idle minutes. The Codex and
-  Antigravity processes run in their own process group and are killed as a group; the Agent SDK owns and stops
-  the Claude process.
-- Secrets on the provider (all optional): `AGENTS_OWNER`, `AGENTS_CODEX_BIN`, `AGENTS_CODEX_HOME`, `AGENTS_CODEX_WEB_HOME`, `AGENTS_CLAUDE_BIN`,
-  `AGENTS_ANTIGRAVITY_BIN` (default: `codex`, `claude`, `agy` or `antigravity` on the daemon user's `PATH`).
+- Concurrent limits default to four Codex and two Claude runs (`AGENTS_CODEX_RUNS` and `AGENTS_CLAUDE_RUNS`,
+  1–16), with 16 more waiting per provider. When capacity exceeds one, runs with `timeoutMs` over three
+  minutes leave one slot free for shorter work.
+- After 200 thread reservations, new Codex runs wait for starting and active runs to finish and the old
+  server to exit. Waiting for recycling counts towards the run timeout. An idle server stops after ten minutes.
+  On POSIX, the provider terminates Codex's process group, including helpers surviving the group leader.
+  On Windows it requests tree termination with `taskkill /T` while the leader is alive. The Agent SDK manages the Claude process.
+- Optional provider secrets are `AGENTS_CODEX_BIN`, `AGENTS_CODEX_HOME`, `AGENTS_CODEX_WEB_HOME`, `AGENTS_AGENT_CALLERS` and `AGENTS_CLAUDE_BIN`.
+  By default the provider looks for `codex` and `claude` on the daemon user's `PATH`.
 - The `runs` table records caller, provider, profile, model, outcome, wait and run time for 30 days; never
   prompts or answers. `query recent` lists the last 100.
 - A provider deploy or restart ends in-flight runs (`AGENT_INTERRUPTED`): the `runtime` service aborts them and
@@ -2309,14 +2362,26 @@ concurrent writers can consume available space after inspection.
 
 Directory-backup settings come from `.bedrock-backup.json`, which
 the daemon writes into a release from the child's health check, so backups do
-not import pebble code into the daemon (a release not started since falls back
-to loading `pebble.ts`).
+not import pebble code into the daemon. A release missing this metadata reports
+`BACKUP_METADATA_MISSING` until it starts once.
+A failed pebble records a warning and leaves subsequent pebbles and identity
+eligible. Each result is persisted separately. Errors other than disk exhaustion
+surface after the cycle. Failed full cycles retry within five minutes or the
+configured interval, whichever is shorter. Changing destination clears prior
+success state. Reused blobs are verified before publication and repaired from
+source on a mismatch. Descendants must satisfy restore path checks at capture.
+An unreadable manifest suspends pruning. Listing skips it with a warning and
+an exact `--at` can still restore an intact snapshot. The database streams to
+staging and SQLite integrity checks run in a Worker.
+
 `backup run [pebble]` also snapshots identity; `backup ls <pebble>` lists snapshots.
 `backup restore <pebble> [--at <exact-ts>] --yes` stops the pebble, verifies SQLite
 integrity and DB/file SHA-256, stages and swaps data directories, preserves
 `data.before-restore-<timestamp>-<suffix>`, then starts selected code. Starting
 can apply newer migrations. The two renames occur while stopped; a host crash
-between them requires recovering the preserved directory. Release code, config,
+between them requires recovering the preserved directory. A `data.restore-pending`
+marker prevents startup from silently creating an empty replacement. Selection
+is checked before stopping. Failed restores preserve a stopped or idle state. Release code, config,
 and secrets need separate backups; daemon identity restore is offline.
 
 Pebbles can opt plain trees into the same backup target:
@@ -2339,6 +2404,32 @@ concurrent deletion can fail a snapshot. Keep transactional state in SQLite.
 
 Rollback refuses target code missing applied migrations unless `--force`; its
 hint points to backup restore. `bun link` from packages/bedrock registers the CLI on PATH.
+
+### Operational safeguards
+
+- Deploy preserves a compatible standalone `bun.lock` after removing host-owned
+  dependencies. Workspace and legacy locks may require fresh resolution.
+  `.bedrock-install.json` records host provenance, Bun and the resolved lock hash.
+  First-party imports still follow the host checkout. Daemon and child verify
+  the IPC protocol. Restart the daemon after updating the host. A failed
+  self-update tries to restore and reinstall the previous revision only when
+  the checkout is still clean and unchanged since the fast-forward.
+- During boot, requests and lifecycle actions join pending startup. Stop cancels
+  stale launches. Shutdown closes scheduler admission before stopping services.
+  Data relocation requires exclusive ownership of the home and checks the source
+  again before switching. Remove abandoned staging directories only after inspection.
+- A successful save still reports refresh errors through the subscription.
+  A later equal value clears the error. The SDK disregards older HTTP refreshes
+  after socket delivery and shares one retry budget across transports.
+- Agent concurrency must be a whole number from 1 to 16. Timed-out RPC children
+  are retired. Provider streams buffer up to 8 MiB. On Windows, process-tree
+  termination is best effort. A CLI helper can survive if its parent exits first.
+- Alert setup pairs the bearer with its destination. Restart after changing
+  receivers. Planned downtime resets expected job deadlines. Impossible cron
+  schedules have no expected occurrence. A restarted alert Worker preserves
+  known active runs. Gauge catch-up is limited to 60 seconds per observation,
+  with omitted seconds counted as `gauge_seconds`. Stream classification transfers
+  up to the last minute of pre-header occupancy. Error batches commit together.
 
 ## 13. Trust model
 

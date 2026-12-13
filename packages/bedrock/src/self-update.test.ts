@@ -28,7 +28,7 @@ for (const platform of ["darwin", "linux", "win32"] as const) {
       expect(result.output).not.toContain("password");
       expect(result.output).not.toContain("br_abcdef");
       expect(calls).toContainEqual([platform === "win32" ? "git.exe" : "git", "pull", "--ff-only"]);
-      expect(calls).toContainEqual([process.execPath, "install"]);
+      expect(calls).toContainEqual([process.execPath, "install", "--frozen-lockfile"]);
       // Pebbles' link: dependencies must keep resolving after an update.
       expect(links).toEqual([join(temp.dir, "packages/bedrock"), join(temp.dir, "packages/ui")]);
     } finally { temp.cleanup(); }
@@ -74,4 +74,24 @@ test("runner returns both output streams and redacts failed command output", asy
   expect(await updateRun([process.execPath, "-e", 'console.log("out"); console.error("err")'])).toContain("err");
   await expect(updateRun([process.execPath, "-e", 'console.error("https://user:pass@example.com/?token=hidden brk_secret"); process.exit(1)'])).rejects.toMatchObject({ code: "UPDATE_PROCESS_FAILED" });
   expect(redactOutput("https://user:pass@example.com/?token=hidden brk_secret")).toBe("https://[redacted]@example.com/?token=[redacted] [redacted]");
+});
+
+test("a failed frozen install restores the clean pre-update revision and installs it", async () => {
+  const temp = tempDirectory();
+  const first = "a".repeat(40), second = "b".repeat(40);
+  let commit = first, installs = 0;
+  try {
+    const run: typeof updateRun = async args => {
+      if (args.includes("--show-toplevel")) return temp.dir;
+      if (args.includes("rev-parse")) return commit;
+      if (args.includes("symbolic-ref")) return "main";
+      if (args.includes("pull")) commit = second;
+      if (args.includes("--keep")) commit = args.at(-1)!;
+      if (args.includes("install") && ++installs === 1) throw new Error("failed");
+      return "";
+    };
+    await expect(updateCheckout({ checkout: temp.dir, run })).rejects.toMatchObject({ code: "UPDATE_INSTALL_FAILED" });
+    expect(commit).toBe(first);
+    expect(installs).toBe(2);
+  } finally { temp.cleanup(); }
 });

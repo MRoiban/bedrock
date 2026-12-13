@@ -2,8 +2,8 @@ import type { RequestObservation } from "./telemetry";
 import { BedrockError } from "../error";
 
 export function hostTarget(host: string, domain: string) {
-  const hostname = host.toLowerCase().split(":")[0]!;
-  for (const suffix of new Set([domain, "localhost"])) {
+  const hostname = host.toLowerCase().split(":", 1)[0]!;
+  for (const suffix of [domain, "localhost"]) {
     if (!hostname.endsWith(`.${suffix}`)) continue;
     const name = hostname.slice(0, -suffix.length - 1);
     if (/^[a-z0-9-]{1,32}$/.test(name)) return name;
@@ -11,16 +11,21 @@ export function hostTarget(host: string, domain: string) {
   return null;
 }
 
-export function proxyHeaders(request: Request) {
+const hopHeaders = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"]);
+
+export function proxyHeaders(request: Request, url = new URL(request.url)) {
   const headers = new Headers(request.headers);
   const connection = headers.get("connection")?.split(",").map(name => name.trim().toLowerCase()) ?? [];
   for (const name of [...headers.keys()]) {
-    if ((name.startsWith("x-bedrock-") && name !== "x-bedrock-file-name" && name !== "x-bedrock-file-meta") || [...connection, "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"].includes(name)) headers.delete(name);
+    if ((name.startsWith("x-bedrock-") && name !== "x-bedrock-file-name" && name !== "x-bedrock-file-meta") || hopHeaders.has(name) || connection.includes(name)) headers.delete(name);
   }
-  const cookies = (headers.get("cookie") ?? "").split(";").map(part => part.trim()).filter(part => part && part.split("=", 1)[0]!.trim() !== "bedrock_session");
-  if (cookies.length) headers.set("cookie", cookies.join("; ")); else headers.delete("cookie");
-  headers.set("x-forwarded-host", request.headers.get("host") ?? new URL(request.url).host);
-  headers.set("x-forwarded-proto", new URL(request.url).protocol.replace(":", ""));
+  const cookie = headers.get("cookie");
+  if (cookie !== null) {
+    const cookies = cookie.split(";").map(part => part.trim()).filter(part => part && part.split("=", 1)[0]!.trim() !== "bedrock_session");
+    if (cookies.length) headers.set("cookie", cookies.join("; ")); else headers.delete("cookie");
+  }
+  headers.set("x-forwarded-host", request.headers.get("host") ?? url.host);
+  headers.set("x-forwarded-proto", url.protocol.slice(0, -1));
   return headers;
 }
 
@@ -31,10 +36,11 @@ export async function proxyHttp(request: Request, port: number, release: string,
   request.signal.addEventListener("abort", abort, { once: true });
   try {
     const url = new URL(request.url);
+    const upstreamHeaders = forwardHeaders(request, identity, url);
     url.hostname = "127.0.0.1";
     url.port = String(port);
     const response = await fetch(url, {
-      method: request.method, headers: forwardHeaders(request, identity),
+      method: request.method, headers: upstreamHeaders,
       body: ["GET", "HEAD"].includes(request.method) ? null : request.body,
       redirect: "manual", signal: request.signal, decompress: false,
     });
@@ -43,13 +49,16 @@ export async function proxyHttp(request: Request, port: number, release: string,
     const connection = headers.get("connection")?.split(",").map(name => name.trim().toLowerCase()) ?? [];
     for (const name of [...connection, "connection", "keep-alive", "transfer-encoding", "upgrade", "trailer"]) headers.delete(name);
     headers.set("x-bedrock-release", release);
-    const timing = timingEntries(headers.get("server-timing") ?? "").filter(entry => !/^bedrock-release\s*(?:;|$)/i.test(entry));
+    const existing = headers.get("server-timing");
+    const timing = existing ? timingEntries(existing).filter(entry => !/^bedrock-release\s*(?:;|$)/i.test(entry)) : [];
     timing.push(`bedrock-release;desc="${release}"`);
     headers.set("server-timing", timing.join(", "));
     // A pebble must not overwrite the daemon's parent-domain session cookie.
-    const cookies = headers.getSetCookie().filter(value => !/^bedrock_session\s*=/i.test(value));
-    headers.delete("set-cookie");
-    for (const cookie of cookies) headers.append("set-cookie", cookie);
+    if (headers.has("set-cookie")) {
+      const cookies = headers.getSetCookie().filter(value => !/^bedrock_session\s*=/i.test(value));
+      headers.delete("set-cookie");
+      for (const cookie of cookies) headers.append("set-cookie", cookie);
+    }
     if (!response.body) { finish(); return new Response(null, { status: response.status, statusText: response.statusText, headers }); }
     const reader = response.body.getReader();
     const body = new ReadableStream<Uint8Array>({
@@ -80,8 +89,8 @@ function timingEntries(value: string) {
   return entries.filter(Boolean);
 }
 
-function forwardHeaders(request: Request, identity: HeadersInit) {
-  const headers = proxyHeaders(request);
+function forwardHeaders(request: Request, identity: HeadersInit, url: URL) {
+  const headers = proxyHeaders(request, url);
   new Headers(identity).forEach((value, key) => headers.set(key, value));
   return headers;
 }
@@ -121,10 +130,10 @@ const closeCode = (code: number) => code === 1005 || code === 1006 || code === 1
 
 export async function proxyWebSocket(request: Request, server: Bun.Server<Relay>, port: number, identity: HeadersInit = {}, register?: (relay: Relay) => ((code?: number) => void), observation?: RequestObservation) {
   const url = new URL(request.url);
+  const headers = forwardHeaders(request, identity, url);
   url.protocol = "ws:";
   url.hostname = "127.0.0.1";
   url.port = String(port);
-  const headers = forwardHeaders(request, identity);
   for (const name of [...headers.keys()]) if (name.startsWith("sec-websocket-")) headers.delete(name);
   const protocols = request.headers.get("sec-websocket-protocol")?.split(",").map(value => value.trim());
   // DOM declarations omit Bun's header-capable WebSocket constructor.

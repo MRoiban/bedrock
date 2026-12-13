@@ -96,3 +96,74 @@ test("log byte cap preserves UTF-8 and empty lines", async () => {
     expect(page.rows[1].text).not.toContain("�");
   } finally { logs.close(); await store.close(); temp.cleanup(); }
 });
+
+test("pipe logs redact before live delivery and storage across arbitrary UTF-8 chunks", async () => {
+  const temp = tempDirectory(), store = new Telemetry(temp.dir, () => []);
+  const logs = new PebbleLogs(temp.dir, "test", undefined, undefined, undefined, undefined, undefined, undefined, { store, name: "test" });
+  const stop = new AbortController();
+  try {
+    logs.protect(["secret-é"]);
+    logs.protect(["secret-é-long", "trailing-secret\n"]);
+    const live = (await logs.response(true, stop.signal)).body!.getReader();
+    const text = "😀 secret-é-long\ntrailing-secret\n\n" + "x".repeat(70000) + "\nlast secret-é";
+    const bytes = new TextEncoder().encode(text);
+    await logs.pump(new ReadableStream({ start(controller) {
+      for (let i = 0; i < bytes.length;) {
+        const end = i + (i < 38 ? 1 : 4093);
+        controller.enqueue(bytes.subarray(i, end)); i = end;
+      }
+      controller.close();
+    } }), "stderr", "run");
+    const page = await store.query(query("logs"));
+    expect(page.rows.map((row: { text: string }) => row.text)).toEqual([
+      "last [REDACTED]", "x".repeat(16384), "", "[REDACTED]", "😀 [REDACTED]",
+    ]);
+    expect(store.drops("test")).toEqual({ log_truncated: 1 });
+    let seen = "";
+    while (!seen.includes("last ")) {
+      const chunk = await live.read();
+      if (chunk.done) break;
+      seen += new TextDecoder().decode(chunk.value);
+    }
+    expect(seen).toContain("last [REDACTED]");
+    expect(seen).not.toContain("secret");
+    expect(seen).not.toContain("-long");
+  } finally { stop.abort(); logs.close(); await store.close(); temp.cleanup(); }
+});
+
+test("fleet status flushes once with a live socket, preserves each scope and degrades when storage fails", async () => {
+  const { collectStatus } = await import("./api");
+  const { metric } = await import("../../config");
+  const { spyOn } = await import("bun:test");
+  const temp = tempDirectory(), store = new Telemetry(temp.dir, () => []);
+  const records = Array.from({ length: 24 }, (_, i) => ({ name: `bench-${i}` }));
+  try {
+    await store.declareCustom("bench-0", { saves: metric.counter() });
+    await store.declareCustom("bench-0", { saves: metric.counter({ unit: "files" }) });
+    const socket = store.begin("bench-0", "GET", "/ws", "websocket");
+    socket.headers(101);
+    store.lifecycle("bench-0", "start");
+    store.lifecycle("hidden", "private");
+    const start = spyOn(store, "statusReader");
+    const results = await collectStatus(store, records, new Set());
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(results.size).toBe(24);
+    expect(await store.customSummary("bench-0")).toEqual(results.get("bench-0")?.custom_metrics);
+    expect(results.has("hidden")).toBe(false);
+    expect(results.get("bench-0")).toMatchObject({
+      custom_metrics: { count: 1, last_seen: expect.any(Number) },
+      telemetry: {
+        last_5m: { websocket: { handshakes: 1, starts: 1, sockets: 1, starts_per_s: 1 / 300 } },
+        resources: { resident: null, source: null }, lifecycle: { event: "start" },
+        now: { websocket: { open_sockets: 1 } }, historical_drops: {}, retained_losses: {}, cursor: null,
+      },
+    });
+    expect(results.get("bench-23")).toMatchObject({
+      custom_metrics: { count: 0, last_seen: null }, telemetry: { last_5m: {}, lifecycle: null, coverage: { from_ms: null, to_ms: null } },
+    });
+    socket.finish();
+    await store.faultForTests("full");
+    const unavailable = await collectStatus(store, [records[0]!], new Set());
+    expect(unavailable.get("bench-0")?.telemetry).toMatchObject({ unavailable: true, last_5m: null, drops: { storage: expect.any(Number) } });
+  } finally { await store.close(); temp.cleanup(); }
+});

@@ -29,7 +29,7 @@ function provider(lists: { codex?: () => Promise<ModelInfo[]>; claude?: () => Pr
   const antigravity = vendor(lists.antigravity ?? (async () => []));
   const runs = new Runs({ codex: codex.adapter, claude: claude.adapter, antigravity: antigravity.adapter }, { codex: 2, claude: 2, antigravity: 2 }, owner, ...(waitMs === undefined ? [] : [waitMs]));
   const ask = async (body: Record<string, unknown>) => {
-    const response = await runs.handle(new Request("http://agents.test/v1/runs", { method: "POST", body: JSON.stringify({ prompt: "x", ...body }) }), { user: { email: owner }, token: { name: "t" }, write: async () => {} } as never);
+    const response = await runs.handle(new Request("http://agents.test/v1/runs", { method: "POST", body: JSON.stringify({ prompt: "x", actor: "job", ...body }) }), { user: { email: owner }, token: { name: "t" }, write: async () => {} } as never);
     if (response.status !== 200) return { status: response.status, ...(await response.json() as { error: { code: string; message: string; hint: string } }).error };
     const last = (await response.text()).trim().split("\n").map(line => JSON.parse(line) as RunEvent).at(-1)!;
     return { status: 200, code: last.type === "error" ? last.error.code : "ok", message: "" };
@@ -108,8 +108,8 @@ test("the check and the model list share one request to the vendor, and runs wit
   const { runs, ask, codex, claude } = provider();
   expect(await ask({ provider: "claude" })).toMatchObject({ code: "ok" });
   expect(claude.asked.times).toBe(0);
-  await Promise.all([ask({ provider: "codex", effort: "low" }), ask({ provider: "codex", effort: "high" }), runs.models()]);
-  expect((await runs.models()).codex).toEqual(CODEX);
+  await Promise.all([ask({ provider: "codex", effort: "low" }), ask({ provider: "codex", effort: "high" }), runs.models({ user: { email: owner } } as never)]);
+  expect((await runs.models({ user: { email: owner } } as never)).codex).toEqual(CODEX);
   expect(codex.asked.times).toBe(1);
 });
 

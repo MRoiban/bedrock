@@ -1,8 +1,10 @@
+import { tokenHash } from "../auth/sessions";
 import { releaseProvenance } from "./provenance";
 import { validateTokenScope, type TokenScope } from "./token-scope";
 import type { User } from "../config";
 import { BedrockError } from "../error";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
+import { openWriter } from "../db/writer";
 import { mkdir } from "node:fs/promises";
 import { privateFile } from "../private-file";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -11,7 +13,7 @@ import { asBedrockError } from "../error";
 import { atomicWrite } from "./config";
 
 export interface PebbleRecord { name: string; release: string; previous_release: string | null; status: string }
-export const tokenHash = (token: string) => new Bun.CryptoHasher("sha256").update(token).digest("hex");
+export { tokenHash };
 
 // Releases are stored relative to home so a moved install keeps its registry.
 function storedRelease(home: string, path: string | null) {
@@ -39,7 +41,7 @@ function relativizeReleases(db: Database) {
 
 export async function openDaemonDatabase(home: string, migrations = join(import.meta.dir, "migrations")) {
   await mkdir(home, { recursive: true, mode: 0o700 });
-  const db = new Database(join(home, "bedrock.sqlite"), { create: true, strict: true });
+  const db = openWriter(join(home, "bedrock.sqlite"));
   try {
     // NORMAL skips the per-commit fsync: WAL still survives process crashes, and power loss can drop only the latest commits.
     db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");

@@ -26,3 +26,16 @@ test("Onyx primitives preserve semantic markup and state", () => {
 test("Bedrock hooks retain the provider-required error", () => {
   expect(() => renderToString(<UploadButton bucket="attachments" onUpload={() => {}} />)).toThrow("Bedrock hooks need a BedrockProvider");
 });
+
+test("shells keep their own skip targets and accept scoped themes and app styles", () => {
+  const html = renderToString(<>
+    <AppShell name="Notes" className="notebook" data-theme="light" style={{ maxWidth: "100%" }}>One</AppShell>
+    <AppShell name="Other">Two</AppShell>
+  </>);
+  expect(html).toContain('class="bedrock-app notebook"');
+  expect(html).toContain('data-theme="light"');
+  expect(html).toContain('max-width:100%');
+  const targets = [...html.matchAll(/href="#([^"]+)"/g)].map(match => match[1]);
+  expect(new Set(targets).size).toBe(2);
+  for (const id of targets) expect(html).toContain(`id="${id}" tabindex="-1"`);
+});

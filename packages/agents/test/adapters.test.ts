@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AcpAdapter } from "../src/acp";
 import { ClaudeAdapter } from "../src/claude";
@@ -6,11 +8,9 @@ import { CodexAdapter, CodexRoutes, DISABLED_FEATURES, threadConfig } from "../s
 import type { Adapter, Provider, RunEvent, RunRequest } from "../src/types";
 
 const fake = (name: string) => [join(import.meta.dir, name)];
-// The adapter runs `<bin> app-server`; a wrapper script lets Bun stand in for the binary.
-const codexBin = join(import.meta.dir, "fake-codex.sh");
-await Bun.write(codexBin, `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "fake-codex.ts")}"\n`);
-await Bun.spawn(["chmod", "+x", codexBin]).exited;
-const fakeCodex = () => new CodexAdapter({ bin: codexBin, version: "test" });
+const home = await mkdtemp(join(tmpdir(), "fake-codex-"));
+afterAll(() => rm(home, { recursive: true, force: true }));
+const fakeCodex = () => new CodexAdapter({ bin: process.execPath, prefixArgs: fake("fake-codex.ts"), version: "test", home });
 const acp = (env?: Record<string, string>) => { Object.assign(process.env, env); return new AcpAdapter({ provider: "antigravity", label: "Antigravity", command: process.execPath, args: fake("fake-acp.ts"), version: "test", signIn: "Sign in." }); };
 
 async function run(adapter: Adapter, provider: Provider, request: Partial<RunRequest>, signal = new AbortController().signal) {
@@ -172,7 +172,7 @@ test("acp: answers, schema answers, sign-in and the limits of the text profile",
 test("claude: runs through the Agent SDK with no tools, settings or MCP servers", async () => {
   let seen: any;
   const messages = (list: object[]) => ((input: any) => { seen = input.options; return (async function* () { yield* list; })(); }) as any;
-  const ok = new ClaudeAdapter({ bin: "/bin/true", query: messages([
+  const ok = new ClaudeAdapter({ bin: process.execPath, query: messages([
     { type: "system", subtype: "init", model: "claude-test" },
     { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", delta: { type: "text_delta", text: "he" } } },
     { type: "assistant", message: { content: [{ type: "text", text: "hello" }] } },
@@ -181,24 +181,67 @@ test("claude: runs through the Agent SDK with no tools, settings or MCP servers"
   const answered = await run(ok, "claude", { schema: { type: "object" } });
   expect(answered.result).toEqual({ text: "hello", model: "claude-test", value: { word: "ok" } });
   expect(answered.events).toEqual([{ type: "text", text: "he" }]);
-  expect(seen).toMatchObject({ tools: [], allowedTools: [], permissionMode: "dontAsk", settingSources: [], mcpServers: {}, strictMcpConfig: true, persistSession: false, pathToClaudeCodeExecutable: "/bin/true", systemPrompt: { type: "preset", preset: "claude_code" } });
+  expect(seen).toMatchObject({ tools: [], allowedTools: [], permissionMode: "dontAsk", settingSources: [], mcpServers: {}, strictMcpConfig: true, persistSession: false, pathToClaudeCodeExecutable: process.execPath, systemPrompt: { type: "preset", preset: "claude_code" } });
   expect(await seen.canUseTool("Bash")).toMatchObject({ behavior: "deny" });
   expect(Object.keys(seen.env).some(key => key.startsWith("AGENTS_") || key.startsWith("BEDROCK_"))).toBe(false);
 
-  const tool = new ClaudeAdapter({ bin: "/bin/true", query: messages([
+  const malformed = new ClaudeAdapter({ bin: process.execPath, query: messages([
+    { type: "result", subtype: "success", is_error: false, result: "not structured" },
+  ]) });
+  expect((await run(malformed, "claude", { schema: { type: "object" } })).error?.code).toBe("AGENT_BAD_OUTPUT");
+
+  const tool = new ClaudeAdapter({ bin: process.execPath, query: messages([
     { type: "assistant", message: { content: [{ type: "tool_use", name: "Bash" }] } },
     { type: "result", subtype: "success", is_error: false, result: "done" },
   ]) });
   expect((await run(tool, "claude", {})).error?.code).toBe("AGENT_PROFILE_VIOLATION");
-  const web = await run(new ClaudeAdapter({ bin: "/bin/true", query: messages([
+  const web = await run(new ClaudeAdapter({ bin: process.execPath, query: messages([
     { type: "assistant", message: { content: [{ type: "tool_use", name: "WebSearch" }] } },
     { type: "result", subtype: "success", is_error: false, result: "found" },
   ]) }), "claude", { profile: "web" });
   expect(web.result?.text).toBe("found");
   expect(seen.tools).toEqual(["WebSearch", "WebFetch"]);
-  const failed = new ClaudeAdapter({ bin: "/bin/true", query: messages([{ type: "result", subtype: "error_during_execution", is_error: true }]) });
+  const failed = new ClaudeAdapter({ bin: process.execPath, query: messages([{ type: "result", subtype: "error_during_execution", is_error: true }]) });
   expect((await run(failed, "claude", {})).error?.code).toBe("AGENT_FAILED");
 });
+
+test("codex: cancelling during thread/start never sends the prompt", async () => {
+  const adapter = fakeCodex();
+  const controller = new AbortController();
+  try {
+    const pending = run(adapter, "codex", { model: "delayed", prompt: "CANCELLED" }, controller.signal);
+    const starting = Bun.file(join(home, "starting"));
+    for (let i = 0; i < 100 && !await starting.exists(); i++) await Bun.sleep(10);
+    expect(await starting.exists()).toBe(true);
+    controller.abort();
+    expect((await pending).error?.code).toBe("AGENT_CANCELLED");
+    await Bun.sleep(250);
+    expect(await Bun.file(join(home, "sent")).exists()).toBe(false);
+  } finally { await adapter.stop(); }
+});
+
+test("codex: recycle waits for starters and blocks new admission even under continuous load", async () => {
+  const adapter = new CodexAdapter({ bin: process.execPath, prefixArgs: fake("fake-codex.ts"), version: "test", home, recycleAfter: 2 });
+  const held = new AbortController();
+  const pid = async (model?: string) => (await run(adapter, "codex", { prompt: "PID", ...(model ? { model } : {}) })).result?.text;
+  try {
+    const [first, delayed, next] = await Promise.all([pid(), pid("delayed"), pid()]);
+    expect(first).toBeDefined();
+    expect(delayed).toBe(first);
+    expect(next).toBeDefined();
+    expect(next).not.toBe(first);
+
+    const ongoing = run(adapter, "codex", { prompt: "HANG" }, held.signal);
+    const waiting = pid();
+    const cancelled = await run(adapter, "codex", {}, AbortSignal.timeout(100));
+    expect(cancelled.error?.code).toBe("AGENT_CANCELLED");
+    held.abort();
+    expect((await ongoing).error?.code).toBe("AGENT_CANCELLED");
+    const fresh = await waiting;
+    expect(fresh).toBeDefined();
+    expect(fresh).not.toBe(next);
+  } finally { held.abort(); await adapter.stop(); }
+}, 30_000);
 
 const PNG = { mime: "image/png" as const, data: "iVBORw0KGgo=" };
 const JPEG = { mime: "image/jpeg" as const, data: "/9j/4AAQ" };
@@ -240,10 +283,8 @@ test("images reach every vendor in its own shape, and reasoning streams as its o
 }, 30_000);
 
 test("codex lists visible models, and chatgpt-web models run in the Web home, which keeps its threads", async () => {
-  const webBin = join(import.meta.dir, "fake-codex-web.sh");
-  await Bun.write(webBin, `#!/bin/sh\nFAKE_WEB=1 exec "${process.execPath}" "${join(import.meta.dir, "fake-codex.ts")}"\n`);
-  await Bun.spawn(["chmod", "+x", webBin]).exited;
-  const routes = new CodexRoutes(fakeCodex(), new CodexAdapter({ bin: webBin, version: "test", keepThreads: true }));
+  const web = new CodexAdapter({ bin: process.execPath, prefixArgs: [...fake("fake-codex.ts"), "--web"], home, version: "test", keepThreads: true });
+  const routes = new CodexRoutes(fakeCodex(), web);
   try {
     expect(await routes.models()).toEqual([
       { id: "gpt-test", name: "Test", efforts: ["low", "high"], defaultEffort: "low", images: true, default: true },

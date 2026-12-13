@@ -7,16 +7,23 @@ const redKeys: (keyof Red)[] = ["starts", "completions", "failures", "client_abo
 const resourceKeys = ["resident", "swap", "cpu_us", "oom_kills", "source", "interval_ms", "cpu_percent", "covered_ms", "resident_bytes_ms", "swap_bytes_ms", "resident_peak", "swap_peak"];
 
 // Numeric field positions are private to storage; public rows keep the named fields.
-export function packRed(value: Red) {
-  return JSON.stringify(redKeys.flatMap((key, index) => {
-    const field = value[key];
-    if (Array.isArray(field)) {
-      const buckets = field.flatMap((count, bucket) => count ? [bucket, count] : []);
-      return buckets.length ? [index, buckets] : [];
+export function packRed(value: Red, skipEmpty = false) {
+  const fields: (number | number[])[] = [];
+  for (let i = 0; i < redKeys.length; i++) {
+    const field = value[redKeys[i]!];
+    if (!field) continue; // Older verbose rows can predate an appended field.
+    if (typeof field === "number") {
+      fields.push(i, field);
+      continue;
     }
-    return field ? [index, field] : [];
-  }));
+    let buckets: number[] | undefined;
+    for (let j = 0; j < field.length; j++) if (field[j]) (buckets ??= []).push(j, field[j]!);
+    if (buckets) fields.push(i, buckets);
+  }
+  if (skipEmpty && fields.length === 2 && fields[0] === redKeys.indexOf("gauge_at")) return "[]";
+  return JSON.stringify(fields);
 }
+
 export function unpackRed(json: string): Red {
   const fields = JSON.parse(json);
   if (!Array.isArray(fields)) return fields;

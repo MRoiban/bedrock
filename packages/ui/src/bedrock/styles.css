@@ -1,16 +1,99 @@
-/* These web layouts use the Onyx token contract and need no consumer build step. */
-body { margin: 0; background: var(--onyx-surface-app); color: var(--onyx-text-foreground); font-family: var(--onyx-font-family); }
-.bedrock-app { min-height: 100vh; display: flex; flex-direction: column; }
-.bedrock-header { min-height: 76px; padding: 18px max(24px, calc((100vw - 960px) / 2)); border-bottom: 1px solid var(--onyx-shell-tabs-border); display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
-.bedrock-brand { display: inline-flex; gap: 10px; align-items: center; font-size: 18px; font-weight: 650; text-decoration: none; color: var(--onyx-text-foreground); }
-.bedrock-brand .codicon { color: var(--onyx-control-focus-ring); }
-.bedrock-content { width: min(100%, 960px); margin: 0 auto; padding: 48px 24px; flex: 1; }
-.bedrock-footer { padding: 24px; text-align: center; font-size: 12px; color: var(--onyx-text-description); }
-.bedrock-user-menu { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
-.bedrock-avatar { width: 28px; height: 28px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: var(--onyx-state-hover); object-fit: cover; }
-.bedrock-muted { color: var(--onyx-text-muted); }
-.bedrock-error { color: var(--onyx-state-error); font-size: 13px; }
-.bedrock-sign-in { max-width: 420px; margin: 48px auto; text-align: center; }
-.bedrock-sign-in [data-slot="panel-body"] { display: flex; flex-direction: column; align-items: center; gap: 16px; padding: 36px; }
-.bedrock-upload { display: flex; flex-direction: column; gap: 8px; min-width: 140px; }
-@media (max-width: 540px) { .bedrock-content { padding-top: 28px; } .bedrock-user-name { display: none; } }
+/* Ordinary pebble CSS can override the shell regardless of import order. */
+@layer bedrock {
+  body, .bedrock-app {
+    margin: 0;
+    background: var(--onyx-surface-app);
+    color: var(--onyx-text-foreground);
+    font-family: var(--onyx-font-family);
+  }
+  .bedrock-app {
+    --bedrock-edge: max(var(--bedrock-gutter, clamp(var(--onyx-space-3), 5%, var(--onyx-space-6))),
+                        (100% - var(--bedrock-content-width, 60rem)) / 2);
+    min-height: 100vh;
+    min-height: 100dvh;
+    display: flex;
+    flex-direction: column;
+  }
+  .bedrock-header, .bedrock-footer { padding-inline: var(--bedrock-edge); }
+  .bedrock-header {
+    min-height: calc((var(--onyx-control-height-md) + 2 * var(--onyx-space-6)) * var(--onyx-scale-ui));
+    padding-block: calc(var(--onyx-space-3) * var(--onyx-scale-ui));
+    border-bottom: 1px solid var(--onyx-shell-tabs-border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--onyx-space-4);
+    flex-wrap: wrap;
+  }
+  .bedrock-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--onyx-space-2);
+    font-size: calc(var(--onyx-text-xl) * var(--onyx-scale-type));
+    font-weight: var(--onyx-weight-semibold);
+    line-height: var(--onyx-leading-tight);
+    color: var(--onyx-text-foreground);
+    text-decoration: none;
+    overflow-wrap: anywhere;
+  }
+  .bedrock-brand .codicon { color: var(--onyx-control-focus-ring); }
+  .bedrock-skip {
+    position: fixed;
+    inset-block-start: var(--onyx-space-2);
+    inset-inline-start: var(--onyx-space-2);
+    z-index: var(--onyx-z-overlay);
+    padding: var(--onyx-space-2) var(--onyx-space-3);
+    background: var(--onyx-surface-raised);
+    color: var(--onyx-text-link);
+    border-radius: var(--onyx-radius-md);
+  }
+  .bedrock-skip:not(:focus) { clip-path: inset(50%); pointer-events: none; }
+  .bedrock-skip:focus-visible, .bedrock-brand:focus-visible, .bedrock-content:focus-visible {
+    outline: var(--onyx-space-0-5) solid var(--onyx-control-focus-ring);
+    outline-offset: var(--onyx-space-0-5);
+  }
+  .bedrock-content {
+    margin-inline: var(--bedrock-edge);
+    padding-block: clamp(var(--onyx-space-6), 5vw, calc(2 * var(--onyx-space-6)));
+    min-width: 0;
+    flex: 1;
+  }
+  .bedrock-footer {
+    padding-block: var(--onyx-space-6);
+    text-align: center;
+    font-size: calc(var(--onyx-text-sm) * var(--onyx-scale-type));
+    color: var(--onyx-text-description);
+  }
+  .bedrock-user-menu, .bedrock-error {
+    font-size: calc(var(--onyx-text-md) * var(--onyx-scale-type));
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+  .bedrock-user-menu { display: flex; align-items: center; gap: var(--onyx-space-2); flex-wrap: wrap; }
+  .bedrock-avatar {
+    width: calc(var(--onyx-control-height-md) * var(--onyx-scale-ui));
+    aspect-ratio: 1;
+    flex: none;
+    border-radius: var(--onyx-radius-full);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--onyx-state-hover);
+    object-fit: cover;
+  }
+  .bedrock-muted { color: var(--onyx-text-muted); }
+  .bedrock-error { color: var(--onyx-state-error); }
+  .bedrock-sign-in { max-width: 26.25rem; margin: var(--onyx-space-8) auto; text-align: center; overflow-wrap: anywhere; }
+  .bedrock-sign-in [data-slot="panel-body"] {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--onyx-space-4);
+    padding: clamp(var(--onyx-space-4), 6vw, var(--onyx-space-8));
+  }
+  .bedrock-upload { display: flex; flex-direction: column; gap: var(--onyx-space-2); min-width: min(100%, 8.75rem); max-width: 100%; }
+  .bedrock-upload [data-slot="button"] { white-space: normal; overflow-wrap: anywhere; height: auto; min-height: var(--onyx-control-height-md); }
+  @media (max-width: 540px) {
+    .bedrock-user-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  }
+}

@@ -6,12 +6,18 @@ export async function deliver(evaluator: AlertEvaluator, home: string, webhook: 
   if (!webhook) return;
   const store = evaluator.store, db = store.db;
   store.prune();
+  const pending = store.pending();
+  // Backoff can cross the delivery alarm threshold even when no row is due.
+  if (!pending.length) { evaluator.deliveryBroken(); return; }
   const url = new URL(webhook), target = hostTarget(url.host, store.host);
   const local = proxyPort && url.hostname.endsWith(`.${store.host}`) && target && !["auth", "bedrock"].includes(target);
   const destination = local ? `http://127.0.0.1:${proxyPort}${url.pathname}` : webhook;
-  const secret = (await Bun.file(join(home, "alerts-secret")).text().catch(() => "")).trim();
+  const credential = (await Bun.file(join(home, "alerts-secret")).text().catch(() => "")).trim();
+  // Legacy credentials occupy one line. A rotated secret is bound to the receiver in the same atomic file.
+  const [receiver, token] = credential.split(/\r?\n/);
+  const secret = token === undefined ? credential : receiver === webhook ? token : "";
   let attempts = 0;
-  for (const row of store.pending()) {
+  for (const row of pending) {
     const incident = row.incident ? db.query<Incident, [string]>("SELECT * FROM incidents WHERE id=?").get(row.incident) : null;
     if (incident) {
       if (incident.resolved !== null && incident.notified === null && db.query("SELECT 1 FROM outbox WHERE incident=? AND error IN ('INHIBITED','SILENCED')").get(incident.id)) {

@@ -18,7 +18,7 @@ export class Releases {
   async exclusive<T>(name: string, action: () => Promise<T>): Promise<T> {
     if (this.stopping) throw new BedrockError("DAEMON_STOPPING", "The daemon is stopping.", "Restart the daemon and retry.");
     if (this.busy.has(name)) throw new BedrockError("PEBBLE_BUSY", `${name} already has an operation in progress.`, "Wait for the operation to finish, then retry.");
-    const work = Promise.resolve().then(action);
+    const work = Promise.resolve(this.supervisor.joinRestore(name)).then(action);
     this.busy.set(name, work);
     try { return await work; } finally { this.busy.delete(name); }
   }
@@ -80,6 +80,8 @@ export class Releases {
         await Bun.write(archive, new Response(request.body));
         await extract(archive, release);
         await Bun.write(join(release, provenanceFile), JSON.stringify(decodeProvenance(request.headers.get("x-bedrock-provenance"))));
+        const path = join(pebbleDataDir(this.supervisor.dataRoot, name), "db.sqlite");
+        if (await Bun.file(path).exists()) await assertRollbackSafe(path, release);
         await installRelease(release);
         const secrets = await createSecrets(this.home).env(name);
         const logs = this.supervisor.logs(name);
@@ -93,9 +95,14 @@ export class Releases {
         await this.prune(name).catch(error => this.warn(name, error));
         return { ...this.db.get(name)!, public_routes: child.publicRoutes, exclusive_services };
       } catch (error) {
-        if (!activated) {
+        // Selection is durable at db.save, before child activation and retirement finish.
+        if (!activated && this.db.get(name)?.release !== release) {
           if (child) await stopChild(child);
           await rm(release, { recursive: true, force: true });
+        }
+        if (this.db.get(name)?.release === release) {
+          if (child && this.supervisor.child(name) !== child) await stopChild(child);
+          throw asBedrockError(error, "DEPLOY_ACTIVATION_FAILED", `The new release is selected. Check bedrock status ${name} and restart it before retrying.`, root);
         }
         throw asBedrockError(error, "DEPLOY_FAILED", `Check bedrock logs ${name}, fix the archive or dependencies, and redeploy. The previous release is still selected.`, root);
       } finally { await rm(archive, { force: true }); }
@@ -118,7 +125,7 @@ export class Releases {
     const record = this.record(name);
     const child = await this.supervisor.launch(name, record.release, this.supervisor.child(name)?.devSource);
     const old = this.supervisor.child(name);
-    try { this.supervisor.activate(name, child); this.db.status(name, "running"); }
+    try { this.db.status(name, "running"); this.supervisor.activate(name, child); }
     catch (error) { await stopChild(child); throw error; }
     if (old) await retireChild(old).catch(error => this.warn(name, error));
     const exclusive_services = await this.supervisor.startExclusive(name, child);

@@ -1,23 +1,7 @@
 #!/usr/bin/env bun
-import { alertsCommand } from "./alerts";
-import { errorsCommand } from "./errors";
-import { creatorCommand } from "./creator";
-import { secretsCommand } from "./secrets";
-import { setupWizard } from "./setup";
-import { newPebble } from "./new";
-import { selfUpdate, remoteSelfUpdate } from "./update";
-import { backupCommand } from "./backup";
-import { jobsCommand } from "./jobs";
 import { buildInfo, formatBuild, sourceCheckout } from "../version";
-import { opsCommand, opsCommands } from "./ops";
 import { BedrockError, asBedrockError } from "../error";
-import { daemonCommand, daemonCommands } from "./daemon";
-import { init } from "./init";
-import { dbCommand } from "./db";
-import { dev, devWorker } from "./dev";
 import { bedrockHome } from "../daemon/config";
-import { moveData } from "../daemon/move-data";
-
 import { commands } from "./commands";
 import { diagnosticWord, locateValue, parse, replaySuggestions, usageError } from "./args";
 import { commandAt, flagsFor, resolveCommand, suggestCommands } from "./registry";
@@ -96,27 +80,9 @@ function showHelp(args: string[], json: boolean) {
   return true;
 }
 
-// One handler per top-level command; each receives input already checked against commands.ts.
-const handlers: Record<string, Handler> = {
-  new: (parsed, json) => newCommand(parsed, json),
-  init: (parsed, json) => initCommand(parsed, json),
-  dev: (parsed, json) => devCommand(parsed, json),
-  db: (parsed, json) => dbCommand(parsed, json),
-  data: (parsed, json) => dataCommand(parsed, json),
-  "self-update": (parsed, json) => updateCommand(parsed, json),
-  version: (parsed, json) => versionCommand(parsed, json),
-  test: async (parsed, json) => (await import("./test")).testCommand(parsed, json),
-  setup: async (parsed, json) => { const result = await setupWizard(parsed, json); return json ? result : undefined; },
-  completion: async (parsed, json) => completionCommand(parsed.positionals, json),
-  ...Object.fromEntries(daemonCommands.map(name => [name, daemonCommand])),
-  ...Object.fromEntries(opsCommands.map(name => [name, opsCommand])),
-  "pebble-token": creatorCommand, session: creatorCommand,
-  secrets: secretsCommand, backup: backupCommand, alerts: alertsCommand, errors: errorsCommand, jobs: jobsCommand,
-};
-
 async function main() {
   const raw = process.argv.slice(2);
-  if (internalEntry(raw) === "__dev_worker") { await devWorker(); return; }
+  if (internalEntry(raw) === "__dev_worker") { await (await import("./dev")).devWorker(); return; }
   // Completion consumes raw words, including option-looking ones.
   if (raw[0] === "__complete") { await completeCommand(raw.slice(1), false, commands); return; }
   const { args, json } = cliArgs(raw);
@@ -139,13 +105,14 @@ export function internalEntry(raw: string[]) {
 }
 
 const newCommand: Handler = async (parsed, json) => {
+  const { newPebble } = await import("./new");
   const result = await newPebble(parsed.positionals[0]!, parsed.flags["--template"] as string | undefined, { json });
   return json ? result : undefined;
 };
 
 const initCommand: Handler = async parsed => ({
   command: "init",
-  ...await init(parsed.positionals[0]!, process.cwd(), parsed.flags["--template"] as string | undefined, true, await sourceCheckout()),
+  ...await (await import("./init")).init(parsed.positionals[0]!, process.cwd(), parsed.flags["--template"] as string | undefined, true, await sourceCheckout()),
 });
 
 const devCommand: Handler = async (parsed, json) => {
@@ -154,15 +121,16 @@ const devCommand: Handler = async (parsed, json) => {
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw usageError(parsed.path, `Invalid value '${value}' for --port; use an integer from 0 to 65535.`);
   }
-  await dev(json, port);
+  await (await import("./dev")).dev(json, port);
 };
 
 const dataCommand: Handler = async (parsed, json) => ({
   command: "data move",
-  ...await moveData(bedrockHome(), parsed.positionals[0]!, json ? {} : { progress: line => stderr(plain(line)) }),
+  ...await (await import("../daemon/move-data")).moveData(bedrockHome(), parsed.positionals[0]!, json ? {} : { progress: line => stderr(plain(line)) }),
 });
 
 const updateCommand: Handler = async (parsed, json) => {
+  const { selfUpdate, remoteSelfUpdate } = await import("./update");
   const update = parsed.flags["--remote"] ? await remoteSelfUpdate(json ? {} : {
     onUpdate: update => stdout(plain(`Updating remote bedrock ${update.from.slice(0, 7)} → ${update.to.slice(0, 7)} · waiting for daemon…`)),
   }) : await selfUpdate();
@@ -176,6 +144,27 @@ const versionCommand: Handler = async (_parsed, json) => {
   const info = await buildInfo();
   if (json) return info;
   stdout(formatBuild(info));
+};
+
+// Keep help and shell completion independent of the database, server and build toolchain.
+const daemon: Handler = async (parsed, json) => (await import("./daemon")).daemonCommand(parsed, json);
+const ops: Handler = async (parsed, json) => (await import("./ops")).opsCommand(parsed, json);
+const creator: Handler = async (parsed, json) => (await import("./creator")).creatorCommand(parsed, json);
+const handlers: Record<string, Handler> = {
+  new: newCommand, init: initCommand, dev: devCommand, data: dataCommand, "self-update": updateCommand, version: versionCommand,
+  db: async (parsed, json) => (await import("./db")).dbCommand(parsed, json),
+  test: async (parsed, json) => (await import("./test")).testCommand(parsed, json),
+  setup: async (parsed, json) => { const result = await (await import("./setup")).setupWizard(parsed, json); return json ? result : undefined; },
+  completion: async (parsed, json) => completionCommand(parsed.positionals, json),
+  daemon, deploy: daemon, ls: daemon, logs: daemon, start: daemon, stop: daemon, restart: daemon,
+  rollback: daemon, rm: daemon, token: daemon, whoami: daemon, status: daemon, metrics: daemon,
+  tunnel: ops, service: ops, doctor: ops, login: ops, logout: ops,
+  "pebble-token": creator, session: creator,
+  secrets: async (parsed, json) => (await import("./secrets")).secretsCommand(parsed, json),
+  backup: async (parsed, json) => (await import("./backup")).backupCommand(parsed, json),
+  alerts: async (parsed, json) => (await import("./alerts")).alertsCommand(parsed, json),
+  errors: async (parsed, json) => (await import("./errors")).errorsCommand(parsed, json),
+  jobs: async (parsed, json) => (await import("./jobs")).jobsCommand(parsed, json),
 };
 
 export function exitCodeFor(code: string, command?: string) {

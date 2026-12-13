@@ -2,7 +2,7 @@ import { createSecrets } from "../secrets";
 import { join } from "node:path";
 import { BedrockError } from "../../error";
 import { scrub, type ErrorEvent } from "../../errors/model";
-import { prepareError } from "./prepare";
+import { prepareError, type PreparedError } from "./prepare";
 import { ErrorStore } from "./store";
 import { SourceMapCache, SymbolicationBatch } from "./symbolication";
 export interface ErrorWork {
@@ -29,12 +29,18 @@ export class ErrorWorker {
         return this.protections.get(pebble)!;
       };
       if (data.op === "errors.batch") {
-        const transitions = [], symbols = new SymbolicationBatch(this.maps);
+        const rows: { pebble: string; prepared: PreparedError }[] = [], symbols = new SymbolicationBatch(this.maps);
         for (const { pebble, event } of data.errorRecords) {
           const prepared = await prepareError(home, pebble, event, event.runtime, await protect(pebble), symbols);
           if (!prepared) { store.drop("invalid"); continue; }
-          const transition = store.write(pebble, prepared); if (transition) transitions.push(transition);
+          rows.push({ pebble, prepared });
         }
+        // One acknowledgment covers the batch. No fallible maintenance after it commits.
+        store.maintain();
+        const transitions = store.db.transaction(() => rows.flatMap(({ pebble, prepared }) => {
+          const transition = store.write(pebble, prepared);
+          return transition ? [transition] : [];
+        }))();
         return { transitions };
       }
       if (data.op === "errors.maintain") { store.maintain(); return true; }

@@ -1,3 +1,4 @@
+import { backupState as readBackupState } from "../../backup/state";
 import { join } from "node:path";
 import { BedrockError } from "../../error";
 import type { DaemonDatabase } from "../db";
@@ -6,6 +7,7 @@ import type { Supervisor } from "../supervisor";
 import type { JobEvent, PebbleCheck, Readiness, Snapshot } from "./model";
 interface Pending { resolve: (value: any) => void; reject: (error: unknown) => void; timer: ReturnType<typeof setTimeout> }
 export class Alerts {
+  private activeJobs = new Set<string>();
   private worker: Worker | undefined;
   private pending = new Map<number, Pending>();
   private id = 0;
@@ -26,7 +28,7 @@ export class Alerts {
       if (data.error) pending.reject(new BedrockError(data.error.code, data.error.message, data.error.hint)); else pending.resolve(data.value);
     };
     this.worker.onerror = event => { event.preventDefault(); this.crash(); };
-    this.worker.postMessage({ op: "init", home: this.home, config: this.config ? { domain: this.config.domain, alerts: this.config.alerts } : undefined, proxyPort: this.proxyPort, testClock: !!this.clock, now: this.clock?.() });
+    this.worker.postMessage({ op: "init", activeJobs: [...this.activeJobs], home: this.home, config: this.config ? { domain: this.config.domain, alerts: this.config.alerts } : undefined, proxyPort: this.proxyPort, testClock: !!this.clock, now: this.clock?.() });
   }
   private crash() {
     this.worker?.terminate(); this.worker = undefined;
@@ -44,7 +46,11 @@ export class Alerts {
     });
   }
   private record(work: Promise<unknown>) { void work.then(() => { this.warned = false; }).catch(() => { if (!this.warned) console.error("Alerts unavailable: inspect daemon logs, disk space and bedrock alerts."); this.warned = true; }); }
-  job(pebble: string, event: JobEvent) { this.record(this.rpc("job", { pebble, event })); }
+  job(pebble: string, event: JobEvent) {
+    if (event.state === "started") this.activeJobs.add(event.run);
+    else this.activeJobs.delete(event.run);
+    this.record(this.rpc("job", { pebble, event }));
+  }
   exit(pebble: string) { this.record(this.rpc("exit", { pebble })); }
   setProxyPort(port: number) { this.proxyPort = port; this.record(this.rpc("proxy", { port })); }
   view() { return this.rpc("view"); }
@@ -88,7 +94,7 @@ export class Alerts {
     const snapshot: Snapshot = { pebbles, tunnel: tunnel() };
     const backup = (await readConfig(this.home).catch(error => { if (config.domain === "localhost") return config; throw error; })).backup;
     if (backup) {
-      const state = await Bun.file(join(this.home, "backup-state.json")).json().catch(() => null);
+      const state = await readBackupState(this.home, backup);
       snapshot.backup = { interval: (backup.intervalMinutes ?? 60) * 60000, successes: Object.fromEntries(["_daemon", ...records.map(p => p.name)].map(name => [name, (name === "_daemon" ? state?.daemon : state?.pebbles?.[name]) ?? null])) };
     }
     await this.rpc("snapshot", { snapshot });

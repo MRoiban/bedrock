@@ -1,5 +1,26 @@
 # Work log
 
+## Release integration (2026-12-13 UTC)
+
+Combined the resource and stability work through `9cfe742` with the agent sessions, model lists and stream keepalives from `19f2a4f`. The provider requires a pinned owner on all four routes. Only explicit owner jobs may omit a user. Keep the separately deployed Typewriter release in mind when changing the wire format. The local-only notes below describe their original dates.
+
+## Resource pass (2026-12-13 UTC)
+Local only. [Measurements and repeat commands](docs/performance.md) compare `45209f2` to this pass. The 24-pebble eight-day replays preserved history, eviction counts and all status rows. Keep the deletion order in telemetry retention. Chunking directly by timestamp added 21 MB of page fragmentation in the low replay. Grouping raw samples ahead of other records saved space there but dropped 4,848 inputs under high pressure, so the writer keeps the original insertion order.
+
+Bun's `routes` table needs 1.2.3 even though CLI installation allows 1.2.0. On 1.2.22, collecting garbage on close alone failed intermittently. The writer capability check keeps statement tracking off 1.4.3 and 1.4.5. Keep the compatibility tests separate from heavy disk benchmarks. The final Linux run on Bun 1.4.3 passed 938 tests with 7 platform or shell skips.
+
+## Stability review follow-up (2026-12-12)
+Local repairs and remaining operational limits are indexed in [the ledger](docs/audit-ledger.md#repair-status-after-independent-review). The [probes](docs/audit-probes.md) now accommodate early failures. The previous boot restore/stop races have regression coverage. Upgrade the daemon and runtime together, check pending migrations for backward compatibility, and add `--yes` to scripts that remove secrets or revoke deploy tokens. The local branch and GitHub main have different agent code. No rollout or branch integration was done.
+
+## Agent hardening (2026-12-12)
+Local changes only. The provider and Typewriter (`feat/agents-provider`, `f8f7701`) still need a coordinated rollout.
+Set Typewriter's `AGENTS_OWNER` to match the provider's confirmed owner before deploying Typewriter.
+Deploy the provider before any caller using the new `job: true` wire format. The existing Typewriter
+client already sends an email. Antigravity stays disabled until it can restrict tools before execution.
+Codex 0.177.1 includes global instructions even with `project_doc_max_bytes=0`. Mock tests confirmed that
+explicit base and developer instructions replace custom configuration but cannot suppress global
+`AGENTS.md`. The provider refuses homes containing those files. The installed CLI ran 208 mock turns at concurrency four through two successive app-servers, with no failures or personal markers in requests. No live logins were used in these checks.
+
 ## Now (checked 2026-11-08)
 Goal: built-in observability, alerting, `bedrock test`, a monitoring pebble and an off-box watcher, per `docs/design/observability/DESIGN.md` (owner decisions there are binding). M0–M5 are built, reviewed (Rottweiler budget spent on both the core and M5) and live.
 
@@ -72,7 +93,8 @@ Owner asked for Einstein to feel as capable as T3 Code: code execution with NO s
 ## Open
 - Waiting on owner: boot-herd proposal (health grace or staggered starts — on a cold HDD, `newspaper-nightly` misses the 15 s health gate after daemon restarts and needs a manual restart); confirm the drill's ntfy push and issue email arrived.
 - Not yet observed: a real ntfy push from a Bedrock incident since the Poke→ntfy switch.
-- Follow-ups, pre-existing and outside M5: requests during `supervisor.restore()` get 503 instead of joining the pebble's startup (restore is serial); a stop issued while restore is starting a pebble is undone when startup completes; daemon writes ~10 MiB/min while `observability.sqlite` stays tiny (telemetry write amplification, unmeasured); an undelivered "opened" page whose incident already resolved should become one "was down N min" note, not a late page + resolved pair.
+- After the next daemon upgrade, compare production write volume against the old ~10 MiB/min observation. Local replays are synthetic.
+- An undelivered "opened" page whose incident already resolved should become one "was down N min" note.
 - Accepted risk: the monitor's DB+WAL can exceed its 64 MiB cap under a pinned reader (only avoidable by pausing all writes); Bedrock's own WAL backstop bounds it.
 
 ## Undo notes
@@ -80,8 +102,8 @@ Owner asked for Einstein to feel as capable as T3 Code: code execution with NO s
 
 ## Gotchas
 - Never `git add -A` here: untracked `reports/` and `research_notes/` get committed (happened twice; `research_notes/` was stripped from history with filter-branch, backup ref `backup/observability-pre-filter`). filter-branch checkout deletes such files from disk — restore them from the backup ref.
-- Run tests with `TMPDIR=/dev/shm`: `/tmp` is a small tmpfs and causes bogus ENOSPC.
-- Known full-suite failures, not regressions: the two real-daemon socket backpressure tests (fail on `main` too) and "standalone react installs…", which times out at 30 s under load and passes alone with `--timeout 90000`.
+- Check `df -h /tmp /dev/shm` before a full run. Use a temp `BEDROCK_HOME` and a `TMPDIR` with spare room outside the checkout.
+- The standalone React install can exceed its 30 s deadline during heavy disk activity. It passed alone in 5.7 s at the default timeout. Run the full suite separately from storage benchmarks.
 - No working IPv6 on this host: curl to `*.mc2.onl` intermittently returns 000. Use `curl -4` before blaming a deploy.
 - Wrangler OAuth here can deploy Workers but has no DNS or routes scope; zone DNS edits go through the tunnel cert's token (`~/.bedrock/cloudflared/cert.pem`, base64 JSON apiToken/zoneID). Never print it.
 - Bedrock rejects every `BEDROCK_*` secret name ("reserved"); pebble secrets need another prefix.
@@ -94,3 +116,6 @@ Owner asked for Einstein to feel as capable as T3 Code: code execution with NO s
 
 ## History
 Detailed per-step log up to 2026-11-08 is in this file's git history (`git log -p WORKLOG.md`); outcomes are in PR #8 and the commit messages.
+- Follow-up `78e78f2` (live, `agents` redeployed from it): a `runtime` service aborts in-flight runs and stops the agent processes on stop/deploy; secret `AGENTS_OWNER` pins the one email runs are for (set live to the second configured creator, who minted typewriter's token; owner still has to confirm that is the right address). Restart drill with one real Codex and one real Claude run in flight: both callers got `AGENT_INTERRUPTED`, the Codex app-server was gone at once, the Claude CLI exited by itself a few seconds later. Never put a token in a `curl` argument during drills: it shows in `ps`.
+- Still open: Antigravity needs `agy` installed and signed in for the daemon user (untested against the real CLI); rosenquartz not migrated, so `bedrock/agents` has one caller (ARCHITECTURE.md §3 says so); no multi-day soak; Codex shares `~/.codex` with T3 and the terminal.
+- Babel and the provider (E4, `research_notes/Bedrock agent provider/experiments/E4_shared_app_server_for_babel.md`, mock only): one `codex app-server` can serve Babel's `codex --remote` terminal and locked-down provider threads at once, and the lockdown holds. Not adopted: commands run with the server's environment instead of the user's shell, Babel's `developer_instructions` flag cannot be set from the terminal side and leaks into every thread when set on the server, provider recycling would end open terminals, and `app-server proxy` is raw WebSocket bytes, so the provider would have to leave stdio. Babel showing `agents.status()` is not built: bricks have no route to pebble secrets except reading env in native code, and the status brick has no place for host status yet.

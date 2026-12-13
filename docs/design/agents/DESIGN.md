@@ -18,19 +18,19 @@ Decisions made while building, open to change:
 
 - **Runs are for the owner.** The vendors' subscription terms let a plan answer its owner's requests. The owner is
   the email in the provider's `AGENTS_OWNER` secret. Both the calling token's user and the person who started the
-  run must be that email, or the run is refused (`AGENT_ACTOR_NOT_OWNER`). Jobs act for the token's user. Without
-  the secret the owner is whoever minted the calling token, which any creator can do: set it.
+  run must be that email, or the run is refused (`AGENT_ACTOR_NOT_OWNER`). Owner jobs explicitly pass `job: true`.
+  The provider refuses access without the owner secret, and the client rejects anonymous users.
 - **Profiles fail closed.** `text` means the agent sees only the prompt; `web` adds web search. Each adapter
   removes tools where the vendor allows it, and also stops any run that starts a tool the profile forbids
   (`AGENT_PROFILE_VIOLATION`). A vendor that cannot honour a profile refuses it (`AGENT_PROFILE_UNSUPPORTED`):
-  Antigravity has no `web` profile, because ACP cannot limit its tools to search.
-- **No conversation state.** One prompt, one answer. Pebbles that need threads keep them in their own database.
-- **Nothing survives a restart.** The pebble's `runtime` service ends in-flight runs when it stops; callers get
+  Antigravity remains disabled for both profiles until it can restrict tools before execution.
+  Codex overrides developer instructions and refuses homes containing global instruction files.
+- **No conversation state in text and web runs.** One prompt, one answer. Pebbles that need threads keep them in their own database.
+- **Active runs end on restart.** The pebble's `runtime` service ends in-flight runs when it stops; callers get
   `AGENT_INTERRUPTED` and decide whether to retry. No agent process outlives the pebble.
 - **The Codex runtime is shared and replaced.** One app-server serves all Codex runs (one process refreshes the
   login), is replaced after 200 threads (it keeps about 0.6 MB per thread) and stops after 10 idle minutes.
-  Claude and Antigravity use one process per run.
-- **Left out of v1:** tools a caller gives to a run (MCP), approvals, per-caller quotas, a status page.
+  New Codex runs wait while the old process drains. Claude uses one process per run.
 - **Images, reasoning and model lists (2026-12-07).** Added for Einstein, a chat pebble. A run may carry
   pictures; each vendor gets them in its own client shape. Visible reasoning streams as its own event. `GET
   /v1/models` lists models through each vendor's client interface. All three are additive: old callers send

@@ -22,7 +22,7 @@ test("opens SQLite with required pragmas and ordered, idempotent migrations", as
   } finally { database.close(); temp.cleanup(); }
 });
 
-test("a failed migration rolls back both SQL and history, retaining earlier migrations", async () => {
+test("a failed migration rolls back both SQL and history, including earlier files in the pending batch", async () => {
   const temp = tempDirectory();
   const database = openDatabase(temp.dir);
   try {
@@ -30,11 +30,11 @@ test("a failed migration rolls back both SQL and history, retaining earlier migr
     await Bun.write(join(dir, "0001.sql"), "CREATE TABLE items (id TEXT);");
     await Bun.write(join(dir, "0002.sql"), "INSERT INTO items VALUES ('oops'); CREATE TABLE partial (id TEXT); INSERT INTO missing VALUES (1);");
     await expect(applyMigrations(database.sqlite, dir)).rejects.toMatchObject({ code: "MIGRATION_FAILED" });
-    expect(database.sqlite.query("SELECT * FROM items").all()).toEqual([]);
-    expect(database.sqlite.query("SELECT name FROM _bedrock_migrations").all()).toEqual([{ name: "0001.sql" }]);
+    expect(database.sqlite.query("SELECT name FROM sqlite_master WHERE name='items'").get()).toBeNull();
+    expect(database.sqlite.query("SELECT name FROM _bedrock_migrations").all()).toEqual([]);
     expect(database.sqlite.query("SELECT name FROM sqlite_master WHERE name='partial'").get()).toBeNull();
     await Bun.write(join(dir, "0002.sql"), "INSERT INTO items VALUES ('fixed');");
-    expect(await applyMigrations(database.sqlite, dir)).toEqual(["0002.sql"]);
+    expect(await applyMigrations(database.sqlite, dir)).toEqual(["0001.sql", "0002.sql"]);
   } finally { database.close(); temp.cleanup(); }
 });
 
@@ -76,5 +76,83 @@ test("a migration that turns foreign keys off runs outside them and must pass fo
     await expect(applyMigrations(sqlite, dir)).rejects.toMatchObject({ code: "MIGRATION_FOREIGN_KEY" });
     expect(sqlite.query("SELECT id FROM parents").all()).toEqual([{ id: "p" }]);
     expect(sqlite.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
+  } finally { database.close(); temp.cleanup(); }
+});
+
+for (const form of ["foreign_keys=0", "foreign_keys='off'", "main.foreign_keys=OFF", "foreign_keys(0)", "foreign_keys=false"]) {
+  test(`rebuilding a referenced table preserves rows with ${form}`, async () => {
+    const temp = tempDirectory(), database = openDatabase(temp.dir);
+    try {
+      const dir = join(temp.dir, "migrations");
+      database.sqlite.exec("CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(pid REFERENCES p(id) ON DELETE CASCADE); INSERT INTO p VALUES(1); INSERT INTO c VALUES(1)");
+      await Bun.write(join(dir, "1.sql"), `PRAGMA ${form}; CREATE TABLE replacement(id INTEGER PRIMARY KEY); INSERT INTO replacement SELECT * FROM p; DROP TABLE p; ALTER TABLE replacement RENAME TO p; PRAGMA foreign_keys=ON;`);
+      await applyMigrations(database.sqlite, dir);
+      expect(database.sqlite.query("SELECT pid FROM c").all()).toEqual([{ pid: 1 }]);
+      expect(database.sqlite.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
+    } finally { database.close(); temp.cleanup(); }
+  });
+}
+
+test("a live migration cannot strand an older release without a required column", async () => {
+  const temp = tempDirectory(), database = openDatabase(temp.dir);
+  try {
+    const dir = join(temp.dir, "migrations");
+    database.sqlite.exec("CREATE TABLE posts(id INTEGER); INSERT INTO posts VALUES(42)");
+    await Bun.write(join(dir, "1.sql"), "ALTER TABLE posts RENAME COLUMN id TO number");
+    await expect(applyMigrations(database.sqlite, dir, true)).rejects.toMatchObject({ code: "MIGRATION_INCOMPATIBLE" });
+    expect(database.sqlite.query("SELECT id FROM posts").get()).toEqual({ id: 42 });
+    expect(await applyMigrations(database.sqlite, dir)).toEqual(["1.sql"]);
+    await Bun.write(join(dir, "0.sql"), "SELECT * FROM missing");
+    await expect(migrationPlan(database.sqlite, dir)).rejects.toMatchObject({ code: "MIGRATION_REPLAY_FAILED" });
+  } finally { database.close(); temp.cleanup(); }
+});
+
+test("strict shutdown releases completed Drizzle statements and immediately reopens the committed data", async () => {
+  const temp = tempDirectory(), database = openDatabase(temp.dir);
+  try {
+    database.sqlite.exec("CREATE TABLE sample (n INTEGER)");
+    database.db.run("INSERT INTO sample VALUES (42)");
+    expect(database.db.get<[number]>("SELECT n FROM sample")).toEqual([42]);
+    const statement = database.sqlite.prepare("SELECT n FROM sample");
+    expect(statement.get()).toEqual({ n: 42 });
+    database.sqlite.transaction(() => database.sqlite.exec("UPDATE sample SET n=n"))();
+    await database.closeAsync();
+    expect(() => statement.get()).toThrow();
+    const reopened = openDatabase(temp.dir);
+    try {
+      expect(reopened.db.get<[number]>("SELECT n FROM sample")).toEqual([42]);
+      expect(reopened.sqlite.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+    } finally { reopened.close(); }
+  } finally { temp.cleanup(); }
+});
+
+test("a deferred constraint failure at migration commit rolls back schema and migration history", async () => {
+  const temp = tempDirectory(), database = openDatabase(temp.dir);
+  const dir = join(temp.dir, "migrations");
+  try {
+    await Bun.write(join(dir, "0001.sql"), `CREATE TABLE parent (id INTEGER PRIMARY KEY);
+      CREATE TABLE child (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+      INSERT INTO child VALUES (42);`);
+    await expect(applyMigrations(database.sqlite, dir)).rejects.toMatchObject({ code: "MIGRATION_FAILED" });
+    expect(database.sqlite.inTransaction).toBe(false);
+    expect(database.sqlite.query("SELECT name FROM sqlite_master WHERE name IN ('parent','child')").all()).toEqual([]);
+    expect(database.sqlite.query("SELECT name FROM _bedrock_migrations").all()).toEqual([]);
+  } finally { database.close(); temp.cleanup(); }
+});
+
+test("a migration inside a transaction only commits or rolls back its own savepoint", async () => {
+  const temp = tempDirectory(), database = openDatabase(temp.dir), { sqlite } = database;
+  const dir = join(temp.dir, "migrations");
+  try {
+    sqlite.exec("CREATE TABLE sample (n INTEGER); BEGIN; INSERT INTO sample VALUES (1)");
+    await Bun.write(join(dir, "0001.sql"), "INSERT INTO sample VALUES (2); INSERT INTO missing VALUES (42);");
+    await expect(applyMigrations(sqlite, dir)).rejects.toMatchObject({ code: "MIGRATION_FAILED" });
+    expect(sqlite.inTransaction).toBe(true);
+    expect(sqlite.query("SELECT * FROM sample").all()).toEqual([{ n: 1 }]);
+    await Bun.write(join(dir, "0001.sql"), "INSERT INTO sample VALUES (2);");
+    expect(await applyMigrations(sqlite, dir)).toEqual(["0001.sql"]);
+    expect(sqlite.inTransaction).toBe(true);
+    sqlite.exec("ROLLBACK");
+    expect(sqlite.query("SELECT * FROM sample").all()).toEqual([]);
   } finally { database.close(); temp.cleanup(); }
 });
