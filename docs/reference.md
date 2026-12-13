@@ -2047,14 +2047,52 @@ import { agents } from "bedrock/agents";
 
 const { text, value, model } = await agents.run({
   prompt, user: ctx.user,          // for an owner job omit user and pass job: true
-  provider: "codex",               // "codex" (default) | "claude" | "antigravity"
+  provider: "codex",               // "codex" (default) | "claude"
   profile: "text",                 // "text" (default): prompt only. "web": may search the web
-  model, effort,                   // optional; effort is low | medium | high | xhigh
+  model, effort,                   // optional; effort is one of the levels agents.models() lists for the model
+  images,                          // optional [{ mime, data }]: base64 PNG, JPEG, WebP or GIF the agent looks at
   schema,                          // optional JSON Schema; the parsed answer is `value`
   timeoutMs: 120_000,              // default 2 min, 1 s – 45 min
-  signal: request.signal, onEvent, // cancel; { type: "text", text } and { type: "tool", name } while it runs
+  signal: request.signal, onEvent, // cancel; text, tool and reasoning events while it runs
 });
 ```
+
+`onEvent` receives `{ type: "text", text, commentary? }` answer chunks, `{ type: "tool", name, id?, input? }` when
+the agent uses a tool its profile allows, `{ type: "tool_done", id, ok, durationMs?, input?, summary?, sources? }`
+when that call ends, and `{ type: "reasoning", text }` chunks of the model's visible reasoning (Codex reasoning
+summaries, Claude thinking), when the vendor shows any.
+
+- `commentary: true` marks text the model says on its way to the answer ("I'll check the census"); only Codex
+  says which messages are commentary. The run's `text` is the final answer without it.
+- `input` says what a tool was given: `{ kind: "search", query, queries? }`, `{ kind: "fetch", url }`,
+  `{ kind: "find", pattern, url? }` (Codex searching within a page) or `{ kind: "mcp", server, tool, args? }`.
+  Claude gives it on `tool`; Codex web search only on `tool_done`. MCP `args` keep at most six small scalars:
+  strings over 1 KB, keys like `html`, `content` or `data`, and anything named like a credential are left out.
+- `tool_done` has `summary` ("17 results", "HTTP 200", or a failure's first line) and `sources` (up to 20
+  `{ title, url }` from search results). Tool output, page text and snippets are never forwarded. Addresses lose
+  user info and secret-looking query values; free text loses bearer tokens and keys.
+- A call has a `tool_done` only when the vendor reports its end; a cancelled or failed run may leave calls without
+  one. Codex `name`s are `webSearch` and `<server>:<tool>`; Claude's are `WebSearch`, `WebFetch`, `web_search`,
+  `web_fetch` (the API's own web tools, allowed by the same `web` profile) and `mcp__<server>__<tool>`. `agents.models()` returns
+`{ codex, claude, antigravity }`, each a list of `{ id, name, description?, efforts, defaultEffort?, images,
+default? }` from the vendor's own client interface (Codex `model/list`, the Agent SDK's `supportedModels()`
+on a session that is never prompted), cached ten minutes; a vendor that cannot list
+its models gives an empty list and is asked again after a minute.
+
+**Effort.** The provider keeps no list of effort levels: the vendor's model list is the only source, so a level a
+vendor adds works without a provider change. Before a run starts, its `effort` is judged by the list of the run's
+own vendor (no other vendor is asked, and a run without `effort` asks nobody):
+
+| The vendor's list says | What happens |
+| --- | --- |
+| the model lists the level | passed to the vendor |
+| the model lists other levels | 400 `AGENT_EFFORT_UNSUPPORTED`, naming the levels it accepts |
+| the model has no effort setting (`efforts: []`) | the run goes ahead without an effort |
+| the model is not in the list (a full id, a hidden model) | the level must be one the vendor lists for some model |
+| the list is empty, failed, or took over 5 s | passed to the vendor, which decides |
+
+A run that names no model is judged by the vendor's default model. `effort` itself must be a lower-case name of
+at most 32 characters (`INVALID_AGENT_RUN` otherwise).
 
 `agents.status()` returns `{ codex, claude, antigravity }`, each `{ available, reason?, account?, version?,
 limits?, load }`. The provider caches vendor information for up to one minute and reads
@@ -2062,25 +2100,31 @@ limits?, load }`. The provider caches vendor information for up to one minute an
 function. Call `run` from a detached route, a `{ transaction: false }` job, a socket or a service.
 
 **Configuration.** Set `AGENTS_OWNER` on the provider to the subscription owner's creator email.
-Both runs and status require that identity. Missing or blank values disable access with
+Runs, answers, models and status require that identity. Missing or blank values disable access with
 `AGENTS_NOT_CONFIGURED`. The caller reads two secrets: `AGENTS_URL` (`https://agents.<domain>`) and `AGENTS_TOKEN`, a
-pebble token on `agents` with `profile:caller` (`route:POST /v1/runs`, `route:GET /v1/status`), minted with
+pebble token on `agents` with `profile:caller` (`route:POST /v1/runs`, `route:GET /v1/status`, `route:GET /v1/models`, `route:POST /v1/runs/answer`), minted with
 `bedrock pebble-token create agents --name <caller> --permissions profile:caller --as <owner>`. The token's name
 is the caller name in the run log. When `BEDROCK_API_URL` is set (every deployed child), requests go to the
 daemon's loopback port with the provider's `Host`, never through the tunnel. Missing secrets throw
 `AGENTS_NOT_CONFIGURED`.
 
-**Wire format.** `POST /v1/runs` takes `{ prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor }`
-(`actor` is `{ email }` or the literal `"job"`). Rejections before the run are an ordinary error envelope (400
-`INVALID_AGENT_RUN`, 403 `AGENT_ACTOR_NOT_OWNER`, 503 `AGENTS_NOT_CONFIGURED` or `AGENT_INTERRUPTED`). Otherwise the response is `application/x-ndjson`: zero or more
-`{ type: "text", text }` / `{ type: "tool", name }` lines, then exactly one `{ type: "done", text, value?, model }`
+**Wire format.** `POST /v1/runs` takes `{ prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor, images?, reasoning? }`
+(`actor` is `{ email }` or the literal `"job"`. The field `images` is at most 16 `{ mime, data }` with base64 `data` and no `data:` prefix,
+20 MB each and 50 MB together before encoding). Rejections before the run are an ordinary error envelope (400
+`INVALID_AGENT_RUN`, 400 `AGENT_EFFORT_UNSUPPORTED`, 403 `AGENT_ACTOR_NOT_OWNER` or `AGENT_PROFILE_FORBIDDEN`, 503 `AGENTS_NOT_CONFIGURED` or `AGENT_INTERRUPTED`). Otherwise the response is `application/x-ndjson`: zero or more
+`{ type: "text", text, commentary? }` / `{ type: "tool", name, id?, input? }` / `{ type: "tool_done", id, ok, durationMs?, input?, summary?, sources? }` /
+`{ type: "reasoning", text }` / `{ type: "session", id }` / `{ type: "plan", steps, explanation? }` / `{ type: "question", id, questions }`
+lines, then exactly one `{ type: "done", text, value?, model, session? }`
 or `{ type: "error", error: { code, message, hint } }`. Closing the request cancels the run. `GET /v1/status` returns
-the status envelope.
+the status envelope, `GET /v1/models` the models envelope. `POST /v1/runs/answer` takes `{ question, answers }` (answers
+by question id, each a list of labels or free text, at most 16) and returns `{ ok: true }`, or 404 `AGENT_QUESTION_GONE`
+when no run of this caller waits on that question.
 
 **Errors** (`BedrockError` codes thrown by `agents.run`): `AGENT_ACTOR_NOT_OWNER`, `AGENT_BUSY` (16 runs already
 waiting for that provider), `AGENT_CANCELLED`, `AGENT_TIMEOUT`, `AGENT_SIGNED_OUT`, `AGENT_RATE_LIMITED`,
 `AGENT_UNAVAILABLE` (provider unreachable or CLI missing or not answering), `AGENT_PROFILE_VIOLATION`, `AGENT_PROFILE_UNSUPPORTED`,
-`AGENT_BAD_OUTPUT` (missing structured output or invalid JSON), `AGENT_INTERRUPTED` (runtime or provider stopped mid-run),
+`AGENT_BAD_OUTPUT` (missing structured output or invalid JSON), `AGENT_PROFILE_FORBIDDEN` (the agent profile for a caller not in
+`AGENTS_AGENT_CALLERS`), `AGENT_SESSION_GONE` (the `session` was deleted; start again without it), `AGENT_OUTPUT_LIMIT` (the reader fell behind), `AGENT_MODEL_UNAVAILABLE` (a `chatgpt-web/` model without `AGENTS_CODEX_WEB_HOME`), `AGENT_EFFORT_UNSUPPORTED` (the model does not list that effort), `AGENT_INTERRUPTED` (runtime or provider stopped mid-run),
 `AGENT_FAILED`.
 
 **Provider behaviour.**
@@ -2095,11 +2139,37 @@ waiting for that provider), `AGENT_CANCELLED`, `AGENT_TIMEOUT`, `AGENT_SIGNED_OU
 - `text` disables tools where possible. Codex uses read-only ephemeral threads, no approvals, explicit
   base and developer instructions, disabled project docs, tools and personal MCP servers. Codex homes containing
   `AGENTS.md` or `AGENTS.override.md` are refused with `AGENT_UNAVAILABLE`. Sign in to a clean home
-  and point `AGENTS_CODEX_HOME` at it. Claude uses no tools, settings, hooks or MCP servers and `dontAsk`.
+  and point `AGENTS_CODEX_HOME` at it. Without caller-supplied MCP servers, Claude uses no tools, settings, hooks or MCP servers and `dontAsk`.
   `web` adds live search on Codex and WebSearch and WebFetch on Claude. Forbidden tool use stops a run
   with `AGENT_PROFILE_VIOLATION`. Antigravity cannot disable built-in tools before execution. It reports
-  unavailable and refuses both profiles with `AGENT_PROFILE_UNSUPPORTED` without starting a CLI.
-- Each run uses an empty temporary directory and the pebble environment without `AGENTS_*` and `BEDROCK_*`.
+  unavailable and refuses all profiles with `AGENT_PROFILE_UNSUPPORTED` without starting a CLI.
+- The `agent` profile gives the vendor's own harness with full access and no sandbox, by the owner's decision
+  (docs/design/agents/DESIGN.md): the model runs shell commands and edits files as the daemon user, with the
+  network, in `workspace` (an existing absolute directory the caller owns, required). Only callers whose token
+  name is in the provider's `AGENTS_AGENT_CALLERS` secret (comma-separated) may ask for it. Codex runs with sandbox
+  `danger-full-access`, approvals never, plan updates on, and these features off: image generation, apps,
+  plugins, skills, desktop browser and computer use, hooks, tool suggestions, goals and sleeping; the login's own
+  MCP servers stay off. Claude gets the tools Bash, Read, Write, Edit, Glob, Grep, NotebookEdit, Task (helpers),
+  TaskCreate/TaskUpdate/TaskList (to-dos), ToolSearch and AskUserQuestion, plus WebSearch and WebFetch with
+  `web: true`, under `bypassPermissions`; no settings, hooks or connector MCP servers. Antigravity refuses it.
+  - Events: `session` as soon as the run has one; `plan` with the whole list each time it changes (Codex plan
+    updates, Claude to-dos); `question` when Claude asks the person (`AskUserQuestion`). The run waits up to
+    10 minutes for `agents.answer()`, then goes on telling the model nobody answered. Codex has no question tool
+    outside its plan mode; it asks in its answer. Tool `input` gains `{ kind: "command", command }`,
+    `{ kind: "file", path, action }` and `{ kind: "agent", description }`; a helper's own tool calls are not sent.
+  - Sessions: `done` (and the `session` event) carry the run's session. Passing it as `session` continues from
+    that run: the session is forked (Codex `thread/fork`, Claude `resume` with `forkSession`), never changed, so
+    any answer can be continued. Sessions unused for 26 hours are deleted by an hourly job, each only after its
+    forks; a later `session` then fails with `AGENT_SESSION_GONE`.
+- Images go to each vendor in its own shape: Codex `image` input items with a data URL; Claude one user message
+  with base64 image blocks before the text.
+- ChatGPT Web models: with `AGENTS_CODEX_WEB_HOME` set to the Codex home that
+  [codex-chatgpt-web](https://github.com/MRoiban/codex-chatgpt-web) manages, models named `chatgpt-web/...` run
+  in a second Codex app-server on that home, and `models()` lists them under `codex`. That home keeps its
+  threads (not ephemeral) while they run: the bridge reads each turn's sandbox from Codex's own record and refuses
+  turns it cannot find. Each is deleted (`thread/delete`) when its run ends. Every other model runs in the usual home, so callers that never name a Web model are unaffected.
+- Each `text` or `web` run works in an empty temporary directory, an `agent` run in its `workspace`. Every run gets the
+  pebble's environment without `AGENTS_*` and `BEDROCK_*`.
 - Concurrent limits default to four Codex and two Claude runs (`AGENTS_CODEX_RUNS` and `AGENTS_CLAUDE_RUNS`,
   1–16), with 16 more waiting per provider. When capacity exceeds one, runs with `timeoutMs` over three
   minutes leave one slot free for shorter work.
@@ -2107,7 +2177,7 @@ waiting for that provider), `AGENT_CANCELLED`, `AGENT_TIMEOUT`, `AGENT_SIGNED_OU
   server to exit. Waiting for recycling counts towards the run timeout. An idle server stops after ten minutes.
   On POSIX, the provider terminates Codex's process group, including helpers surviving the group leader.
   On Windows it requests tree termination with `taskkill /T` while the leader is alive. The Agent SDK manages the Claude process.
-- Optional provider secrets are `AGENTS_CODEX_BIN`, `AGENTS_CODEX_HOME` and `AGENTS_CLAUDE_BIN`.
+- Optional provider secrets are `AGENTS_CODEX_BIN`, `AGENTS_CODEX_HOME`, `AGENTS_CODEX_WEB_HOME`, `AGENTS_AGENT_CALLERS` and `AGENTS_CLAUDE_BIN`.
   By default the provider looks for `codex` and `claude` on the daemon user's `PATH`.
 - The `runs` table records caller, provider, profile, model, outcome, wait and run time for 30 days; never
   prompts or answers. `query recent` lists the last 100.

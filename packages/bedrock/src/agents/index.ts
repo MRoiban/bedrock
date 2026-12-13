@@ -6,8 +6,41 @@ import { BedrockError } from "../error";
  */
 
 export type AgentProvider = "codex" | "claude" | "antigravity";
-export type AgentEvent = { type: "text"; text: string } | { type: "tool"; name: string };
-export type AgentResult = { text: string; value?: unknown; model: string | null };
+/** A search hit or a page the agent read: a link to show, never the page's text. */
+export type AgentToolSource = { title: string; url: string };
+/** What a tool was given, in short. MCP arguments keep only a few small scalars (never HTML, files or secrets). */
+export type AgentToolInput =
+  | { kind: "search"; query: string; queries?: string[] }
+  | { kind: "fetch"; url: string }
+  | { kind: "find"; pattern: string; url?: string }
+  | { kind: "mcp"; server: string; tool: string; args?: Record<string, string | number | boolean> }
+  | { kind: "command"; command: string }
+  | { kind: "file"; path: string; action: "read" | "write" | "edit" | "search" }
+  | { kind: "agent"; description: string };
+/** A question an agent asks the person mid-run (agent profile). */
+export type AgentQuestion = { id: string; question: string; header?: string; options: { label: string; description?: string }[]; multiSelect?: boolean };
+export type AgentPlanStep = { step: string; status: "pending" | "inProgress" | "completed" };
+export type AgentEvent =
+  /** `commentary`: the model is talking on its way to the answer ("I'll check the census"); only Codex says so. */
+  | { type: "text"; text: string; commentary?: true }
+  /** `id` pairs the call with its `tool_done`; `input` is there when the vendor says up front what the tool was given. */
+  | { type: "tool"; name: string; id?: string; input?: AgentToolInput }
+  /** The call ended: `input` when known only now (Codex web search), a short `summary`, and `sources` from search results. */
+  | { type: "tool_done"; id: string; ok: boolean; durationMs?: number; input?: AgentToolInput; summary?: string; sources?: AgentToolSource[] }
+  | { type: "reasoning"; text: string }
+  /** Agent profile: the run's session, as soon as it exists; pass it as `session` to continue from this run. */
+  | { type: "session"; id: string }
+  /** Agent profile: the agent's whole plan or to-do list, each time it changes. */
+  | { type: "plan"; steps: AgentPlanStep[]; explanation?: string }
+  /** Agent profile: the agent waits for the person. Reply with `agents.answer(id, …)`; after 10 minutes it goes on alone. */
+  | { type: "question"; id: string; questions: AgentQuestion[] };
+/** A picture for the agent: base64 bytes without a `data:` prefix. */
+export type AgentImage = { mime: "image/png" | "image/jpeg" | "image/webp" | "image/gif"; data: string };
+/** A pebble-owned Streamable HTTP MCP server attached for the duration of one run (Codex and Claude). */
+export type AgentMcpServer = { url: string; headers?: Record<string, string> };
+/** Common effort levels, for completion. Any level a model lists is valid. */
+export type AgentEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | (string & {});
+export type AgentResult = { text: string; value?: unknown; model: string | null; session?: string };
 
 export type AgentStatus = {
   available: boolean;
@@ -23,18 +56,58 @@ export type AgentRun = ({ user: { email?: string | undefined } | null; job?: nev
   prompt: string;
   /** Defaults to "codex". */
   provider?: AgentProvider;
-  /** "text" (default): the agent sees only the prompt. "web": it may also search the web. */
-  profile?: "text" | "web";
+  /**
+   * "text" (default): the agent sees only the prompt. "web": it may also search the web. "agent": the vendor's whole
+   * harness, unsandboxed, in `workspace` (shell, files, helpers, plan, questions); only for callers the owner lists in
+   * the provider's AGENTS_AGENT_CALLERS (`AGENT_PROFILE_FORBIDDEN` otherwise). Codex and Claude only.
+   */
+  profile?: "text" | "web" | "agent";
+  /** Agent profile: an existing directory your pebble owns. The agent works there; it outlives the run. */
+  workspace?: string;
+  /** Agent profile: live web search as well. */
+  web?: boolean;
+  /**
+   * Agent profile: continue from an earlier run's `session` (the model keeps what it did and saw). The session is
+   * forked, so any earlier answer can be continued. Sessions idle for 26 hours are deleted: `AGENT_SESSION_GONE`.
+   */
+  session?: string;
   model?: string;
-  effort?: "low" | "medium" | "high" | "xhigh";
+  /**
+   * One of the efforts `agents.models()` lists for the model. Levels differ per model and vendors add new ones, so
+   * any name is allowed here; the provider refuses one the model does not list (`AGENT_EFFORT_UNSUPPORTED`). A
+   * model without an effort setting runs without one.
+   */
+  effort?: AgentEffort;
   /** JSON Schema for the answer; the parsed answer is returned as `value`. Validate it as you would any input. */
   schema?: Record<string, unknown>;
   /** Default 2 minutes, at most 45. */
   timeoutMs?: number;
   /** Aborting cancels the run on the provider. */
   signal?: AbortSignal;
+  /**
+   * Pictures the agent looks at along with the prompt: at most 16, 20 MB each and 50 MB together. Antigravity
+   * refuses them when its CLI does not accept images (`AGENT_IMAGES_UNSUPPORTED`).
+   */
+  images?: AgentImage[];
+  /**
+   * Ask for the model's visible reasoning (Codex reasoning summaries, Claude summarized thinking), delivered as
+   * `reasoning` events. Off by default: it costs a little time and tokens.
+   */
+  reasoning?: boolean;
+  /**
+   * Optional HTTP MCP servers scoped to this single run (e.g. tools owned by the calling pebble).
+   * Loopback `http://` or `https://` URLs only; ignored on `chatgpt-web/*` models.
+   */
+  mcpServers?: Record<string, AgentMcpServer>;
+  /**
+   * Text chunks, tools the agent used (`tool`, then `tool_done` when the vendor reports the end), and its visible
+   * reasoning when `reasoning` is on. Older providers send `tool` with a name only; treat the other fields as optional.
+   */
   onEvent?: (event: AgentEvent) => void;
 };
+
+/** A model to name in `model`. `efforts` is empty for a model without an effort setting. */
+export type AgentModel = { id: string; name: string; description?: string; efforts: string[]; defaultEffort?: string; images: boolean; default?: boolean };
 
 export type AgentBackend = (run: AgentRun) => Promise<AgentResult>;
 
@@ -78,7 +151,8 @@ async function connect(path: string, init?: RequestInit) {
 async function remote(run: AgentRun): Promise<AgentResult> {
   const { signal, onEvent, user, job, ...body } = run;
   const actor = job === true ? "job" : { email: user?.email };
-  const response = await connect("/v1/runs", { method: "POST", body: JSON.stringify({ ...body, actor }), ...(signal ? { signal } : {}) });
+  // No client-side timeout: runs last up to the timeoutMs the provider enforces, and the provider keeps the stream alive.
+  const response = await connect("/v1/runs", { method: "POST", body: JSON.stringify({ ...body, actor }), ...(signal ? { signal } : {}), timeout: false } as RequestInit);
   if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("ndjson")) {
     const answer = await response.json().catch(() => null) as { error?: { code?: string; message?: string; hint?: string } } | null;
     throw thrown(answer?.error, response.status);
@@ -122,6 +196,26 @@ export const agents = {
     const answer = await response.json().catch(() => null) as { ok?: boolean; value?: Record<AgentProvider, AgentStatus>; error?: { code?: string } } | null;
     if (!response.ok || !answer?.value) throw thrown(answer?.error, response.status);
     return answer.value;
+  },
+
+  /**
+   * The models each provider's login offers, for a model picker. Codex lists ChatGPT Web models (`chatgpt-web/...`)
+   * too when the provider has them set up. Answers are cached for ten minutes on the provider.
+   */
+  async models(): Promise<Record<AgentProvider, AgentModel[]>> {
+    const response = await connect("/v1/models");
+    const answer = await response.json().catch(() => null) as { ok?: boolean; value?: Record<AgentProvider, AgentModel[]>; error?: { code?: string } } | null;
+    if (!response.ok || !answer?.value) throw thrown(answer?.error, response.status);
+    return answer.value;
+  },
+
+  /** Answers an agent's `question` event: labels or free text per question id. False when the run no longer waits. */
+  async answer(question: string, answers: Record<string, string[]>): Promise<boolean> {
+    const response = await connect("/v1/runs/answer", { method: "POST", body: JSON.stringify({ question, answers }) });
+    if (response.status === 404) return false;
+    const answer = await response.json().catch(() => null) as { ok?: boolean; error?: { code?: string; message?: string; hint?: string } } | null;
+    if (!response.ok || !answer?.ok) throw thrown(answer?.error, response.status);
+    return true;
   },
 
   /** For tests: answer runs with `backend` instead of calling the provider. Returns a function that undoes it. */

@@ -24,6 +24,10 @@ export default definePebble({ name: "agents", access: "creators", tokens: { prof
     return new Response(new ReadableStream({
       async start(controller) {
         controller.enqueue(line({ type: "text", text: "he" }));
+        if (body.prompt === "hello") {
+          controller.enqueue(line({ type: "tool", name: "webSearch", id: "w1" }));
+          controller.enqueue(line({ type: "tool_done", id: "w1", ok: true, durationMs: 5, input: { kind: "search", query: "q" }, sources: [{ title: "T", url: "https://example.org/" }] }));
+        }
         if (body.prompt === "slow") { request.signal.addEventListener("abort", () => { seen.cancelled++; }); return; }
         controller.enqueue(line({ type: "done", text: "answer:" + body.prompt, model: "m" }));
         controller.close();
@@ -76,7 +80,11 @@ test("a pebble runs an agent through the provider pebble: token, loopback, strea
     expect((await api("/api/pebbles/writer/secrets", { method: "PUT", body: JSON.stringify({ set: { AGENTS_URL: "https://agents.example.test", AGENTS_TOKEN: minted.value.token }, restart: true }) })).status).toBe(200);
 
     expect((await (await ask({ prompt: "anonymous" })).json()).code).toBe("AGENT_ACTOR_NOT_OWNER");
-    expect(await (await ask({ prompt: "hello", email })).json()).toEqual({ result: { text: "answer:hello", model: "m" }, events: [{ type: "text", text: "he" }] });
+    expect(await (await ask({ prompt: "hello", email })).json()).toEqual({ result: { text: "answer:hello", model: "m" }, events: [
+      { type: "text", text: "he" },
+      { type: "tool", name: "webSearch", id: "w1" },
+      { type: "tool_done", id: "w1", ok: true, durationMs: 5, input: { kind: "search", query: "q" }, sources: [{ title: "T", url: "https://example.org/" }] },
+    ] });
     expect((await (await ask({ prompt: "hello", email: "guest@example.test" })).json()).code).toBe("AGENT_ACTOR_NOT_OWNER");
     expect(await (await writer("/status")).json()).toEqual({ codex: { available: true } });
 
