@@ -9,7 +9,7 @@ import type { PebbleConfig } from "../config";
 import { definePebble, socketSize, DEFAULT_SOCKET_MESSAGE_SIZE } from "../config";
 import { openDatabase, defaultDataDir, applyMigrations } from "../db";
 import { BedrockError, asBedrockError } from "../error";
-import { createSync, type SocketData } from "../sync";
+import type { SocketData } from "../sync";
 import { requirePermission } from "./tokens";
 import { checkAccess } from "./access";
 import { createExecutor } from "./functions";
@@ -18,7 +18,6 @@ import { loadWeb } from "./web";
 import { animaPrefix, createAnimaHandler } from "./anima";
 import { errorResponse, functionHandler } from "./http";
 import { loadPebble } from "./load";
-import { oauthMigration, oauthRoutes } from "./oauth";
 import { oauthScopes } from "../config/token-permissions";
 
 export type StartPebbleOptions = ({ dir: string; pebble?: never } | { pebble: PebbleConfig; dir?: string }) & {
@@ -41,7 +40,8 @@ export async function startPebble(options: StartPebbleOptions) {
   const services = createServices(pebble.services ?? {});
   let executor: ReturnType<typeof createExecutor> | undefined;
   try {
-    if (oauthScopes(pebble)) database.sqlite.exec(oauthMigration);
+    const oauth = oauthScopes(pebble) ? await import("./oauth") : null;
+    if (oauth) database.sqlite.exec(oauth.oauthMigration);
     await applyMigrations(database.sqlite, join(dir, "migrations"), process.env.BEDROCK_LIVE_MIGRATION === "1");
     database.refreshTracking();
     const execute = executor = createExecutor(pebble, database, services.values, slotOptions(pebble.name, options.strictSlots ?? true));
@@ -69,7 +69,7 @@ export async function startPebble(options: StartPebbleOptions) {
     const files = createFileHandler(pebble, execute, join(database.dataDir, "uploads"));
     await files.cleanup();
     const release = process.env.BEDROCK_RELEASE_ID || `local-${crypto.randomUUID().slice(0, 8)}`;
-    const sync = pebble.sync === true ? createSync(execute, release) : undefined;
+    const sync = pebble.sync === true ? (await import("../sync")).createSync(execute, release) : undefined;
     const appSockets = createApplicationSockets(pebble, execute);
     const web = await loadWeb(dir, pebble.web, options.dev === true);
     // Bun's generated bundle assets outrank root params and bypass our handler wrappers.
@@ -102,7 +102,7 @@ export async function startPebble(options: StartPebbleOptions) {
         routes[path].HEAD ??= web.staticResponse;
       }
     }
-    Object.assign(routes, oauthRoutes(pebble, execute));
+    if (oauth) Object.assign(routes, oauth.oauthRoutes(pebble, execute));
     routes["/_bedrock/files/*"] = files.handle;
     routes[`${animaPrefix}*`] = createAnimaHandler(dir);
     routes["/_bedrock/health"] = { GET: () => Response.json({ ok: true, metrics: pebble.metrics ?? {}, exclusive_services: services.exclusiveNames, name: pebble.name, access: pebble.access ?? "public", stopTimeout: services.stopTimeout, public_routes: publicRouteKeys(pebble.routes), oauth: oauthScopes(pebble) !== null, backup: pebble.backup ?? null, jobs: Object.keys(pebble.jobs ?? {}), job_schedules: Object.entries(pebble.jobs ?? {}).map(([name, job]) => ({ name, cron: job.cron })), services: Object.keys(pebble.services ?? {}) }) };

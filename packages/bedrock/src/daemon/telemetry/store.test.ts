@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
+import { copyFileSync, statSync } from "node:fs";
 import { tempDirectory } from "../../../test/helpers";
 import { TelemetryStore } from "./store";
 import { budgets, emptyRed, observe, quantile, type Query, type Record } from "./model";
 import { routeShape } from "./privacy";
+import { readStatus } from "./status";
 import { telemetryQuery } from "./api";
 const query = (kind: Query["kind"], extra: Partial<Query> = {}): Query => ({ kind, pebble: "test", from: 0, to: Date.now(), step: 60, limit: 1000, ...extra });
 
@@ -77,19 +80,16 @@ test("real SQLite FULL rolls back telemetry and accepts writes after its page li
 });
 
 test("status aggregates all four traffic classes beyond the 1000-row page", async () => {
-  const { telemetryStatus } = await import("./api");
-  const { spyOn } = await import("bun:test");
   const temp = tempDirectory(), store = new TelemetryStore(join(temp.dir, "observability.sqlite"));
   const now = Math.floor(Date.now() / 1000) * 1000;
-  const clock = spyOn(Date, "now").mockReturnValue(now);
   try {
     const records: Record[] = [];
     for (let second = 0; second < 300; second++) for (const traffic of ["ordinary", "stream", "websocket", "control"] as const) records.push({ kind: "metrics", pebble: "test", traffic, time: now - second * 1000, value: { ...emptyRed(), starts: 1, completions: 1 } });
     store.write(records, now);
-    const adapter = { query: async (query: Query) => store.query(query), now: () => ({}), drops: () => ({}), started: now - 300000 } as unknown as import("./index").Telemetry;
-    const status = await telemetryStatus(adapter, "test");
-    for (const traffic of ["ordinary", "stream", "websocket", "control"]) expect(status?.last_5m?.[traffic]).toMatchObject({ starts: 300, completions: 300 });
-  } finally { clock.mockRestore(); store.close(); temp.cleanup(); }
+    const status = readStatus(store.db, "test", now, true);
+    expect(status.coverage).toEqual({ from_ms: now - 299000, to_ms: now });
+    for (const traffic of ["ordinary", "stream", "websocket", "control"]) expect(status.last_5m[traffic]).toMatchObject({ starts: 300, completions: 300 });
+  } finally { store.close(); temp.cleanup(); }
 });
 
 test("late request completion cannot resurrect a deleted pebble's metrics", async () => {
@@ -134,7 +134,6 @@ test("minute budget pressure cannot evict the five-minute status tier", () => {
 });
 
 test("unmeasurable resources are neither stored nor returned as stale status", async () => {
-  const { telemetryStatus } = await import("./api");
   const temp = tempDirectory(), store = new TelemetryStore(join(temp.dir, "observability.sqlite"));
   const time = Date.now();
   try {
@@ -142,9 +141,9 @@ test("unmeasurable resources are neither stored nor returned as stale status", a
     store.write(Array.from({ length: 24 }, (_, p) => ({ kind: "resources", pebble: `p${p}`, time, value })), time);
     expect(store.db.query("SELECT count(*) AS count FROM records").get()).toEqual({ count: 0 });
     store.write([{ kind: "resources", pebble: "test", time, value: { ...value, resident: 1000, source: "cgroup" } }], time);
-    const adapter = { query: async (q: Query) => store.query(q), now: () => ({}), drops: () => ({}) } as unknown as import("./index").Telemetry;
-    expect((await telemetryStatus(adapter, "test", false))?.resources).toMatchObject({ resident: null, source: null });
-    expect((await telemetryStatus(adapter, "test", true))?.resources).toMatchObject({ resident: 1000, source: "cgroup" });
+    expect(readStatus(store.db, "test", time, false).resources).toBeNull();
+    expect(readStatus(store.db, "test", time, true).resources).toMatchObject({ resident: 1000, source: "cgroup" });
+    expect(readStatus(store.db, "test", time + 60001, true).resources).toBeNull();
   } finally { store.close(); temp.cleanup(); }
 });
 
@@ -180,4 +179,62 @@ test("physical pressure reclaims history before the status window", () => {
     expect(status.rows).toHaveLength(6);
     expect(status.retained_losses.physical_budget_evicted).toBe(128);
   } finally { store.close(); temp.cleanup(); }
+});
+
+test("an uncheckpointed batch recovers records, losses and writer coverage together", () => {
+  const temp = tempDirectory(), path = join(temp.dir, "live.sqlite"), recovered = join(temp.dir, "recovered.sqlite");
+  const store = new TelemetryStore(path), now = Date.now();
+  try {
+    const row: Record = { kind: "metrics", pebble: "test", time: now, traffic: "ordinary", value: { ...emptyRed(), starts: 3 } };
+    store.write([row], now, { boot: "first", drops: { test: { queue: 2 } } });
+    expect(statSync(path + "-wal").size).toBeGreaterThan(32);
+    // A stopped writer leaves only these durable bytes. Rebuild the WAL index from scratch.
+    copyFileSync(path, recovered);
+    copyFileSync(path + "-wal", recovered + "-wal");
+    const opened = new TelemetryStore(recovered);
+    try {
+      expect(opened.db.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+      expect(opened.query(query("metrics", { step: 1, to: now }))).toMatchObject({
+        rows: [{ starts: 3 }], writer_coverage: [{ from_ms: now, to_ms: now }],
+      });
+      expect(opened.historicalDrops("test", "second")).toEqual({ queue: 2 });
+    } finally { opened.close(); }
+  } finally { store.close(); temp.cleanup(); }
+});
+
+test("a failed drop snapshot rolls back counters and the next retry creates a valid writer interval", () => {
+  const temp = tempDirectory(), store = new TelemetryStore(join(temp.dir, "roll-back.sqlite")), now = Date.now();
+  const row: Record = { kind: "logs", pebble: "test", time: now, text: "once", stream: "stdout", run: "r1" };
+  try {
+    store.db.exec("CREATE TEMP TRIGGER fail_snapshot BEFORE INSERT ON drop_snapshots BEGIN SELECT raise(ABORT,'interrupted'); END");
+    expect(() => store.write([row], now, { boot: "one", drops: { test: { queue: 1 } } })).toThrow("interrupted");
+    expect(store.query(query("logs")).rows).toHaveLength(0);
+    store.write([row], now + 1);
+    expect(store.query(query("logs", { to: now + 2 }))).toMatchObject({
+      rows: [{ text: "once" }], writer_coverage: [{ from_ms: now + 1, to_ms: now + 1 }],
+    });
+  } finally { store.close(); temp.cleanup(); }
+});
+
+test("a pinned WAL stops new batches at the checkpoint boundary and resumes after the reader leaves", () => {
+  const temp = tempDirectory(), path = join(temp.dir, "pinned.sqlite"), store = new TelemetryStore(path);
+  const reader = new Database(path, { readonly: true });
+  const now = Date.now(), records: Record[] = Array.from({ length: 64 }, () => ({
+    kind: "logs", pebble: "test", time: now, text: "line ".repeat(3100), stream: "stdout", run: "r1",
+  }));
+  try {
+    reader.exec("BEGIN; SELECT count(*) FROM records");
+    let batches = 0;
+    while (statSync(path + "-wal").size < 2 * 1024 ** 2 && batches < 5) {
+      expect(store.write(records, now)).toEqual([]);
+      batches++;
+    }
+    const size = statSync(path + "-wal").size;
+    expect(() => store.write(records, now)).toThrow("pinned");
+    expect(statSync(path + "-wal").size).toBe(size);
+    reader.exec("ROLLBACK");
+    expect(store.write(records, now)).toEqual([]);
+    expect(store.db.query("SELECT count(*) AS n FROM records").get()).toEqual({ n: (batches + 1) * records.length });
+    expect(store.db.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+  } finally { reader.close(); store.close(); temp.cleanup(); }
 });

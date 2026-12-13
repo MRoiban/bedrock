@@ -40,7 +40,9 @@ access controls instead of POSIX file modes. Windows 11's built-in `tar.exe`
 handles deployment archives.
 
 The installer checks Bun ≥ 1.2, installs the checkout and puts `bedrock` in Bun's
-bin directory. Add `~/.bun/bin` to PATH if needed. Setup walks through Cloudflare
+bin directory. Use Bun ≥ 1.2.3 on development and daemon hosts for
+[HTTP routing](https://bun.com/blog/bun-v1.2.3). Add `~/.bun/bin` to PATH if
+needed. Setup walks through Cloudflare
 browser authorization, your domain and creator email, Google sign-in, backups,
 and automatic startup. It finishes by checking the server and your creator login.
 Google and backups can be deferred; public pebbles work without Google.

@@ -11,7 +11,6 @@ import { loginUrl, login, logout } from "./credentials";
 import { doctor, type Check } from "./doctor";
 
 export { promptSecret } from "./terminal";
-export const opsCommands = ["tunnel", "service", "doctor", "login", "logout"];
 export const opsCommand: Handler = async (parsed, json) => {
   const { positionals: positions, flags } = parsed;
   const command = parsed.path[0];

@@ -9,6 +9,7 @@ import { localTunnelSetup } from "../tunnel/local";
 import { cloudflaredBinary } from "../tunnel/supervisor";
 import { service, restartService } from "../service";
 import { doctor } from "./doctor";
+import { routingProblem } from "../runtime/routing";
 import { BedrockError } from "../error";
 import type { Terminal } from "./terminal";
 import type { SetupOptions } from "./setup";
@@ -28,6 +29,8 @@ async function prereqs(context: StepContext) {
   const [major = 0, minor = 0] = version.split(".").map(Number);
   if (major < 1 || major === 1 && minor < 2) throw new BedrockError("BUN_TOO_OLD", "Bun >= 1.2 is required.", "Run bun upgrade.");
   action(`Bun ${version} (${process.execPath})`);
+  const problem = routingProblem(version);
+  if (problem) warning(`${problem.message} ${problem.hint}`);
   try { (options.binary ?? cloudflaredBinary)(); }
   catch {
     const platform = options.platform ?? process.platform;

@@ -1,6 +1,6 @@
 import { linkDependencies } from "./helpers";
 import { test, expect } from "bun:test";
-import { readdirSync } from "node:fs";
+import { cpSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tempDirectory } from "./helpers";
 import { BedrockError } from "../src/error";
@@ -283,3 +283,19 @@ test.skipIf(process.platform !== "linux" || !Bun.which("script"))("empty NO_COLO
     }
   } finally { temp.cleanup(); }
 });
+
+test("help, version and shell completion run before the database and build dependencies are installed", async () => {
+  const temp = tempDirectory(), pkg = resolve(import.meta.dir, "..");
+  try {
+    cpSync(join(pkg, "package.json"), join(temp.dir, "package.json"));
+    cpSync(join(pkg, "src"), join(temp.dir, "src"), { recursive: true, filter: path => !path.endsWith(".test.ts") });
+    for (const args of [["--help"], ["version", "--json"], ["__complete", "de"]]) {
+      const child = Bun.spawn([process.execPath, "--no-install", "src/cli/index.ts", ...args], {
+        cwd: temp.dir, env: { ...process.env, BEDROCK_HOME: join(temp.dir, "home") }, stdout: "pipe", stderr: "pipe",
+      });
+      const [code, output, error] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+      expect({ code, error }).toEqual({ code: 0, error: "" });
+      expect(output).toContain(args[0] === "version" ? '"version"' : "deploy");
+    }
+  } finally { temp.cleanup(); }
+}, 15000);

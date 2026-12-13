@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { BedrockError } from "../../error";
+import { BedrockError, isDiskFull } from "../../error";
 import { fingerprint, type Incident, type Outbox } from "./model";
 
 const disposableRun = `pending=0
@@ -25,6 +25,11 @@ export class AlertStore {
       CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);`);
     if (!db.query<{ name: string }, []>("PRAGMA table_info(runs)").all().some(column => column.name === "pending")) db.exec("ALTER TABLE runs ADD COLUMN pending INTEGER NOT NULL DEFAULT 0");
     db.exec("CREATE INDEX IF NOT EXISTS run_pending ON runs(id) WHERE pending=1");
+    // A legacy store near its page cap must still open and deliver its pending alerts.
+    try {
+      db.exec(`CREATE INDEX IF NOT EXISTS pending_delivery ON outbox(due) WHERE state='pending';
+        CREATE INDEX IF NOT EXISTS run_expiry ON runs(at);`);
+    } catch (error) { if (!isDiskFull(error)) throw error; }
   }
   open() { return this.db.query<Incident, []>("SELECT * FROM incidents WHERE resolved IS NULL").all(); }
   condition(pebble: string, rule: string, bad: boolean, job = "", page = true) {
@@ -67,7 +72,10 @@ export class AlertStore {
     const before = this.clock() - 365 * 86400000;
     this.db.query("DELETE FROM outbox WHERE state!='pending' AND created<?").run(before);
     this.db.query("DELETE FROM incidents WHERE resolved<? AND id NOT IN (SELECT incident FROM outbox WHERE incident IS NOT NULL)").run(before);
-    this.db.query(`DELETE FROM runs WHERE (at<? OR id NOT IN (SELECT id FROM runs ORDER BY id DESC LIMIT 100000)) AND ${disposableRun}`).run(this.clock() - 30 * 86400000);
+    // A rowid cutoff keeps the newest 100k even across gaps. Avoid building a 100k-entry exclusion set per event.
+    const span = this.db.query<{ n: number }, []>("SELECT coalesce((SELECT max(id) FROM runs) - (SELECT min(id) FROM runs),0) AS n").get()!;
+    const cutoff = span.n >= 100000 ? this.db.query<{ id: number }, []>("SELECT id FROM runs ORDER BY id DESC LIMIT 1 OFFSET 100000").get() : null;
+    this.db.query(`DELETE FROM runs WHERE (at<? OR id<=?) AND ${disposableRun}`).run(this.clock() - 30 * 86400000, cutoff?.id ?? null);
     this.db.query("DELETE FROM silences WHERE until<=?").run(this.clock());
     const pages = (pragma: string) => (this.db.query(`PRAGMA ${pragma}`).get() as Record<string, number>)[pragma]!;
     const limit = pages("max_page_count"), reserve = Math.min(1024, Math.floor(limit / 4));

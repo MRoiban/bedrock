@@ -14,9 +14,9 @@ export function functionHandler(execute: ReturnType<typeof createExecutor>, kind
       try { args = await request.json(); }
       catch { throw new BedrockError("INVALID_JSON", "Request body is not valid JSON.", "Send JSON arguments and Content-Type: application/json; use null for functions without arguments."); }
       const header = kind === "mutation" ? request.headers.get("idempotency-key") : null;
-      const options = header === null ? undefined : { idempotencyKey: checkIdempotencyKey(header) };
+      const options = header === null ? { http: true } : { http: true, idempotencyKey: checkIdempotencyKey(header) };
       const result = await execute(kind, request.params.name, args, request, undefined, undefined, undefined, options);
-      return Response.json({ ok: true, value: result.value ?? null });
+      return "response" in result && result.response ? result.response : Response.json({ ok: true, value: result.value ?? null });
     } catch (error) { return errorResponse(error); }
   };
 }

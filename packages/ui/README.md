@@ -31,8 +31,9 @@ in the stylesheet; `Icon` needs no extra import or asset path.
 
 ## Components
 
-- `AppShell`: `name`, optional `userMenu` slot, and children. A responsive web header,
-  bounded content column, and quiet footer.
+- `AppShell` takes `name`, an optional `userMenu` slot, children, and standard
+  div attributes. It provides a home link, a keyboard skip link, an aligned
+  content column and a footer.
 - `UserMenu`: `client` with `logout()`, optional `onSignOut`. Reads the user from
   `useUser()`, shows their avatar/name, and signs out. Default success reloads the page.
 - `SignInGate`: `client` with `loginUrl()`, optional `name`, and children. Handles
@@ -82,10 +83,27 @@ inside a Dialog inherit its portal host and theme. Body portals need
 document-level token overrides. See Onyx's theme documentation for browser
 support and the explicit-theme fallback for automatic semantic rebinding.
 
-Use ordinary CSS for app layouts. The prebuilt CSS covers every Onyx component,
-not arbitrary Tailwind classes from consumer apps. Import your app CSS after
-`@bedrock/ui/styles.css`; Onyx styles sit in cascade layers, so your rules win.
-UI defaults and Bedrock layouts use semantic tokens.
+The shell uses Onyx's semantic colors, type and spacing. Its default column is
+60rem wide with fluid side gutters. Override either value on an ancestor or on
+the shell itself.
+
+```tsx
+<AppShell name="Journal" className="journal" userMenu={<UserMenu client={client} />}>
+  <Editor />
+</AppShell>
+```
+
+```css
+.journal {
+  --bedrock-content-width: 46rem;
+  --bedrock-gutter: clamp(1rem, 3vw, 2rem);
+}
+```
+
+Onyx and Bedrock put their defaults in cascade layers, so ordinary unlayered CSS
+wins in either import order. A pebble can also compose the controls in a custom
+layout without `AppShell`. The prebuilt stylesheet includes only the Tailwind
+utilities that shipped components use.
 
 ## Maintainer workflow
 

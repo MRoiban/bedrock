@@ -8,7 +8,8 @@ export function serverMetrics(definitions: MetricMap = {}, send = (message: obje
     const samples = [...pending.values()]; pending = new Map();
     try { send({ op: "metrics.capture", samples, drops, definitions }); drops = 0; } catch { drops += samples.reduce((n, sample) => n + sample.value.count, 0); }
   }
-  const timer = setInterval(flush, 1000); timer.unref();
+  const timer = Object.keys(definitions).length ? setInterval(flush, 1000) : undefined;
+  timer?.unref();
   return { handle: reportingHandle((m, op, v, l) => {
     const sample = cleanSample({ m, op, v, l }, definitions, "server"); if (!sample) throw invalidMetric();
     const time = Math.floor(Date.now() / 60000) * 60000, key = JSON.stringify([time, m, sample.l]);

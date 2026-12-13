@@ -328,6 +328,8 @@ test("prerequisites reports the running Bun path and rejects Bun older than 1.2"
     const fixture = await wizardHarness(temp.dir);
     await setupWizard(parse(["setup"], ["prereqs", "--yes"]), false, { ...fixture.options, version: "1.2.19" });
     expect(fixture.output).toContain(`✓ Bun 1.2.19 (${process.execPath})`);
+    await setupWizard(parse(["setup"], ["prereqs", "--yes"]), false, { ...fixture.options, version: "1.2.2" });
+    expect(fixture.output.join("\n")).toContain("Bun 1.2.2 lacks the HTTP router");
     await expect(setupWizard(parse(["setup"], ["prereqs", "--yes"]), true, { ...fixture.options, version: "1.1.9" })).rejects.toMatchObject({ code: "BUN_TOO_OLD" });
   } finally { temp.cleanup(); }
 });

@@ -33,7 +33,7 @@ else if (args.includes("list")) {
   const prompts: { label: string; secret: boolean }[] = [];
   let healthyCalls = 0;
   const options: SetupOptions = {
-    home, tty: true, version: "1.2.0", platform: "darwin", portFree: async () => true,
+    home, tty: true, version: "1.2.3", platform: "darwin", portFree: async () => true,
     binary: () => binary,
     disk: (async () => ({ bavail: 10 * 1024 ** 3, bsize: 1 })) as unknown as NonNullable<SetupOptions["disk"]>,
     installService: async () => { calls.push(["service", "install"]); },

@@ -100,12 +100,21 @@ export default definePebble({
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${name}</title></head>
 <body><div id="root"></div><script type="module" src="./app.tsx"></script></body></html>
 `,
+    "web/styles.css": `.notebook { --bedrock-content-width: 46rem; }
+.notebook h1 { font-size: calc(var(--onyx-text-2xl) * var(--onyx-scale-type)); font-weight: var(--onyx-weight-semibold); margin-block-end: var(--onyx-space-6); }
+.note-form, .note-list { display: grid; gap: var(--onyx-space-4); grid-template-columns: minmax(0, 1fr); }
+.note-list, .notes-empty { margin-block-start: var(--onyx-space-6); }
+.note-list { list-style: none; padding: 0; }
+.note-list p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.note-list a { color: var(--onyx-text-link); }
+`,
     "web/app.tsx": `import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { createClient } from "bedrock/client";
 import { BedrockProvider, useQuery, useMutation } from "bedrock/react";
 import { AppShell, UserMenu, SignInGate, UploadButton, Button, Textarea, Panel, PanelBody } from "@bedrock/ui";
 import "@bedrock/ui/styles.css";
+import "./styles.css";
 import type pebble from "../pebble";
 
 const client = createClient<typeof pebble>();
@@ -117,8 +126,8 @@ function Notes() {
   const [uploading, setUploading] = useState(false);
   const [failure, setFailure] = useState<string>();
   return <>
-    <h1 style={{ fontSize: 28, marginBottom: 24 }}>Your notes</h1>
-    <Panel><PanelBody><form style={{ display: "grid", gap: 16 }} onSubmit={async event => {
+    <h1>Your notes</h1>
+    <Panel><PanelBody><form className="note-form" onSubmit={async event => {
       event.preventDefault(); setFailure(undefined);
       try { await mutate({ body, ...(attachmentId ? { attachmentId } : {}) }); setBody(""); setAttachmentId(undefined); }
       catch (cause) { setFailure(cause instanceof Error ? cause.message : "Could not save note."); }
@@ -128,15 +137,15 @@ function Notes() {
       <UploadButton<typeof pebble> bucket="attachments" disabled={isPending || !!attachmentId} onUploadingChange={setUploading} onUpload={file => setAttachmentId(file.id)} />
       {attachmentId && <p>Attachment ready.</p>}
       <Button disabled={isPending || uploading || !body.trim()}>{isPending ? "Saving…" : "Save note"}</Button>
-      {failure && <p role="alert">{failure}</p>}
+      {failure && <p role="alert" className="bedrock-error">{failure}</p>}
     </form></PanelBody></Panel>
     {isLoading && <p role="status">Loading notes…</p>}
-    {error && <p role="alert">{error.message}</p>}
-    {!isLoading && !error && !data?.length && <p style={{ marginTop: 24 }}>No notes yet. Save your first thought above.</p>}
-    <ul style={{ display: "grid", gap: 16, marginTop: 24, listStyle: "none" }}>{data?.map(note => <li key={note.id}><Panel><PanelBody><p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{note.body}</p>{note.attachmentId && <a href={client.fileUrl("attachments", note.attachmentId)}>Download attachment</a>}</PanelBody></Panel></li>)}</ul>
+    {error && <p role="alert" className="bedrock-error">{error.message}</p>}
+    {!isLoading && !error && !data?.length && <p className="notes-empty bedrock-muted">No notes yet. Save your first thought above.</p>}
+    <ul className="note-list">{data?.map(note => <li key={note.id}><Panel><PanelBody><p>{note.body}</p>{note.attachmentId && <a href={client.fileUrl("attachments", note.attachmentId)}>Download attachment</a>}</PanelBody></Panel></li>)}</ul>
   </>;
 }
-createRoot(document.getElementById("root")!).render(<BedrockProvider client={client}><AppShell name="${name}" userMenu={<UserMenu client={client} />}><SignInGate client={client}><Notes /></SignInGate></AppShell></BedrockProvider>);
+createRoot(document.getElementById("root")!).render(<BedrockProvider client={client}><AppShell name="${name}" className="notebook" userMenu={<UserMenu client={client} />}><SignInGate client={client}><Notes /></SignInGate></AppShell></BedrockProvider>);
 `,
     "package.json": JSON.stringify({ name, private: true, type: "module", scripts: { dev: "bedrock dev", typecheck: "tsc --noEmit" }, dependencies: { bedrock: "^0.1.0", "@bedrock/ui": "^0.1.0", react: "^19.0.0", "react-dom": "^19.0.0", valibot: "^1.5.0" }, devDependencies: { "drizzle-kit": "^0.31.9", "@types/react": "^19.0.0", "@types/react-dom": "^19.0.0", "@types/bun": "^1.3.10", typescript: "^5.9.3" } }, null, 2) + "\n",
     "tsconfig.json": JSON.stringify({ compilerOptions: { target: "ESNext", module: "Preserve", moduleResolution: "Bundler", jsx: "react-jsx", strict: true, noEmit: true, skipLibCheck: true, types: ["bun"] } }, null, 2) + "\n",
@@ -152,6 +161,7 @@ Await every slot; fetch inside a slot throws NETWORK_IN_SLOT in dev, and slots o
 invalidate is only needed for raw SQL via $client or writes outside bedrock; notify from a mutation, job, or route.
 Prefer ctx.invalidate([notes]) with registered Drizzle tables; SQL names like ctx.invalidate(["notes"]) also work.
 web/app.tsx is a Bun HTML-bundled React app. Import @bedrock/ui/styles.css once.
+Keep app layout in web/styles.css. AppShell is optional. Its class can set --bedrock-content-width and --bedrock-gutter.
 Run bun install, bunx bedrock db generate, then bun run dev. Dev login needs no Google credentials.
 Bedrock packages are link: dependencies, so copies and git worktrees of this pebble install anywhere; never change them to file: paths.
 Hooks run inside BedrockProvider. useQuery subscribes live; writes use useMutation.

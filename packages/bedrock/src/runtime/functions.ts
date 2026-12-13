@@ -13,11 +13,13 @@ import { chooseIdempotencyKey, createIdempotency, idempotencyScope } from "./ide
 
 export interface ExecuteOptions {
   idempotencyKey?: string;
+  http?: boolean;
   /** Names internal slots (route key, job name) in slow-slot warnings. */
   label?: string;
 }
 
 export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof openDatabase>, services: Record<string, any> = {}, slots: SlotOptions = slotOptions(pebble.name, true)) {
+  const filesRoot = join(database.dataDir, "files");
   const metrics = serverMetrics(pebble.metrics);
   const tokens = createTokens(pebble, database.sqlite, database.db);
   const idempotency = createIdempotency(database.sqlite);
@@ -51,16 +53,23 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
         args = result.value;
       }
       const invalidated = new Set<string>();
-      const ctx: FunctionContext = { metrics: metrics.handle, services, db: database.db, user, token, tokens: tokens.api(resolved, kind === "mutation"), pebble, storage: null!, request, invalidate(tables) {
-        if (kind === "query") throw new BedrockError("READ_ONLY", "Queries cannot invalidate tables.", "Call invalidate inside a mutation, route, or job.");
-        for (const table of tables) {
-          const name = typeof table === "string" ? table : getTableName(table);
-          if (!database.tableNames.has(name)) throw new BedrockError("UNKNOWN_TABLE", `Unknown table: ${name}`, "Pass a registered Drizzle table object or its SQL table name; register tables in the pebble schema.");
-          invalidated.add(name);
-        }
-      } };
       const effects: StorageEffects = { rollback: [], commit: [] };
-      ctx.storage = createStorage(join(database.dataDir, "files"), pebble.storage ?? [], ctx, kind === "mutation", effects);
+      let storage: FunctionContext["storage"] | undefined, tokenApi: FunctionContext["tokens"] | undefined;
+      const ctx: FunctionContext = {
+        metrics: metrics.handle, services, db: database.db, user, token, pebble, request,
+        get tokens() { return tokenApi ??= tokens.api(resolved, kind === "mutation"); },
+        set tokens(value) { tokenApi = value; },
+        get storage() { return storage ??= createStorage(filesRoot, pebble.storage ?? [], ctx, kind === "mutation", effects); },
+        set storage(value) { storage = value; },
+        invalidate(tables) {
+          if (kind === "query") throw new BedrockError("READ_ONLY", "Queries cannot invalidate tables.", "Call invalidate inside a mutation, route, or job.");
+          for (const table of tables) {
+            const name = typeof table === "string" ? table : getTableName(table);
+            if (!database.tableNames.has(name)) throw new BedrockError("UNKNOWN_TABLE", `Unknown table: ${name}`, "Pass a registered Drizzle table object or its SQL table name; register tables in the pebble schema.");
+            invalidated.add(name);
+          }
+        },
+      };
       const { sqlite, tracker } = database;
       let committed = false;
       try {
@@ -84,13 +93,15 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
         }
         let flushed = () => {};
         const result = await tracker.capture(() => {
-          if (kind === "mutation") flushed = tokens.flush();
+          if (kind === "mutation" && tokens.hasPending()) flushed = tokens.flush();
           return definition.run(ctx, args);
         });
         if (effects.failure) throw effects.failure.error;
         for (const table of invalidated) result.writes.add(table);
-        // Detect unserializable results before committing any writes.
-        JSON.stringify({ ok: true, value: result.value ?? null });
+        // Serialize before COMMIT so a bad result still rolls back. HTTP can send that exact response.
+        const envelope = { ok: true, value: result.value ?? null };
+        const response = options?.http ? Response.json(envelope) : undefined;
+        if (!response) JSON.stringify(envelope);
         opened?.record(result.value);
         const commitStarted = performance.now();
         sqlite.exec("COMMIT");
@@ -98,7 +109,7 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
         committed = true;
         flushed();
         for (const cleanup of effects.commit) await cleanup().catch(error => console.error("Storage cleanup failed", error));
-        return { ...result, args };
+        return response ? { ...result, args, response } : { ...result, args };
       } catch (error) {
         reportServerError(error, handler ? name : kind);
         if (sqlite.inTransaction) sqlite.exec("ROLLBACK");
@@ -162,7 +173,11 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
   return Object.assign(execute, {
     identify,
     pending: () => pending + detachedRuns.size,
-    flushTokens() { return execute("mutation", "tokens", null, new Request("http://localhost"), { user: null }, () => {}); },
+    async flushTokens() {
+      if (nestedSlot(database)) throw nested();
+      await tail;
+      if (tokens.hasPending()) await execute("mutation", "tokens", null, new Request("http://localhost"), { user: null }, () => {});
+    },
     detached,
     storage(kind: "query" | "mutation", request: Request, handler: (ctx: FunctionContext) => unknown, identity?: RequestIdentity) {
       return execute(kind, "storage", null, request, identity, handler, undefined, { label: new URL(request.url).pathname });

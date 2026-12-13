@@ -39,7 +39,15 @@ try {
     }
     return sum;
   }
+  // Shared Bun and library pages count proportionally instead of once per child.
+  const proportional = async (pid: number) => {
+    const info = await Bun.file(`/proc/${pid}/smaps_rollup`).text().catch(() => "");
+    const value = info.match(/^Pss:\s+(\d+) kB/m)?.[1];
+    return value ? Number(value) : null;
+  };
   for (let i = 0; i < 5; i++) await cycle();
+  const childMemory = await Promise.all(records.map(record => proportional(supervisor.child(record.name)!.process.pid)));
+  const children_pss_kib = childMemory.includes(null) ? null : childMemory.reduce<number>((sum, value) => sum + value!, 0);
   const cpuBefore = process.cpuUsage(), rssBefore = process.memoryUsage().rss;
   const ticksBefore = await childCpu(), start = performance.now();
   for (let i = 0; i < 100; i++) await cycle();
@@ -55,7 +63,7 @@ try {
     const evalCost = process.cpuUsage(evalCpu);
     console.log(JSON.stringify({ pebbles: 24, concurrency: 2, cycles: 100, probes: 2400, elapsed_ms: elapsed,
       parent_cpu_ms: (cpu.user + cpu.system) / 1000, children_cpu_ms_at_100Hz: (ticksAfter - ticksBefore) * 10,
-      parent_rss_before: rssBefore, parent_rss_after: rssAfter, worker_rss_delta: afterWorker - beforeWorker,
+      children_pss_kib, parent_rss_before: rssBefore, parent_rss_after: rssAfter, worker_rss_delta: afterWorker - beforeWorker,
       evaluator_100_cycles_ms: performance.now() - evalStart, evaluator_100_cycles_cpu_ms: (evalCost.user + evalCost.system) / 1000,
       rss_with_alerts: process.memoryUsage().rss }));
   } finally { await alerts.close(); }

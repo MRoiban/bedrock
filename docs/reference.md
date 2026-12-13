@@ -15,7 +15,7 @@ Every dependency must be small and must not own our data model.
 
 | Concern        | Choice                                   |
 |----------------|------------------------------------------|
-| Runtime        | Bun ≥ 1.2 (`bun:sqlite`, `Bun.serve`, WebSockets) |
+| Runtime        | Bun ≥ 1.2 (`bun:sqlite`, `Bun.serve`, WebSockets). Serving pebbles requires Bun ≥ 1.2.3 for [HTTP routing](https://bun.com/blog/bun-v1.2.3). |
 | Database       | SQLite (WAL), **one file per pebble**    |
 | Schema / SQL   | Drizzle ORM (re-exported, not wrapped)    |
 | Migrations     | drizzle-kit diffs the schema against replayed SQL; bedrock writes and applies it |
@@ -25,6 +25,11 @@ Every dependency must be small and must not own our data model.
 | Storage        | Local filesystem behind a driver interface |
 | Network        | Cloudflare Tunnel (`cloudflared`), the only external host dependency |
 | Backups        | Built-in VACUUM INTO + gzip + content-addressed files → R2 or disk (no Litestream/restic) |
+
+Bun 1.2.0 through 1.2.2 silently ignore the HTTP route table. Setup warns
+about those builds, `doctor` reports a failed runtime check, and the supervisor
+returns `BUN_TOO_OLD` before launching a child. CLI commands such as help,
+version and completion can still run without loading the server or database.
 
 No Postgres, no Redis, no Docker, no reverse proxy.
 
@@ -140,7 +145,7 @@ Rules:
 - `query(fn)` / `query(schema, fn)` and `mutation(fn)` / `mutation(schema, fn)`. Args are validated with the Standard Schema if given.
 - `tokens: true` opts into per-user bearer tokens; disabled by default.
 - Function context: `{ db, user, token, tokens, pebble, storage, request, invalidate, services }`. `user` is `null` when anonymous.
-- Queries are read-only (enforced: run inside a read transaction). Mutations run inside a write transaction.
+- Queries run in a read-only transaction. Mutations run in a write transaction. Bedrock prepares a function's HTTP response before commit. If JSON encoding fails, the transaction rolls back. Keep `toJSON` deterministic because idempotent writes also encode a replay value.
 - Types flow end-to-end: the client infers query/mutation names, args and results from `typeof pebble`.
 
 ### Errors
@@ -199,6 +204,7 @@ the previous release remains selected when deployment fails before activation.
 - On SQLite builds safe from the WAL-reset bug, pebble writers set `wal_autocheckpoint=0`. SQLite 3.7.0 through 3.51.2 is vulnerable, except patched 3.44.x ≥ 3.44.6 and 3.50.x ≥ 3.50.7. Bedrock reads `sqlite_version()` from the writer; vulnerable or unrecognized versions keep 1,000-page auto-checkpoint, never start a checkpoint Worker (including shutdown), and log one `DATABASE_CHECKPOINT_UNSAFE_SQLITE` warning per open with an upgrade hint. Upgrade Bun / use a Bun build with newer SQLite; Bun on macOS may use system SQLite. See [SQLite WAL-reset bug](https://www.sqlite.org/wal.html#walresetbug). Bedrock samples WAL size asynchronously every 250 ms, rather than statting on each commit, and starts a short-lived Bun Worker around 1,000 pages (normally 4 MiB). Its separate connection performs a PASSIVE checkpoint without waiting for readers. On SQLite versions with NOOP support it first checks the pending frame count, so reusing an allocated WAL does not cause premature checkpoints. At the backstop it also attempts a non-waiting TRUNCATE to reclaim the file. Attempts are at least one second apart; idle pebbles have no checkpoint Worker. The daemon's `bedrock.sqlite` keeps SQLite's normal auto-checkpoint behavior.
 - A slow checkpoint can also fall behind an active writer; each Worker makes up to three PASSIVE passes to catch up. At 64 MiB of sampled WAL, the next queued write holds its slot for up to 5 seconds while a TRUNCATE checkpoint runs, so writes and queued reads pause instead of failing. If a held reader still blocks it, that write fails with `DATABASE_WAL_BUSY`, and later writes fail immediately for 5 seconds so the queue does not back up; reads continue. Finish held read transactions, including backups, and retry. This backstop permits one polling interval and one transaction of overshoot; keep transactions short. Raw `db.$client` writes inside queue slots share the protection. Standalone scripts bypass the queue's admission check: yield between bounded batches, and avoid long-lived readers. SQLite auto-checkpoint also cannot bound a WAL pinned by a reader.
 - A Worker startup/runtime failure or a 30-second checkpoint watchdog restores the writer's 1,000-page SQLite auto-checkpoint and logs `DATABASE_CHECKPOINT_FAILED` with a repair hint. Commits can pause in this degraded mode. Bedrock retries automatically after 30 seconds, doubling after each failure up to 10 minutes, even on an idle WAL. Repeated failures in one degraded episode do not repeat the warning. Only a successfully completed Worker restores `wal_autocheckpoint=0` and logs `DATABASE_CHECKPOINT_RECOVERED` once; a new episode resets the backoff. Shutdown/close cancels retries. The 64 MiB admission backstop remains active in degraded and unsafe-build modes: while holding the queue slot, the writer attempts a non-waiting TRUNCATE without another connection, then applies the same bounded wait and `DATABASE_WAL_BUSY` behavior. Fix Worker support, permissions or storage to allow recovery. Off-thread checkpoints remove automatic checkpoint work from normal commits, but SQLite locks, WAL reuse and storage contention can still delay a write.
+- Finalize raw statements from `db.$client.prepare()` when finished. Before the first daemon or pebble writer opens, a single in-memory check determines whether strict close releases prepared statements. On older runtimes that leave them open, Bedrock tracks them weakly and finalizes outstanding handles at shutdown. If a native finalizer is still pending, Bedrock collects garbage and retries a locked strict close once. A persistent lock reports `DATABASE_CLOSE_FAILED`. Native strict close needs no statement tracking.
 - Runtime shutdown stops monitoring and hands the final checkpoint and last-connection close to a Worker, with up to 500 ms inside the supervisor's extra shutdown allowance. An unfinished checkpoint is cancelled and logs `DATABASE_CHECKPOINT_STOPPED`; committed WAL data remains recoverable. Forced exits need no Worker cleanup for recovery. Preserve `db.sqlite` and its `-wal` together when moving a stopped database; never delete a WAL by hand. `bedrock dev` uses the same lifecycle. Backup Workers open the source read-only: `VACUUM INTO` writes only the separate destination, so it does not introduce a source writer/checkpointer. Rollback migration inspection also opens read-only. Closing the last writable connection can checkpoint, but SQLite coordinates last-close cleanup with other connections; it is not a concurrent background checkpoint while a writer remains open. `bedrock data move` requires a stopped daemon and copies files without opening SQLite; doctor does not open pebble databases. Release deploy/restart/rollback refuses to launch alongside a live child on vulnerable builds (`DATABASE_UNSAFE_SQLITE`); upgrade Bun or stop the pebble first. Local `db plan`/`db migrate` also require a fixed build, since they open a writable connection (including internal migrations) to a file a dev process may own. Generate/check use scratch databases. These guards do not police external SQL tools; avoid concurrent external writers/checkpointers on vulnerable SQLite. `VACUUM INTO` backups and manual `db.$client.exec("PRAGMA wal_checkpoint(TRUNCATE)")` remain supported; a held reader can postpone checkpoint completion.
 - Migrations live in `<pebble>/migrations/*.sql`. The files are the baseline: there is no `meta/` journal or snapshot (an old `migrations/meta/` is ignored and can be deleted). The runner applies every unapplied `*.sql` in name order, tracked by name and SHA-256 in `_bedrock_migrations`, and checks a clean replay when merged files sort before applied history. `MIGRATION_ORDER` warns that data changes may execute in a different order. Generation checks the final filename order and uses exclusive creation.
 - `bedrock db generate [name] [--allow-data-loss]` replays every migration into an in-memory SQLite database with the runner's own code (foreign keys on, same validation), then diffs it with the Drizzle tables in `pebble.schema` using `pushSQLiteSchema` from `drizzle-kit/api` (the drizzle-kit installed beside `bedrock` when there is one, else the pebble's; `DRIZZLE_KIT_MISSING` otherwise). drizzle-kit's spinner and prompts are suppressed. No difference: nothing is written. Otherwise it writes `migrations/<UTC YYYYMMDDHHMMSS>_<slug>.sql` (slug from `name`, reduced to `[a-z0-9_]`, default `schema`), stamped one second after the newest timestamped file if the clock is not later. Legacy `0000_*` names sort first. Before writing, the new SQL must pass migration validation, replay after the existing files, and leave an empty diff (`GENERATE_FAILED` otherwise).
@@ -589,6 +595,17 @@ React falls back to normal resolution. A pebble's own `bunfig.toml` replaces
 Bedrock's (Bun reads one config), so it must list the plugin itself:
 `[serve.static] plugins = ["bedrock/bundler", …]`; `bedrock doctor` warns otherwise.
 
+**Shared layout.** `@bedrock/ui` is optional. `AppShell` provides a home link,
+a `userMenu` slot, a keyboard skip link to the main content, and a footer.
+It forwards ordinary div attributes such as `className`, `style` and `dir`.
+The header and main content share a 60rem maximum content width and fluid
+side gutters. Set `--bedrock-content-width` and `--bedrock-gutter` on the shell
+or an ancestor to change them. Onyx supplies theme, density, typography and
+focus colors. Bedrock's layout rules live in the `bedrock` cascade layer, so
+unlayered app CSS wins regardless of import order. Use the components on their
+own for a different page structure. The React starter keeps its layout in
+`web/styles.css`. Other frontends need no shell or React dependency.
+
 **Motion (Golem).** `@bedrock/ui` exports the motion-enabled controls of
 [`@mroiban/golem`](https://github.com/MRoiban/golem) in place of Onyx's, by name and
 with the same props (Golem's CI checks they accept every Onyx prop): Switch, Checkbox,
@@ -701,7 +718,11 @@ answer or error. Errors preserve the last known user (initially null) and retry
 at 1, 2, 4, 8, 16, then 30 seconds repeatedly. Online, becoming visible, and retry()
 attempt immediately; overlapping retry requests coalesce into one next attempt.
 A successful answer clears error and resets backoff. Effects clean up retries and
-ignore late answers after unmount or client replacement. There is no onUser API.
+ignore late answers after unmount or client replacement. Sibling hooks starting
+a check in the same synchronous turn share one `/_bedrock/me` request for the
+same client. The next microtask clears the shared reference, even if the request
+is still pending. Later mounts and retries check again. Changing clients hides
+the previous account and query results immediately. There is no onUser API.
 
 Future (do not build yet): row-level diffs, optimistic updates, caches shared across clients.
 
@@ -1396,9 +1417,11 @@ metrics/lifecycle. RED is aggregated without sampling before enqueueing; losing 
 batch loses its aggregate counters and increments explicit drops. Serving never
 waits for this Worker. Telemetry API reads can wait for preceding batches (up to
 the 5 s Worker watchdog); they do not hold a reader open while streaming.
-SQLite uses WAL/NORMAL, an 8 MiB cache, nonwaiting locks, bounded deletion and
-incremental vacuum. A single connection avoids concurrent WAL reset/checkpoint
-races, including on older SQLite builds. The Worker checkpoints after batches.
+The telemetry connection uses WAL with `synchronous=FULL`, an 8 MiB cache,
+nonwaiting locks, bounded deletion and incremental vacuum. A batch commits
+samples, writer coverage and any drop snapshot together. Committed frames can
+survive in the WAL until checkpoint or close. A single connection handles both
+writes and checkpoints. Pebble database settings are independent.
 
 Logical budgets precede time retention: logs **224 MiB**, diagnostic events
 **64 MiB**, metrics including resources **160 MiB**, lifecycle **32 MiB**, custom metrics **32 MiB**.
@@ -1411,12 +1434,15 @@ encoding on disk; API fields and histogram arrays are unchanged. Older payloads
 are compacted incrementally when opening/writing the store. Other categories
 evict their oldest records. If space cannot be reclaimed within a bounded pass,
 new records drop. Independently,
-the SQLite page limit caps the DB at 248 MiB. Dirty-page spills are disabled,
-and each batch must first truncate its WAL: even a transaction rewriting the
-whole DB fits with its WAL below the **512 MiB** physical budget. This conservative
-physical cap can shorten coverage before all logical budgets fill. It remains
-248 MiB to cover a worst-case full-DB WAL transaction (including frame overhead)
-without relying on a soft WAL size limit. Physical pressure reclaims raw
+the SQLite page limit caps the DB at 248 MiB. Dirty-page spills are disabled.
+Before each batch the Worker checks the WAL and runs a truncating checkpoint
+when it reaches 2 MiB. Smaller WALs can span batches so repeated changes to
+the same pages need fewer database writes. Stores with pages smaller than
+4 KiB checkpoint before every batch. The threshold is a trigger, and a single
+batch can exceed it. The page cap leaves space for a full rewrite, frame headers
+and the existing WAL within **512 MiB**. A pinned checkpoint stops ingestion
+until the reader leaves and storage retries. Physical limits can shorten
+coverage before all logical budgets fill. Physical pressure reclaims raw
 resources/logs/events/lifecycle and custom minutes, then custom hour/day history,
 then ordinary minute/hour/day history, and the status
 tier last. Ingestion also stops at a 64 MiB WAL backstop, including externally pinned readers. Disk
@@ -1504,8 +1530,11 @@ bedrock logs notes --follow
 ```
 
 `status` adds `telemetry` per pebble: now, last 5 min RED by class, latest
-resources/lifecycle, coverage and drops. Human output summarizes these observations;
-JSON preserves the existing status fields and Bedrock envelope. Idle pebbles
+resources/lifecycle, coverage and drops. All visible pebbles in a status
+request share one queue drain and one cutoff for historical data. The Worker
+merges per-second histograms for each traffic class before computing percentiles,
+including windows larger than a public results page. The human view summarizes
+these observations. JSON preserves the existing status fields and Bedrock envelope. Idle pebbles
 remain asleep. `metrics` and JSON/search `logs` return `{ok:true,value:{rows,
 cursor,range,coverage,writer_coverage,drops,historical_drops,retained_losses,…}}`
 (with CLI command/name metadata). Cursors are opaque; pass `--cursor` unchanged.

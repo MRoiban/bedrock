@@ -2,7 +2,11 @@ export const bounds = [.005, .01, .025, .05, .075, .1, .25, .5, .75, 1, 2.5, 5, 
 export type Traffic = "ordinary" | "stream" | "websocket" | "control";
 export type Histogram = number[];
 export const histogram = (): Histogram => Array(15).fill(0);
-export function observe(hist: Histogram, seconds: number) { hist[bounds.findIndex(bound => seconds <= bound) < 0 ? 14 : bounds.findIndex(bound => seconds <= bound)]!++; }
+export function observe(hist: Histogram, seconds: number) {
+  let index = 0;
+  while (index < bounds.length && seconds > bounds[index]!) index++;
+  hist[index]!++;
+}
 export function quantile(hist: Histogram, fraction = .95) {
   const count = hist.reduce((a, b) => a + b, 0);
   if (!count) return null;
@@ -20,9 +24,18 @@ export function emptyRed() {
     inflight: 0, sockets: 0, gauge_at: 0, inflight_ms: 0, socket_ms: 0, inflight_peak: 0, sockets_peak: 0 };
 }
 export type Red = ReturnType<typeof emptyRed>;
+export function percentiles(value: Red) {
+  return {
+    headers_success: quantile(value.headers_success), headers_failure: quantile(value.headers_failure),
+    lifetime_success: quantile(value.lifetime_success), lifetime_failure: quantile(value.lifetime_failure),
+  };
+}
 export function mergeRed(target: Red, value: Red) {
   for (const key of ["starts", "completions", "failures", "client_aborts", "client_errors", "throttled", "inflight_ms", "socket_ms", "headers_sum_s", "lifetime_sum_s", "handshakes"] as const) target[key] += value[key];
-  for (const key of ["headers_success", "headers_failure", "lifetime_success", "lifetime_failure"] as const) value[key].forEach((n, i) => target[key][i]! += n);
+  for (const key of ["headers_success", "headers_failure", "lifetime_success", "lifetime_failure"] as const) {
+    const source = value[key], buckets = target[key];
+    for (let i = 0; i < source.length; i++) buckets[i]! += source[i]!;
+  }
   target.headers_max_s = Math.max(target.headers_max_s, value.headers_max_s); target.lifetime_max_s = Math.max(target.lifetime_max_s, value.lifetime_max_s);
   if (value.gauge_at >= target.gauge_at) { target.gauge_at = value.gauge_at; target.inflight = value.inflight; target.sockets = value.sockets; }
   target.inflight_peak = Math.max(target.inflight_peak, value.inflight_peak);

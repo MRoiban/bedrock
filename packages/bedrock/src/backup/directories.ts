@@ -3,27 +3,12 @@ import { restoreObject } from "./objects";
 import { lstat, readdir, mkdir, chmod, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import type { DirectoryBackup } from "../config/hosting";
-import { BedrockError } from "../error";
+import { invalidDirectory, safeRelative, validateDirectories } from "./paths";
 import type { BackupTarget } from "./target";
 
 export interface DirectoryFile { path: string; sha256: string; size: number; mode: number; mtimeMs: number }
 export interface DirectoryManifest { directories: Record<string, DirectoryFile[]>; emptyDirs: Record<string, string[]> }
-const invalid = () => new BedrockError("INVALID_BACKUP_DIRECTORY", "Unsafe or reserved backup directory path.", "Use relative paths outside db.sqlite, files and uploads. Omit dot segments, colons and backslashes.");
-export function safeRelative(path: string, root = false) {
-  if (typeof path !== "string" || !path || path.includes("\\") || path.includes(":") || path.includes("\0") || path.split("/").some(part => !part || part === "." || part === "..")) throw invalid();
-  if (root && /^(?:db\.sqlite(?:-wal|-shm)?|files|uploads)$/i.test(path.split("/")[0]!)) throw invalid();
-  return path;
-}
-export function validateDirectories(config?: DirectoryBackup) {
-  if (!config) return;
-  if (!Array.isArray(config.directories) || config.exclude && (!Array.isArray(config.exclude) || config.exclude.some(pattern => typeof pattern !== "string"))) throw invalid();
-  const roots: string[] = [];
-  for (const dir of config.directories) {
-    safeRelative(dir, true);
-    if (roots.some(root => root === dir || root.startsWith(dir + "/") || dir.startsWith(root + "/"))) throw invalid();
-    roots.push(dir);
-  }
-}
+
 export async function snapshotDirectories(target: Pick<BackupTarget, "put" | "exists">, base: string, dataDir: string, config: DirectoryBackup, temp?: string): Promise<DirectoryManifest> {
   validateDirectories(config);
   const result: DirectoryManifest = { directories: Object.create(null), emptyDirs: Object.create(null) };
@@ -70,7 +55,7 @@ export async function restoreDirectories(target: BackupTarget, base: string, sta
     }
     for (const file of files) {
       safeRelative(file.path);
-      if (!/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.size) || file.size < 0 || !Number.isInteger(file.mode) || file.mode < 0 || file.mode > 0o777 || !Number.isFinite(file.mtimeMs)) throw invalid();
+      if (!/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.size) || file.size < 0 || !Number.isInteger(file.mode) || file.mode < 0 || file.mode > 0o777 || !Number.isFinite(file.mtimeMs)) throw invalidDirectory();
       const destination = join(stage, root, file.path);
       await mkdir(join(destination, ".."), { recursive: true });
       await restoreObject(target, `${base}files/${file.sha256}`, destination, file.sha256, false, file.size);

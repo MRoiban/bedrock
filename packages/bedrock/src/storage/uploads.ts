@@ -1,5 +1,5 @@
 import { asBedrockError } from '../error';
-import { atomicWrite } from "../daemon/config";
+import { atomicWrite } from "../atomic-write";
 import { mkdir, readdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { FunctionContext, BucketConfig } from '../config/types';

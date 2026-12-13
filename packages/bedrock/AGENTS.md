@@ -1,7 +1,8 @@
 # Building pebbles with Bedrock
 
-Requires Bun ≥ 1.2, TypeScript and ESM. Run everything with Bun: the package ships
-TypeScript source. `pebble.ts` default-exports `definePebble(...)` and is the single
+Requires Bun ≥ 1.2, TypeScript and ESM. Use Bun ≥ 1.2.3 on development and daemon
+hosts because earlier builds ignore the HTTP routes. The package ships TypeScript
+source. Run everything with Bun. `pebble.ts` default-exports `definePebble(...)` and is the single
 source of truth. The repository's `ARCHITECTURE.md` holds principles;
 `docs/reference.md` holds implementation detail. This guide ships in the package; `llms.txt` is a short index.
 
@@ -155,7 +156,10 @@ heuristic to declare background work: model it as a job or service.
 `mutation(standardSchema, fn)`, and `mutation({ args, idempotencyKey?, run })` retain argument/result types. Standard Schema v1
 validation may be async and transform input. Function names start with a letter,
 then letters/digits/underscores; prototype names are rejected. Results must be
-JSON-serializable: Dates cross the wire as strings, `undefined` becomes `null`.
+JSON-serializable. Dates cross the wire as strings and `undefined` becomes `null`.
+Bedrock prepares the HTTP result before commit. A serialization error rolls back
+the write. Keep `toJSON` free of side effects, including when a mutation also
+records its result for idempotent replay.
 
 Handlers receive `FunctionContext`:
 
@@ -185,6 +189,11 @@ service, then use `ctx.write` for the database part (see Detached routes and
 jobs). Do not open nested transactions or schedule
 detached writes after your handler returns. External network side effects cannot
 be rolled back with SQLite.
+
+Finalize raw `db.$client.prepare()` statements when finished. Bedrock closes
+outstanding statements at shutdown, including on older Bun versions that leave
+them open. If `DATABASE_CLOSE_FAILED` persists, check for cursors still held by
+services and upgrade Bun.
 
 Pebble commits normally leave WAL checkpointing to a short-lived Bun Worker at
 about 1,000 pages. There is no checkpoint option. Readers and `VACUUM INTO`
@@ -1049,7 +1058,10 @@ createRoot(document.getElementById("root")!).render(
 
 All hooks need BedrockProvider. `useQuery` returns `{ data, error, isLoading, connection }`;
 `useMutation` returns `{ mutate, error, isPending }`; `useUser` returns
-`{ user, isLoading, error, retry }`; errors preserve the last user and retry with backoff.
+`{ user, isLoading, error, retry }`. Errors preserve the last user and retry with backoff.
+A menu and sign-in gate mounting together share one account check for the same
+client. Later mounts check again. Changing the provider client hides the previous
+user and query results immediately.
 `useConnection()` returns the client connection state. `useUpload<typeof pebble>("attachments")` returns
 `{ upload, progress, error, isUploading }` and passes all upload options through. Args without a schema are `undefined`.
 HTML references `./app.tsx` with a module script; Bun bundles it. Keep `react` and
@@ -1062,7 +1074,15 @@ No setup is needed unless the pebble has its own `bunfig.toml`; then list
 Combobox and DatePicker; overlays such as Dialog, Sheet, Menu, Popover, Tooltip
 and Command; collections such as Listbox, Tree, VirtualList and Table; layout
 such as Stack, Panel, Toolbar and SplitView) and AppShell, UserMenu, SignInGate,
-UploadButton. Import its stylesheet once; no Tailwind setup is needed.
+UploadButton. Import its stylesheet once. No Tailwind setup is needed.
+
+`AppShell` is optional. It aligns the header and content and includes a keyboard
+skip link. Pass a `className`, `style`, `dir` or other div attributes. A class
+such as `.notebook { --bedrock-content-width: 46rem; --bedrock-gutter: 1rem; }`
+adjusts the shared column and side spacing. Keep your layout in app CSS, as in
+the React starter's `web/styles.css`. Ordinary unlayered rules override Bedrock's
+layer. Compose Onyx controls directly if you need your own header or navigation.
+
 `UploadButton<typeof pebble>` takes `bucket="attachments"` and
 `onUpload={metadata => ...}`, with optional `accept`, `disabled`, `label`,
 `onError`, `onUploadingChange`. It uploads immediately; link the returned id in
@@ -1616,7 +1636,12 @@ hibernate, stop and deploy/retire.
 
 The daemon's Worker owns `$BEDROCK_HOME/observability.sqlite`; it stays on the
 home filesystem across `dataDir` moves and is excluded from backups. Writes
-batch every second/256 records in a bounded queue and never hold up serving.
+batch every second or 256 records in a bounded queue and never hold up serving.
+Status drains the queue once for all visible pebbles. The Worker merges all
+traffic classes over the same five-minute range and returns compact summaries.
+The telemetry WAL can span batches. Leave it alongside the database. A truncating
+checkpoint runs before a batch when the WAL reaches 2 MiB on standard 4 KiB
+pages. An external reader that blocks a required checkpoint can cause drops.
 Byte budgets apply before time retention: total 512 MiB, logs 224, custom 32, events 64,
 metrics/resources 160, lifecycle 32. Metrics reserve 4/32/96/22/6 MiB for
 status/raw resources/minute/hour/day tiers; oldest rows within the affected tier

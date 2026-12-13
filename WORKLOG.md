@@ -1,5 +1,10 @@
 # Work log
 
+## Resource pass (2026-12-13 UTC)
+Local only. [Measurements and repeat commands](docs/performance.md) compare `45209f2` to this pass. The 24-pebble eight-day replays preserved history, eviction counts and all status rows. Keep the deletion order in telemetry retention. Chunking directly by timestamp added 21 MB of page fragmentation in the low replay. Grouping raw samples ahead of other records saved space there but dropped 4,848 inputs under high pressure, so the writer keeps the original insertion order.
+
+Bun's `routes` table needs 1.2.3 even though CLI installation allows 1.2.0. On 1.2.22, collecting garbage on close alone failed intermittently. The writer capability check keeps statement tracking off 1.4.3 and 1.4.5. Keep the compatibility tests separate from heavy disk benchmarks. The final Linux run on Bun 1.4.3 passed 938 tests with 7 platform or shell skips.
+
 ## Stability review follow-up (2026-12-12)
 Local repairs and remaining operational limits are indexed in [the ledger](docs/audit-ledger.md#repair-status-after-independent-review). The [probes](docs/audit-probes.md) now accommodate early failures. The previous boot restore/stop races have regression coverage. Upgrade the daemon and runtime together, check pending migrations for backward compatibility, and add `--yes` to scripts that remove secrets or revoke deploy tokens. The local branch and GitHub main have different agent code. No rollout or branch integration was done.
 
@@ -72,7 +77,8 @@ Owner chose the provider pebble, for OpenAI, Anthropic and Google, driven the wa
 ## Open
 - Waiting on owner: boot-herd proposal (health grace or staggered starts — on a cold HDD, `newspaper-nightly` misses the 15 s health gate after daemon restarts and needs a manual restart); confirm the drill's ntfy push and issue email arrived.
 - Not yet observed: a real ntfy push from a Bedrock incident since the Poke→ntfy switch.
-- Follow-ups, pre-existing and outside M5: daemon writes ~10 MiB/min while `observability.sqlite` stays tiny (telemetry write amplification, unmeasured); an undelivered "opened" page whose incident already resolved should become one "was down N min" note, not a late page + resolved pair.
+- After the next daemon upgrade, compare production write volume against the old ~10 MiB/min observation. Local replays are synthetic.
+- An undelivered "opened" page whose incident already resolved should become one "was down N min" note.
 - Accepted risk: the monitor's DB+WAL can exceed its 64 MiB cap under a pinned reader (only avoidable by pausing all writes); Bedrock's own WAL backstop bounds it.
 
 ## Undo notes
@@ -80,8 +86,8 @@ Owner chose the provider pebble, for OpenAI, Anthropic and Google, driven the wa
 
 ## Gotchas
 - Never `git add -A` here: untracked `reports/` and `research_notes/` get committed (happened twice; `research_notes/` was stripped from history with filter-branch, backup ref `backup/observability-pre-filter`). filter-branch checkout deletes such files from disk — restore them from the backup ref.
-- Run tests with `TMPDIR=/dev/shm`: `/tmp` is a small tmpfs and causes bogus ENOSPC.
-- Known full-suite failures, not regressions: the two real-daemon socket backpressure tests (fail on `main` too) and "standalone react installs…", which times out at 30 s under load and passes alone with `--timeout 90000`.
+- Check `df -h /tmp /dev/shm` before a full run. Use a temp `BEDROCK_HOME` and a `TMPDIR` with spare room outside the checkout.
+- The standalone React install can exceed its 30 s deadline during heavy disk activity. It passed alone in 5.7 s at the default timeout. Run the full suite separately from storage benchmarks.
 - No working IPv6 on this host: curl to `*.mc2.onl` intermittently returns 000. Use `curl -4` before blaming a deploy.
 - Wrangler OAuth here can deploy Workers but has no DNS or routes scope; zone DNS edits go through the tunnel cert's token (`~/.bedrock/cloudflared/cert.pem`, base64 JSON apiToken/zoneID). Never print it.
 - Bedrock rejects every `BEDROCK_*` secret name ("reserved"); pebble secrets need another prefix.

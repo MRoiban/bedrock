@@ -1,7 +1,8 @@
 import { pebbleTokens, migrateTokens } from "../runtime/token-schema";
 import { idempotencyMigration } from "../runtime/idempotency";
 import { files, storageMigration } from "../storage/schema";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
+import { openWriter } from "./writer";
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -27,7 +28,7 @@ export function openDatabase(dataDir: string, schema: Record<string, unknown> = 
       throw new BedrockError("RESTORE_INTERRUPTED", "Restore stopped before installing data.", `Recover the preserved directory listed in ${dataDir}.restore-pending before starting.`);
     }
     mkdirSync(resolve(dataDir), { recursive: true });
-    sqlite = new Database(join(dataDir, "db.sqlite"), { create: true, strict: true });
+    sqlite = openWriter(join(dataDir, "db.sqlite"));
     // NORMAL avoids fsync on most commits (WAL reuse can still sync): WAL still survives process crashes, and power loss can drop only the latest commits.
     sqlite.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
     sqlite.exec(storageMigration);

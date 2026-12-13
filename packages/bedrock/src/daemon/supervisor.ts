@@ -19,6 +19,7 @@ import type { DaemonDatabase, PebbleRecord } from "./db";
 import { PebbleLogs } from "./logs";
 import { pebbleDataDir } from "./config";
 import { CONTROL_VERSION } from "../runtime/protocol";
+import { routingProblem } from "../runtime/routing";
 import { bunConfigArgs } from "../runtime/bundler";
 
 export type ExclusiveServices = "none" | "running" | "failed";
@@ -233,6 +234,8 @@ export class Supervisor {
     } finally { state.launching!--; }
   }
   private async spawnChild(name: string, release: string, devSource: boolean, onFailure?: (child: Child) => void): Promise<Child> {
+    const problem = routingProblem(Bun.version);
+    if (problem) throw problem;
     const started = this.timing.now();
     const releaseId = basename(release) + (this.dev ? `-${started}` : "");
     const record = this.db.get(name);

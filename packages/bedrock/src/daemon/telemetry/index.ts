@@ -68,7 +68,9 @@ export class Telemetry {
     });
   }
   drop(pebble: string, reason: string, count = 1) {
-    const counters = this.counters.get(pebble) ?? {}; counters[reason] = (counters[reason] ?? 0) + count; this.counters.set(pebble, counters);
+    let counters = this.counters.get(pebble);
+    if (!counters) { counters = {}; this.counters.set(pebble, counters); }
+    counters[reason] = (counters[reason] ?? 0) + count;
   }
   drops(pebble: string) { return { ...(this.counters.get(pebble) ?? {}) }; }
   private add(record: TelemetryRecord, bytes = 1024) {
@@ -92,8 +94,9 @@ export class Telemetry {
       else { this.queue.push(record); this.queueBytes += bytes; }
     }
     if (!this.queue.length) return;
-    const records = this.queue.splice(0, 256); this.queueBytes = this.queue.reduce((n, r) => n + recordBytes(r), 0);
+    const records = this.queue.splice(0, 256);
     this.inflightBytes = records.reduce((n, r) => n + recordBytes(r), 0);
+    this.queueBytes -= this.inflightBytes;
     this.busy = true;
     this.batch = this.rpc("batch", { records, boot: this.boot, drops: Object.fromEntries(this.counters) }).then(result => {
       for (const drop of result.dropped) this.drop(drop.pebble, drop.kind);
@@ -114,13 +117,20 @@ export class Telemetry {
   protect(pebble: string, secrets: string[]) { this.protections.set(pebble, secrets); this.worker?.postMessage({ op: "protect", pebble, secrets }); }
   private logSequence = 0;
   logWatermark() { return { boot: this.boot, sequence: this.logSequence }; }
-  log(pebble: string, text: string, stream: string, run: string) {
+  log(pebble: string, text: string, stream: string, run: string, redact?: (line: string) => string) {
     const second = Math.floor(Date.now() / 1000);
     let rate = this.rates.get(pebble); if (rate?.second !== second) { rate = { second, lines: 0, bytes: 0 }; this.rates.set(pebble, rate); }
     if (rate!.lines++ >= 50 || rate!.bytes >= 128 * 1024) { this.drop(pebble, "log_rate"); return false; }
-    const bytes = Buffer.from(text); if (bytes.length > 16384) this.drop(pebble, "log_truncated");
-    text = new TextDecoder().decode(bytes.subarray(0, 16384), { stream: true }); rate!.bytes += Buffer.byteLength(text);
-    this.add({ kind: "logs", pebble, time: Date.now(), text, stream, run, boot: this.boot, sequence: ++this.logSequence }, Buffer.byteLength(text) + 1024); return text;
+    // Rejected pipe lines never enter the queue or reach a follower.
+    if (redact) text = redact(text);
+    let length = Buffer.byteLength(text);
+    if (length > 16384 || text.charCodeAt(0) === 0xfeff) {
+      if (length > 16384) this.drop(pebble, "log_truncated");
+      text = new TextDecoder().decode(Buffer.from(text).subarray(0, 16384), { stream: true });
+      length = Buffer.byteLength(text);
+    }
+    rate!.bytes += length;
+    this.add({ kind: "logs", pebble, time: Date.now(), text, stream, run, boot: this.boot, sequence: ++this.logSequence }, length + 1024); return text;
   }
   lifecycle(pebble: string, event: string, run: string | null = null, code: number | null = null, signal: string | null = null, retry_at: number | null = null) { this.add({ kind: "lifecycle", pebble, time: Date.now(), event, run, code, signal, retry_at }); }
   private resources() {
@@ -128,12 +138,23 @@ export class Telemetry {
     const groups = this.groups();
     void this.rpc("resources", { groups }).then(result => { for (const drop of result.dropped) this.drop(drop.pebble, drop.kind); }).catch(() => { for (const group of groups) this.drop(group.pebble, "resource_storage"); });
   }
-  async query(query: Query) {
+  private async drain() {
     if (this.busy) await this.batch;
     this.flush();
     const queued = this.queue.length;
     await this.batch;
     for (let remaining = queued; remaining > 0; remaining -= 256) { this.flush(); await this.batch; }
+  }
+  statusReader() {
+    // All pebbles in a status response share one flush, including gauges for open sockets.
+    const to = Date.now(), ready = this.drain();
+    return async (pebble: string, measurable: boolean): Promise<ReturnType<typeof import("./status").readStatus> & { historical_drops: Record<string, number> }> => {
+      await ready;
+      return this.rpc("status", { pebble, measurable, to, boot: this.boot });
+    };
+  }
+  async query(query: Query) {
+    await this.drain();
     const result = await this.rpc("query", { query, boot: this.boot });
     return { ...result, drops: this.drops(query.pebble), drop_scope: "daemon_boot", collected_since: this.started, now: this.now(query.pebble) };
   }

@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
 import type { User } from "../config";
-import { tokenHash } from "../daemon/db";
 
 export const DAY = 86_400_000;
 export const SESSION_LIFETIME = 30 * DAY;
+export const tokenHash = (token: string) => new Bun.CryptoHasher("sha256").update(token).digest("hex");
 export const randomToken = () => Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
 export interface Session { hash: string; user: User; expiresAt: number; refreshed: boolean }
 

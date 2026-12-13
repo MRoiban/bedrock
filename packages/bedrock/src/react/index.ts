@@ -3,7 +3,7 @@ import { createContext, createElement, useContext, useEffect, useRef, useState }
 import type { ReactNode } from "react";
 import { browserEnvironment } from "../client/browser";
 import { watchConnection } from "./connection";
-import { initialUser, watchUser } from "./user";
+import { checkUser, initialUser, watchUser } from "./user";
 import type { Client, ClientResult } from "../client";
 import type { FunctionArgs, PebbleConfig, QueryNames, MutationNames } from "../config/types";
 import { BedrockError, asBedrockError } from "../error";
@@ -36,18 +36,19 @@ export function useQuery<P extends PebbleConfig, N extends QueryNames<P> = Query
   const key = stableJson(args);
   const currentArgs = useRef(args);
   currentArgs.current = args;
-  const [state, setState] = useState<{ data: Data | undefined; error: BedrockError | undefined; isLoading: boolean; key: string; name: string }>({ data: undefined, error: undefined, isLoading: true, key, name });
+  const [state, setState] = useState<{ data: Data | undefined; error: BedrockError | undefined; isLoading: boolean; key: string; name: string; client: Client }>({ data: undefined, error: undefined, isLoading: true, key, name, client });
   useEffect(() => {
     let active = true;
-    setState({ data: undefined, error: undefined, isLoading: true, key, name });
+    setState(previous => previous.client === client && previous.key === key && previous.name === name ? previous
+      : { data: undefined, error: undefined, isLoading: true, key, name, client });
     const unsubscribe = client.subscribe(name, currentArgs.current, data => {
-      if (active) setState({ data, error: undefined, isLoading: false, key, name });
+      if (active) setState({ data, error: undefined, isLoading: false, key, name, client });
     }, error => {
       if (active) setState(previous => ({ ...previous, error, isLoading: false }));
     });
     return () => { active = false; unsubscribe(); };
   }, [client, name, key]);
-  if (state.key !== key || state.name !== name) return { data: undefined, error: undefined, isLoading: true, connection };
+  if (state.client !== client || state.key !== key || state.name !== name) return { data: undefined, error: undefined, isLoading: true, connection };
   return { data: state.data, error: state.error, isLoading: state.isLoading, connection };
 }
 export function useMutation<P extends PebbleConfig, N extends MutationNames<P> = MutationNames<P>>(name: N) {
@@ -66,16 +67,16 @@ export function useMutation<P extends PebbleConfig, N extends MutationNames<P> =
 
 export function useUser() {
   const client = useClient();
-  const [state, setState] = useState(initialUser);
+  const [result, setResult] = useState({ client, state: initialUser });
   const controller = useRef<ReturnType<typeof watchUser> | undefined>(undefined);
   useEffect(() => {
-    setState(initialUser);
-    const watcher = watchUser(() => client.user(), setState, browserEnvironment());
+    setResult(previous => previous.client === client ? previous : { client, state: initialUser });
+    const watcher = watchUser(() => checkUser(client), state => setResult({ client, state }), browserEnvironment());
     controller.current = watcher;
     return () => { watcher.close(); controller.current = undefined; };
   }, [client]);
   const retry = () => controller.current?.retry();
-  return { ...state, retry };
+  return { ...(result.client === client ? result.state : initialUser), retry };
 }
 
 export function useConnection(): import("../client").Connection {
