@@ -31,7 +31,7 @@ function argsHash(args: unknown) {
   return new Bun.CryptoHasher("sha256").update(json).digest("hex");
 }
 
-type Slot = { replay: { value: unknown } } | { record: (value: unknown) => void };
+type Slot = { replay: { value: unknown; json: string } } | { record: (json: string) => void };
 
 export function createIdempotency(sqlite: Database) {
   let lastPurge = 0;
@@ -50,11 +50,11 @@ export function createIdempotency(sqlite: Database) {
       if (row) {
         if (row.args_hash !== hash)
           throw new BedrockError("IDEMPOTENCY_KEY_REUSED", "This idempotency key was already used with different arguments.", "Use a new idempotency key for different arguments.", undefined, { status: 409 });
-        return { replay: { value: JSON.parse(row.result_json) } };
+        return { replay: { value: JSON.parse(row.result_json), json: row.result_json } };
       }
-      return { record(value) {
+      return { record(json) {
         sqlite.query("INSERT OR REPLACE INTO _bedrock_idempotency (scope, name, key, args_hash, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-          .run(scope, name, key, hash, JSON.stringify(value ?? null), Date.now());
+          .run(scope, name, key, hash, json, Date.now());
       } };
     },
   };

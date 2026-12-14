@@ -1,7 +1,9 @@
 import { useRef, useState } from "react";
 import { useUpload } from "bedrock/react";
 import type { PebbleConfig, BucketNames, FileMetadata } from "bedrock";
-import { Button, Progress, Icon } from "@mroiban/onyx";
+import { Button } from "@mroiban/onyx/button";
+import { Progress } from "@mroiban/onyx/progress";
+import { Icon } from "@mroiban/onyx/icon";
 
 export interface UploadButtonProps<P extends PebbleConfig> {
   bucket: BucketNames<P>;

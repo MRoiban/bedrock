@@ -1,6 +1,6 @@
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { lstat, mkdtemp, rm, rmdir } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { query as sdkQuery, type Options, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { agentEnv } from "./proc";
 import { workspace } from "./codex";
@@ -42,6 +42,7 @@ function isAllowedTool(name: string, builtIn: string[], mcpNames: string[]) {
 type Query = typeof sdkQuery;
 
 export class ClaudeAdapter implements Adapter {
+  private discoveries = new Set<AbortController>();
   private queries = new Set<ReturnType<Query>>();
   constructor(private options: { bin?: string; query?: Query } = {}) {}
 
@@ -61,21 +62,34 @@ export class ClaudeAdapter implements Adapter {
     const bin = this.options.bin ?? Bun.which("claude");
     if (!bin) return [];
     const abort = new AbortController();
-    const cwd = await mkdtemp(join(tmpdir(), "bedrock-agent-"));
+    this.discoveries.add(abort);
+    let cwd: string | undefined;
+    let session: ReturnType<Query> | undefined;
+    let timer: Timer | undefined;
     try {
-      const idle = (async function* (): AsyncGenerator<SDKUserMessage> { await new Promise(resolve => abort.signal.addEventListener("abort", resolve)); })();
-      const session = (this.options.query ?? sdkQuery)({ prompt: idle, options: {
+      cwd = await mkdtemp(join(tmpdir(), "bedrock-agent-"));
+      abort.signal.throwIfAborted();
+      const idle = (async function* (): AsyncGenerator<SDKUserMessage> { if (!abort.signal.aborted) await new Promise(resolve => abort.signal.addEventListener("abort", resolve, { once: true })); })();
+      session = (this.options.query ?? sdkQuery)({ prompt: idle, options: {
         abortController: abort, cwd, env: agentEnv({}, bin), settingSources: [], mcpServers: {}, strictMcpConfig: true, tools: [], persistSession: false, pathToClaudeCodeExecutable: bin,
       } });
-      const models = await Promise.race([session.supportedModels(), Bun.sleep(20_000).then(() => { throw new Error("Claude did not list its models in time."); })]);
+      timer = setTimeout(() => abort.abort(new Error("Claude did not list its models in time.")), 20_000);
+      const stopped = new Promise<never>((_, reject) => {
+        if (abort.signal.aborted) reject(abort.signal.reason);
+        else abort.signal.addEventListener("abort", () => reject(abort.signal.reason), { once: true });
+      });
+      const models = await Promise.race([session.supportedModels(), stopped]);
       return models.map(model => ({
         id: model.value, name: model.displayName, ...(model.description ? { description: model.description } : {}),
         efforts: model.supportsEffort ? model.supportedEffortLevels ?? ["low", "medium", "high"] : [], images: true,
         ...(model.value === "default" ? { default: true } : {}),
       }));
     } finally {
+      clearTimeout(timer);
+      this.discoveries.delete(abort);
       abort.abort();
-      await rm(cwd, { recursive: true, force: true }).catch(() => {});
+      session?.close?.();
+      if (cwd) await rm(cwd, { recursive: true, force: true }).catch(() => {});
     }
   }
 
@@ -198,15 +212,13 @@ export class ClaudeAdapter implements Adapter {
 
   /** Deletes an agent session's transcript; the CLI keeps them per working folder. */
   async forget(session: string, folder: string) {
-    const dir = sessionsDir(folder);
-    await rm(join(dir, `${session}.jsonl`), { force: true });
-    await rm(join(dir, session), { recursive: true, force: true });
-    // The folder's own notes go with its last session.
-    const left = await readdir(dir).catch(() => [] as string[]);
-    if (!left.some(name => name.endsWith(".jsonl"))) await rm(dir, { recursive: true, force: true });
+    await forgetClaudeSession(join(homedir(), ".claude", "projects"), folder, session);
   }
 
-  async stop() { for (const query of this.queries) query.close?.(); }
+  async stop() {
+    for (const discovery of this.discoveries) discovery.abort();
+    for (const query of this.queries) query.close?.();
+  }
 }
 
 /** A plain prompt, or one user message whose pictures come before its text (Anthropic's advice for image prompts). */
@@ -313,6 +325,23 @@ class Plan {
 }
 
 /** Where the Claude CLI keeps a working folder's sessions: `~/.claude/projects/<folder, non-alphanumerics as "-">`. */
-const sessionsDir = (folder: string) => join(homedir(), ".claude", "projects", folder.replace(/[^a-zA-Z0-9]/g, "-"));
+const project = (folder: string) => resolve(folder).replace(/[^a-zA-Z0-9]/g, "-");
+const sessionsDir = (folder: string) => join(homedir(), ".claude", "projects", project(folder));
+
+export async function forgetClaudeSession(root: string, folder: string, session: string) {
+  if (!folder.startsWith("/") || folder.includes("\0") || folder.split("/").includes("..") || !/^[a-zA-Z0-9_-]{1,128}$/.test(session)) {
+    throw fail("INVALID_AGENT_RUN", "Invalid session record.", "Verify the session id and absolute workspace.");
+  }
+  const dir = join(root, project(folder));
+  try {
+    if (!(await lstat(dir)).isDirectory()) throw fail("INVALID_AGENT_RUN", "Unsafe session directory.", "Check the Claude project folder.");
+    await rm(join(dir, session + ".jsonl"), { force: true });
+    await rm(join(dir, session), { recursive: true, force: true });
+    // Notes and concurrent sessions belong to the project. Only remove an empty directory.
+    await rmdir(dir).catch(error => { if (error.code !== "ENOTEMPTY" && error.code !== "EEXIST") throw error; });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
 const sessionFile = (folder: string, session: string) => join(sessionsDir(folder), `${session}.jsonl`);
 const sessionGone = () => fail("AGENT_SESSION_GONE", "That agent session no longer exists.", "Start a new session: send the conversation again without `session`.");

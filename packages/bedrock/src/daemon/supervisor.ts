@@ -1,3 +1,4 @@
+import { checkStartup } from "../backup/swap";
 import { validateMetrics, type MetricMap } from "../metrics/declarations";
 import type { Alerts } from "./alerts";
 import type { JobSchedule, Readiness, JobEvent } from "./alerts/model";
@@ -220,6 +221,7 @@ export class Supervisor {
   devOptions: { dataDir?: string; cron?: boolean } = {};
 
   async launch(name: string, release: string, devSource = false, onFailure?: (child: Child) => void): Promise<Child> {
+    if (!devSource) checkStartup(pebbleDataDir(this.dataRoot, name));
     const state = this.state(name);
     const current = this.child(name);
     // A wake and a deploy can both be starting, or a healthy candidate may await activation; each is a writer.
@@ -422,6 +424,7 @@ export class Supervisor {
       }).catch(error => {
         if (this.stopping || state.generation !== generation) return;
         this.reportFailure(name, error);
+        if (asBedrockError(error).code === "RESTORE_INTERRUPTED") { this.db.status(name, "crashed"); return; }
         // Failed restarts count just like children which die after becoming healthy.
         state.failures++;
         this.retry(name, release, devSource);
@@ -444,6 +447,7 @@ export class Supervisor {
     try { child = await this.launch(record.name, record.release); }
     catch (error) {
       if (stale()) return;
+      if (asBedrockError(error).code === "RESTORE_INTERRUPTED") { this.db.status(record.name, "crashed"); throw error; }
       // Stop cancelled any pending retry; a supervised pebble must keep recovering.
       if (["restarting", "crashed"].includes(record.status) && !this.stopping) { this.state(record.name).failures++; this.retry(record.name, record.release); }
       throw error;
@@ -488,7 +492,7 @@ export class Supervisor {
         catch (error) {
           if (this.stopping || this.db.get(name)?.release !== record.release || this.db.get(name)?.status === "stopped") return;
           const state = this.state(name);
-          if (!state.timer) { state.failures++; this.retry(name, record.release); }
+          if (!state.timer && asBedrockError(error).code !== "RESTORE_INTERRUPTED") { state.failures++; this.retry(name, record.release); }
           this.reportFailure(name, error);
         }
       }).finally(() => { this.restoring.delete(name); });

@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { useUser } from "bedrock/react";
 import type { Client } from "bedrock/client";
-import { Button, Icon } from "@mroiban/onyx";
+import { Button } from "@mroiban/onyx/button";
+import { Icon } from "@mroiban/onyx/icon";
 
 export interface UserMenuProps { client: Pick<Client, "logout">; onSignOut?: () => void }
 export function UserMenu({ client, onSignOut = () => location.reload() }: UserMenuProps) {

@@ -3,7 +3,8 @@ import { idempotencyMigration } from "../runtime/idempotency";
 import { files, storageMigration } from "../storage/schema";
 import type { Database } from "bun:sqlite";
 import { openWriter } from "./writer";
-import { existsSync, mkdirSync } from "node:fs";
+import { checkStartup } from "../backup/swap";
+import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { getTableName, is, Table } from "drizzle-orm";
@@ -24,9 +25,7 @@ export function defaultDataDir(name: string) {
 export function openDatabase(dataDir: string, schema: Record<string, unknown> = {}, tokens = false) {
   let sqlite: Database | undefined;
   try {
-    if (!existsSync(join(dataDir, "db.sqlite")) && existsSync(`${resolve(dataDir)}.restore-pending`)) {
-      throw new BedrockError("RESTORE_INTERRUPTED", "Restore stopped before installing data.", `Recover the preserved directory listed in ${dataDir}.restore-pending before starting.`);
-    }
+    checkStartup(dataDir);
     mkdirSync(resolve(dataDir), { recursive: true });
     sqlite = openWriter(join(dataDir, "db.sqlite"));
     // NORMAL avoids fsync on most commits (WAL reuse can still sync): WAL still survives process crashes, and power loss can drop only the latest commits.

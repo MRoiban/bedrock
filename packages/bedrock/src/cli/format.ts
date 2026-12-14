@@ -159,7 +159,7 @@ const formatters: Record<string, Formatter> = {
     return data ? data.map(v => v.skipped ? confirmation(`Skipped ${text(v.skipped)}: ${text(object(v.warning)?.message)}`, options, undefined, "!")
       : confirmation(`Created backup ${time(v.timestamp)} (${text(v.db)}).`, options)).join("\n") || "No backups created. Run bedrock backup setup --dir <path>." : undefined;
   },
-  "backup restore": action("timestamp", (v, o) => `${confirmation(`Restored backup ${time(v.timestamp)}.`, o, "status")}\nPrevious data: ${text(v.previous)}`),
+  "backup restore": action("timestamp", (v, o) => `${confirmation(`Restored backup ${time(v.timestamp)}.`, o, "status")}\nPrevious data: ${v.previous === null ? "no previous directory" : text(v.previous)}`),
   "errors resolve": action("id", (v, o) => confirmation(`Resolved error issue ${text(v.id)}.`, o)),
   "errors ignore": action("id", (v, o) => confirmation(`Ignored error issue ${text(v.id)}.`, o)),
   "errors merge": action("id", (v, o) => confirmation(`Merged error issue ${text(v.id)} into ${text(v.target)}.`, o)),

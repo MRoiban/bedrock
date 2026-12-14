@@ -9,6 +9,23 @@ import type { BackupTarget } from "./target";
 export interface DirectoryFile { path: string; sha256: string; size: number; mode: number; mtimeMs: number }
 export interface DirectoryManifest { directories: Record<string, DirectoryFile[]>; emptyDirs: Record<string, string[]> }
 
+async function saveFile(target: Pick<BackupTarget, "put" | "exists">, base: string, source: string, length: number, temp?: string) {
+  // Avoid staging unchanged large files. The target verifies reused content on every snapshot.
+  let checked: string | undefined;
+  if (temp && length > 1024 * 1024) {
+    const hash = new Bun.CryptoHasher("sha256");
+    let size = 0;
+    for await (const chunk of Bun.file(source).stream()) { hash.update(chunk); size += chunk.length; }
+    checked = hash.digest("hex");
+    if (await target.exists(`${base}files/${checked}`)) return { sha256: checked, size };
+  }
+  // The source may have changed since the first read. Only publish the staged hash.
+  const { sha256, size, body } = await captureFile(source, temp);
+  const key = `${base}files/${sha256}`;
+  if (checked === sha256 || !await target.exists(key)) await target.put(key, body);
+  return { sha256, size };
+}
+
 export async function snapshotDirectories(target: Pick<BackupTarget, "put" | "exists">, base: string, dataDir: string, config: DirectoryBackup, temp?: string): Promise<DirectoryManifest> {
   validateDirectories(config);
   const result: DirectoryManifest = { directories: Object.create(null), emptyDirs: Object.create(null) };
@@ -27,9 +44,7 @@ export async function snapshotDirectories(target: Pick<BackupTarget, "put" | "ex
         if (!entries.length) empty.push(path);
         for (const name of entries.sort()) await walk(path ? `${path}/${name}` : name);
       } else if (stat.isFile()) {
-        const { sha256, size, body } = await captureFile(join(dataDir, relative), temp);
-        const key = `${base}files/${sha256}`;
-        if (!await target.exists(key)) await target.put(key, body);
+        const { sha256, size } = await saveFile(target, base, join(dataDir, relative), stat.size, temp);
         files.push({ path, sha256, size, mode: stat.mode & 0o777, mtimeMs: stat.mtimeMs });
       }
     }

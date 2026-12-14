@@ -206,7 +206,7 @@ test("claude: runs through the Agent SDK with no tools, settings or MCP servers"
 });
 
 test("codex: cancelling during thread/start never sends the prompt", async () => {
-  const adapter = fakeCodex();
+  const adapter = new CodexAdapter({ bin: process.execPath, prefixArgs: fake("fake-codex.ts"), version: "test", home, keepThreads: true });
   const controller = new AbortController();
   try {
     const pending = run(adapter, "codex", { model: "delayed", prompt: "CANCELLED" }, controller.signal);
@@ -217,6 +217,7 @@ test("codex: cancelling during thread/start never sends the prompt", async () =>
     expect((await pending).error?.code).toBe("AGENT_CANCELLED");
     await Bun.sleep(250);
     expect(await Bun.file(join(home, "sent")).exists()).toBe(false);
+    expect((await run(adapter, "codex", { prompt: "WHERE" })).result?.text).toContain("deleted=1");
   } finally { await adapter.stop(); }
 });
 
@@ -312,4 +313,51 @@ test("claude lists models from a session that is never prompted", async () => {
     { id: "haiku", name: "Haiku", description: "Fast", efforts: [], images: true },
   ]);
   expect(prompted).toBe(false);
+});
+
+test("stopping during Claude discovery aborts and closes a pending SDK query", async () => {
+  const started = Promise.withResolvers<AbortSignal>();
+  let closes = 0;
+  const adapter = new ClaudeAdapter({ bin: "/bin/true", query: ((input: any) => {
+    started.resolve(input.options.abortController.signal);
+    return { supportedModels: () => new Promise(() => {}), close: () => closes++ };
+  }) as any });
+  const result = adapter.models().then(() => "listed", () => "aborted");
+  const signal = await started.promise;
+  await adapter.stop();
+  expect(await result).toBe("aborted");
+  expect(signal.aborted).toBe(true);
+  expect(closes).toBe(1);
+});
+
+test("Claude cleanup preserves project notes, rejects unsafe records and handles trailing slashes", async () => {
+  const { forgetClaudeSession } = await import("../src/claude");
+  const { mkdtemp, mkdir, rm, symlink } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join, resolve } = await import("node:path");
+  const root = await mkdtemp(join(tmpdir(), "fake-projects-"));
+  const dir = join(root, resolve("/work").replace(/[^a-zA-Z0-9]/g, "-"));
+  try {
+    await mkdir(join(dir, "owned"), { recursive: true });
+    await Bun.write(join(dir, "owned.jsonl"), "log");
+    await Bun.write(join(dir, "notes"), "keep");
+    for (const [path, id] of [["", "owned"], ["/work", "../other"], ["relative", "owned"]] as const) {
+      await expect(forgetClaudeSession(root, path, id)).rejects.toMatchObject({ code: "INVALID_AGENT_RUN" });
+    }
+    await symlink(dir, join(root, resolve("/link").replace(/[^a-zA-Z0-9]/g, "-")), "junction");
+    await expect(forgetClaudeSession(root, "/link", "owned")).rejects.toMatchObject({ code: "INVALID_AGENT_RUN" });
+    expect(await Bun.file(join(dir, "owned.jsonl")).exists()).toBe(true);
+    await forgetClaudeSession(root, "/work/", "owned");
+    await forgetClaudeSession(root, "/work", "owned");
+    expect(await Bun.file(join(dir, "owned.jsonl")).exists()).toBe(false);
+    expect(await Bun.file(join(dir, "notes")).text()).toBe("keep");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("Codex only accepts a missing-thread confirmation for the requested id", async () => {
+  const routes = new CodexRoutes(fakeCodex());
+  try {
+    await routes.forget("gone", "/example", "");
+    await expect(routes.forget("busy", "/example", "")).rejects.toMatchObject({ code: "AGENT_FAILED" });
+  } finally { await routes.stop(); }
 });

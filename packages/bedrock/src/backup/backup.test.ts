@@ -40,7 +40,7 @@ test("live VACUUM snapshot, gzip, content dedup, metadata and verified restore r
     const db = new Database(join(f.data, "db.sqlite"));
     try { expect(db.query("SELECT body FROM notes").get()).toEqual({ body: "before" }); expect(db.query("SELECT * FROM _bedrock_files").all()).toHaveLength(1); } finally { db.close(); }
     expect(await Bun.file(join(f.data, "files", "attachments", "file1")).text()).toBe("attachment");
-    const old = new Database(join(restored.previous, "db.sqlite"));
+    const old = new Database(join(restored.previous!, "db.sqlite"));
     try { expect(old.query("SELECT body FROM notes").get()).toEqual({ body: "after" }); } finally { old.close(); }
   } finally { f.database.close(); f.temp.cleanup(); }
 });

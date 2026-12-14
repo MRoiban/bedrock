@@ -145,7 +145,7 @@ Rules:
 - `query(fn)` / `query(schema, fn)` and `mutation(fn)` / `mutation(schema, fn)`. Args are validated with the Standard Schema if given.
 - `tokens: true` opts into per-user bearer tokens; disabled by default.
 - Function context: `{ db, user, token, tokens, pebble, storage, request, invalidate, services }`. `user` is `null` when anonymous.
-- Queries run in a read-only transaction. Mutations run in a write transaction. Bedrock prepares a function's HTTP response before commit. If JSON encoding fails, the transaction rolls back. Keep `toJSON` deterministic because idempotent writes also encode a replay value.
+- Queries run in a read-only transaction. Mutations run in a write transaction. Bedrock encodes a public result once before commit and reuses it for delivery and idempotent replay. If JSON encoding fails, the transaction rolls back.
 - Types flow end-to-end: the client infers query/mutation names, args and results from `typeof pebble`.
 
 ### Errors
@@ -1415,8 +1415,11 @@ sample. The daemon batches at 1 s or 256 records; its ingestion queue (including
 the acknowledged batch) is capped at 4 MiB / 4,096 records. Text leaves room for
 metrics/lifecycle. RED is aggregated without sampling before enqueueing; losing a
 batch loses its aggregate counters and increments explicit drops. Serving never
-waits for this Worker. Telemetry API reads can wait for preceding batches (up to
-the 5 s Worker watchdog); they do not hold a reader open while streaming.
+waits for this Worker. Reads can wait for preceding batches. After that flush,
+up to 16 reads share a queue with a five-second deadline per read. Only one
+read enters the Worker at a time so ingestion and deletion can make progress.
+A queued read can time out independently. Five seconds without Worker progress
+triggers a restart. No reader stays open while streaming.
 The telemetry connection uses WAL with `synchronous=FULL`, an 8 MiB cache,
 nonwaiting locks, bounded deletion and incremental vacuum. A batch commits
 samples, writer coverage and any drop snapshot together. Committed frames can
@@ -2159,22 +2162,27 @@ waiting for that provider), `AGENT_CANCELLED`, `AGENT_TIMEOUT`, `AGENT_SIGNED_OU
     `{ kind: "file", path, action }` and `{ kind: "agent", description }`; a helper's own tool calls are not sent.
   - Sessions: `done` (and the `session` event) carry the run's session. Passing it as `session` continues from
     that run: the session is forked (Codex `thread/fork`, Claude `resume` with `forkSession`), never changed, so
-    any answer can be continued. Sessions unused for 26 hours are deleted by an hourly job, each only after its
-    forks; a later `session` then fails with `AGENT_SESSION_GONE`.
+    any answer can be continued. Use the same caller, provider and workspace. For newly recorded Codex
+    sessions, omitting the model reuses the original selection. A fork cannot switch Codex homes.
+    After 26 hours idle, an hourly job deletes sessions after their forks. A session already expiring or
+    gone returns `AGENT_SESSION_GONE`. Failed deletions and legacy Codex sessions with an unknown home
+    keep their records. A failed cleanup releases the session for immediate reuse while the job backs off.
+    Claude cleanup preserves other sessions and project notes. Before streaming starts, a missing session
+    returns HTTP 404 and a cancelled request returns HTTP 499.
 - Images go to each vendor in its own shape: Codex `image` input items with a data URL; Claude one user message
   with base64 image blocks before the text.
 - ChatGPT Web models: with `AGENTS_CODEX_WEB_HOME` set to the Codex home that
   [codex-chatgpt-web](https://github.com/MRoiban/codex-chatgpt-web) manages, models named `chatgpt-web/...` run
   in a second Codex app-server on that home, and `models()` lists them under `codex`. That home keeps its
   threads (not ephemeral) while they run: the bridge reads each turn's sandbox from Codex's own record and refuses
-  turns it cannot find. Each is deleted (`thread/delete`) when its run ends. Every other model runs in the usual home, so callers that never name a Web model are unaffected.
+  turns it cannot find. Each temporary thread is deleted (`thread/delete`) when its run ends. Every other model runs in the usual home, so callers that never name a Web model are unaffected.
 - Each `text` or `web` run works in an empty temporary directory, an `agent` run in its `workspace`. Every run gets the
   pebble's environment without `AGENTS_*` and `BEDROCK_*`.
 - Concurrent limits default to four Codex and two Claude runs (`AGENTS_CODEX_RUNS` and `AGENTS_CLAUDE_RUNS`,
   1–16), with 16 more waiting per provider. When capacity exceeds one, runs with `timeoutMs` over three
   minutes leave one slot free for shorter work.
 - After 200 thread reservations, new Codex runs wait for starting and active runs to finish and the old
-  server to exit. Waiting for recycling counts towards the run timeout. An idle server stops after ten minutes.
+  server to exit. Waiting for recycling counts towards the run timeout. After a run, an idle server stops after ten minutes. Discovery alone keeps it warm for 30 seconds.
   On POSIX, the provider terminates Codex's process group, including helpers surviving the group leader.
   On Windows it requests tree termination with `taskkill /T` while the leader is alive. The Agent SDK manages the Claude process.
 - Optional provider secrets are `AGENTS_CODEX_BIN`, `AGENTS_CODEX_HOME`, `AGENTS_CODEX_WEB_HOME`, `AGENTS_AGENT_CALLERS` and `AGENTS_CLAUDE_BIN`.
@@ -2220,7 +2228,9 @@ Authorization headers. Browser clients use session cookies and ordinary
 `new WebSocket(new URL("/api/host", origin.replace(/^http/, "ws")))`.
 
 Callbacks receive detached contexts; no executor slot lasts for a connection.
-Use `ctx.read`/`ctx.write` for short database work; writes notify sync. Native Bun
+Use `ctx.read`/`ctx.write` for short database work. Writes notify sync. These local callbacks can
+return native values such as `bigint`. Public queries and mutations must still return JSON-compatible
+values, encoded before commit and reused for delivery and idempotent replay. Native Bun
 `send`, `getBufferedAmount`, and `drain` expose backpressure. `ws.data.value` is
 application-owned per-connection state (type parameter of `socket<T>`).
 `socket({ maxMessageSize?, backpressureLimit?, ...handlers })` accepts positive
@@ -2381,8 +2391,22 @@ integrity and DB/file SHA-256, stages and swaps data directories, preserves
 can apply newer migrations. The two renames occur while stopped; a host crash
 between them requires recovering the preserved directory. A `data.restore-pending`
 marker prevents startup from silently creating an empty replacement. Selection
-is checked before stopping. Failed restores preserve a stopped or idle state. Release code, config,
+is checked before stopping. Failures before the swap preserve a stopped or idle state. Release code, config,
 and secrets need separate backups; daemon identity restore is offline.
+
+If the data directory is missing, restore installs the verified snapshot directly
+and returns `previous: null`. A pre-existing recovery marker stops restore before
+the pebble is stopped. Inspect the preserved directory and resolve the interruption
+before retrying. `RESTORE_START_FAILED` means the data has already been replaced.
+The error includes the snapshot timestamp and previous path. A previously running
+or idle pebble retries startup under supervision. An interrupted swap with a missing
+database marks the pebble crashed and suspends retries until manual recovery.
+
+Publication advances backup freshness even when retention fails. Backup state records
+`phase: "prune"` and Doctor reports that publication succeeded but pruning failed. Repair the target before the next
+scheduled interval. An explicit backup still runs immediately. Unchanged large
+directory files are verified without a staging copy. Changed files may require a
+second read, and the uploaded bytes determine the published checksum.
 
 Pebbles can opt plain trees into the same backup target:
 `backup: { directories: ["workspaces"], exclude: ["**/node_modules/**"] }`.

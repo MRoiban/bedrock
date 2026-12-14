@@ -1,3 +1,4 @@
+import { timeBounds } from "./coverage";
 import { findRollup, updateRollup } from "./rollup";
 import type { Database } from "bun:sqlite";
 import { mergeMetric } from "../../metrics/aggregate";
@@ -59,7 +60,7 @@ export function queryCustom(db: Database, query: Query, definitions: ReturnType<
   const params: (string | number)[] = [query.pebble, query.from, query.to, query.step];
   let filter = "kind='custom' AND pebble=? AND time>=? AND time<=? AND step=? AND step>0";
   if (query.metric) { filter += " AND json_extract(traffic,'$[0]')=?"; params.push(query.metric); }
-  const coverage = db.query(`SELECT min(time) AS from_ms,max(time) AS to_ms FROM records INDEXED BY rollup WHERE ${filter}`).get(...params);
+  const coverage = timeBounds(db, "records INDEXED BY rollup", filter, params);
   if (query.cursor !== undefined) { filter += " AND id<?"; params.push(query.cursor); }
   const page = db.query<{ id: number; time: number; traffic: string; value: string }, (string | number)[]>(`SELECT id,time,traffic,value FROM records INDEXED BY rollup WHERE ${filter} ORDER BY id DESC LIMIT ?`).all(...params, query.limit + 1);
   const rows = page.slice(0, query.limit).map(row => {

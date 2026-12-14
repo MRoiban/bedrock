@@ -234,3 +234,23 @@ test("idempotency keys accept only one to 255 visible ASCII characters", () => {
     expect(() => checkIdempotencyKey(key)).toThrow(expect.objectContaining({ code: "INVALID_IDEMPOTENCY_KEY" }));
   }
 });
+
+test("the first HTTP result and its replay use one encoding, local callbacks keep native values", async () => {
+  const { functionHandler } = await import("./http");
+  let encodes = 0;
+  const f = fixture({ save: mutation(() => ({ toJSON() { return ++encodes; } })) });
+  const save = functionHandler(f.execute, "mutation");
+  for (let i = 0; i < 2; i++) {
+    const req = new Request("http://localhost", { method: "POST", body: "null", headers: { "idempotency-key": "once" } });
+    expect(await (await save(Object.assign(req, { params: { name: "save" } }))).json()).toEqual({ ok: true, value: 1 });
+  }
+  expect(encodes).toBe(1);
+  await f.execute.detached(f.request, async ctx => {
+    expect(await ctx.read(() => 123n)).toBe(123n);
+    expect(await ctx.write(({ db }) => {
+      db.insert(items).values({ id: "local" }).run();
+      return 123n;
+    })).toBe(123n);
+  });
+  expect(f.sqlite.query("SELECT * FROM items").all()).toEqual([{ id: "local" }]);
+});

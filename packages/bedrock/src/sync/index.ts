@@ -22,18 +22,21 @@ interface Subscription {
   hash?: string;
   timer?: ReturnType<typeof setTimeout>;
   active: boolean;
+  dirty: boolean;
+  immediate: number;
+  reading?: Promise<void>;
 }
 const fail = (code: string, message: string) => new BedrockError(code, message, "Use the documented Bedrock WebSocket protocol.");
 const failure = (error: unknown, code?: string, hint?: string) => {
   const typed = asBedrockError(error, code, hint);
   return { status: errorStatus(typed), error: typed.toJSON() };
 };
-const hash = (value: unknown) => new Bun.CryptoHasher("sha256").update(JSON.stringify(value ?? null)).digest("hex");
+
 
 export function createSync(execute: ReturnType<typeof createExecutor>, release: string) {
   const sockets = new Map<Socket, Map<string, Subscription>>();
-  function send(socket: Socket, message: object) {
-    const sent = socket.send(JSON.stringify(message));
+  function send(socket: Socket, message: object | string) {
+    const sent = socket.send(typeof message === "string" ? message : JSON.stringify(message));
     // A slow consumer must reconnect rather than accumulate unbounded data.
     if (sent === -1 || socket.getBufferedAmount() > 1024 * 1024) socket.close(1013, "Slow consumer");
   }
@@ -48,10 +51,10 @@ export function createSync(execute: ReturnType<typeof createExecutor>, release: 
       if (!sub.active) return;
       if (!sub.socket.data.token) { sub.args = result.args; sub.validated = true; }
       sub.reads = result.reads;
-      const next = hash(result.value);
+      const next = new Bun.CryptoHasher("sha256").update(result.json!).digest("hex");
       if (next !== sub.hash) {
         sub.hash = next;
-        send(sub.socket, { op: "data", id: sub.id, result: result.value ?? null });
+        send(sub.socket, `{"op":"data","id":${JSON.stringify(sub.id)},"result":${result.json}}`);
       }
     } catch (error) {
       if (sub.active) send(sub.socket, { op: "error", id: sub.id, ...failure(error) });
@@ -60,13 +63,34 @@ export function createSync(execute: ReturnType<typeof createExecutor>, release: 
       sub.reads = new Set(["*"]);
     }
   }
+  function intersects(reads: Set<string>, writes: Set<string>) {
+    if (!writes.size) return false;
+    for (const table of reads) if (table === "*" || writes.has(table)) return true;
+    return false;
+  }
+  // Join a queued read. A commit received while it was queued can change its dependencies.
+  // Wait only for this save's revision, so continuous writes cannot starve the acknowledgement.
+  function ensureFresh(sub: Subscription): Promise<void> | undefined {
+    if (!sub.active || !sub.dirty) return sub.reading;
+    sub.dirty = false;
+    const previous = sub.reading;
+    const read = () => sub.active ? refresh(sub, !!sub.validated) : undefined;
+    const reading = (previous ? previous.then(read) : refresh(sub, !!sub.validated)).finally(() => {
+      if (sub.reading === reading) delete sub.reading;
+    });
+    sub.reading = reading;
+    return reading;
+  }
   const detach = execute.onCommit(writes => {
+    if (!writes.size) return;
     for (const subscriptions of sockets.values()) {
       for (const sub of subscriptions.values()) {
-        if (sub.timer || ![...sub.reads].some(table => table === "*" || writes.has(table))) continue;
+        if (!intersects(sub.reads, writes)) continue;
+        sub.dirty = true;
+        if (sub.timer || sub.immediate) continue;
         sub.timer = setTimeout(() => {
           delete sub.timer;
-          if (sub.active) void refresh(sub, !!sub.validated);
+          void ensureFresh(sub);
         }, 16);
       }
     }
@@ -98,21 +122,37 @@ export function createSync(execute: ReturnType<typeof createExecutor>, release: 
             if (typeof message.query !== "string") throw fail("INVALID_MESSAGE", "A subscription needs a query name.");
             if (subscriptions.has(id)) throw fail("DUPLICATE_SUBSCRIPTION", "This subscription id is already in use.");
             if (subscriptions.size >= 100) throw fail("SUBSCRIPTION_LIMIT", "A socket supports at most 100 subscriptions.");
-            const sub: Subscription = { socket, user: socket.data.user, id, query: message.query, args: message.args, reads: new Set(["*"]), active: true };
+            const sub: Subscription = { socket, user: socket.data.user, id, query: message.query, args: message.args, reads: new Set(["*"]), active: true, dirty: true, immediate: 0 };
             subscriptions.set(id, sub);
-            await refresh(sub, false);
+            await ensureFresh(sub);
           } else if (message.op === "mut") {
             if (typeof message.mutation !== "string") throw fail("INVALID_MESSAGE", "A mutation needs a mutation name.");
             try {
               const options = message.idempotencyKey === undefined ? undefined : { idempotencyKey: checkIdempotencyKey(message.idempotencyKey) };
               const result = await execute("mutation", message.mutation, message.args, socket.data.request, socket.data.token ? undefined : { user: socket.data.user }, undefined, undefined, options);
+              const refreshNow: Subscription[] = [];
               for (const sub of subscriptions.values()) {
-                if (![...sub.reads].some(table => table === "*" || result.writes.has(table))) continue;
+                // Even a replay must join updates still pending from the original save.
+                if (!sub.reading && !sub.dirty && !intersects(sub.reads, result.writes)) continue;
                 clearTimeout(sub.timer);
                 delete sub.timer;
-                await refresh(sub, !!sub.validated);
+                sub.immediate++;
+                refreshNow.push(sub);
               }
-              send(socket, { op: "result", id, ok: true, value: result.value ?? null });
+              let done = 0;
+              try {
+                for (const sub of refreshNow) {
+                  done++;
+                  sub.immediate--;
+                  if (sub.active) await ensureFresh(sub);
+                }
+              } finally {
+                for (const sub of refreshNow.slice(done)) {
+                  sub.immediate--;
+                  if (!sub.immediate && sub.dirty && sub.active) void ensureFresh(sub);
+                }
+              }
+              send(socket, `{"op":"result","id":${JSON.stringify(id)},"ok":true,"value":${result.json}}`);
             } catch (error) { send(socket, { op: "result", id, ok: false, ...failure(error) }); }
           } else throw fail("INVALID_MESSAGE", "Unknown operation.");
         } catch (error) { send(socket, { op: "error", id, ...failure(error, "INVALID_MESSAGE", "Send a JSON protocol message.") }); }

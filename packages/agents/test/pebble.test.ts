@@ -244,6 +244,9 @@ test("the agent profile: listed callers only, its fields only with it, sessions 
   const workspace = await mkdtemp(join(tmpdir(), "agents-ws-"));
   try {
     const events: unknown[] = [];
+    const missing = await post({ actor: owner, prompt: "go", profile: "agent", workspace, session: "missing" });
+    expect(missing.status).toBe(404);
+    expect((await missing.json()).error.code).toBe("AGENT_SESSION_GONE");
     const first = await agents.run({ prompt: "go", user: owner, profile: "agent", workspace, web: true, onEvent: event => events.push(event) });
     expect(first).toEqual({ text: `${workspace}:true:`, model: "m", session: "s-new" });
     expect(events).toEqual([{ type: "session", id: "s-new" }]);
@@ -283,7 +286,7 @@ test("idle sessions are deleted after their forks, and kept while the vendor ref
   const db = drizzle(sqlite);
   const ctx = { read: async (fn: any) => fn({ db }), write: async (fn: any) => fn({ db }) } as any;
   const day = 26 * 60 * 60_000;
-  const now = 10 * day;
+  const now = Date.now();
   db.insert(sessions).values([
     { id: "root", provider: "codex", caller: "c", workspace: "/w", parent: null, lastUsedAt: now - 2 * day },
     { id: "child", provider: "codex", caller: "c", workspace: "/w", parent: "root", lastUsedAt: now - 2 * day },
@@ -296,4 +299,48 @@ test("idle sessions are deleted after their forks, and kept while the vendor ref
   expect(await runs.sweep(ctx, now)).toBe(2);
   expect(order).toEqual(["child", "root"]);
   expect(db.select({ id: sessions.id }).from(sessions).all().map((row: { id: string }) => row.id).sort()).toEqual(["fresh", "stuck"]);
+
+  const { CodexRoutes } = await import("../src/codex");
+  const { resume } = await import("../src/sessions");
+  const record = { provider: "codex", caller: "c", workspace: "/w", lastUsedAt: now - 2 * day };
+  db.insert(sessions).values([
+    ...Array.from({ length: 100 }, (_, i) => ({ ...record, id: "absent-" + i, provider: "antigravity" })),
+    { ...record, id: "legacy" }, { ...record, id: "main", codexModel: "" },
+    { ...record, id: "web", codexModel: "chatgpt-web/sol" }, { ...record, id: "reuse", codexModel: "chatgpt-web/sol" },
+  ]).run();
+  const { resolve } = await import("node:path");
+  expect(await resume(ctx, "reuse", "c", "codex", resolve("/w"))).toBe("chatgpt-web/sol");
+  await expect(resume(ctx, "reuse", "c", "codex", resolve("/w"), "other")).rejects.toMatchObject({ code: "INVALID_AGENT_RUN" });
+  await expect(resume(ctx, "reuse", "d", "codex", resolve("/w"))).rejects.toMatchObject({ code: "AGENT_SESSION_GONE" });
+  const routed = (web?: Adapter) => new Runs({ codex: new CodexRoutes(forgetting(false), web), claude: fake, antigravity: fake }, { codex: 1, claude: 1, antigravity: 1 });
+  expect(await routed().sweep(ctx, now)).toBe(1);
+  expect(order.at(-1)).toBe("main");
+  expect(await routed({ ...fake, forget: async id => { order.push("web:" + id); } }).sweep(ctx, now + 3_600_000)).toBe(1);
+  expect(order.at(-1)).toBe("web:web");
+  expect(sqlite.query("SELECT count(*) AS n FROM sessions WHERE id IN ('legacy','reuse','absent-0')").get()).toEqual({ n: 3 });
+  db.insert(sessions).values({ ...record, id: "refused", codexModel: "chatgpt-web/sol" }).run();
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const pending = routed({ ...fake, forget: async () => { started.resolve(); await finish.promise; throw new Error("busy"); } }).sweep(ctx, now);
+  await started.promise;
+  await expect(resume(ctx, "refused", "c", "codex", resolve("/w"))).rejects.toMatchObject({ code: "AGENT_SESSION_GONE" });
+  finish.resolve();
+  expect(await pending).toBe(0);
+  expect(await resume(ctx, "refused", "c", "codex", resolve("/w"))).toBe("chatgpt-web/sol");
+  sqlite.close();
+});
+
+test("overflow ends with a readable error and the recorded cause even if the vendor resolves", async () => {
+  const loud: Adapter = { ...fake, async run(_request, emit) {
+    emit({ type: "text", text: "x".repeat(8 * 1024 * 1024) });
+    return { text: "late", model: "m" };
+  } };
+  const runs = new Runs({ codex: loud, claude: fake, antigravity: fake }, { codex: 1, claude: 1, antigravity: 1 }, owner.email);
+  let outcome = "";
+  const ctx = { user: owner, write: async (fn: any) => fn({ db: {
+    insert: () => ({ values: (row: any) => ({ run: () => { outcome = row.outcome; } }) }),
+    delete: () => ({ where: () => ({ run: () => {} }) }),
+  } }) } as any;
+  const response = await runs.handle(new Request("http://localhost/", { method: "POST", body: JSON.stringify({ actor: owner, prompt: "go" }) }), ctx);
+  expect(await lines(response)).toMatchObject([{ type: "error", error: { code: "AGENT_OUTPUT_LIMIT" } }]);
+  expect(outcome).toBe("AGENT_OUTPUT_LIMIT");
 });

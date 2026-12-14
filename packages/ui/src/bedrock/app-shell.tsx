@@ -1,5 +1,5 @@
 import { useId, type HTMLAttributes, type ReactNode } from "react";
-import { Icon } from "@mroiban/onyx";
+import { Icon } from "@mroiban/onyx/icon";
 
 export interface AppShellProps extends Omit<HTMLAttributes<HTMLDivElement>, "dangerouslySetInnerHTML"> {
   name: string;

@@ -2,8 +2,9 @@ import { restoreObject } from "./objects";
 import { restoreDirectories, type DirectoryManifest } from "./directories";
 import type { DirectoryBackup } from "../config/hosting";
 import { Worker } from "node:worker_threads";
-import { mkdir, rm, rename } from "node:fs/promises";
-import { join } from "node:path";
+import { checkDestination, installSnapshot } from "./swap";
+import { mkdir, rm } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { BedrockError } from "../error";
 import type { BackupTarget } from "./target";
 import { snapshotInWorker } from "./snapshot-thread";
@@ -49,7 +50,7 @@ export async function manifests(target: BackupTarget, name: string, strict = fal
       if (manifest.db.slice(prefix(name).length + 3).includes("/") || hashes.some(value => !/^[a-f0-9]{64}$/.test(value))) throw new Error();
       entries.push({ key, manifest });
     } catch {
-      const error = new BedrockError("BACKUP_CORRUPT", `Cannot read manifest ${key}.`, "Repair or quarantine that manifest before pruning.");
+      const error = new BedrockError("BACKUP_CORRUPT", `Cannot read manifest ${key}.`, "Repair or quarantine it before pruning. Use --at with a known intact snapshot to restore.");
       if (strict) throw error;
       console.warn(error.message);
     }
@@ -68,7 +69,7 @@ export const DEFAULT_KEEP = 24;
 export async function prune(target: BackupTarget, name: string, keep = DEFAULT_KEEP) {
   const entries = (await manifests(target, name, true)).sort((a, b) => b.manifest.timestamp.localeCompare(a.manifest.timestamp));
   const retained = entries.slice(0, keep);
-  for (const entry of entries.slice(keep)) { await target.delete(entry.key); await target.delete(entry.manifest.db); }
+  for (const entry of entries.slice(keep)) await target.delete(entry.key);
   const blobs = new Set(retained.flatMap(entry => [...Object.values(entry.manifest.files), ...Object.values(entry.manifest.directories ?? {}).flat().map(file => file.sha256)]));
   for (const key of await target.list(`${prefix(name)}files/`)) if (!blobs.has(key.split("/").at(-1)!)) await target.delete(key);
   // Failed uploads can leave database objects without manifests.
@@ -77,9 +78,13 @@ export async function prune(target: BackupTarget, name: string, keep = DEFAULT_K
 }
 
 export async function restoreData(target: BackupTarget, name: string, dataDir: string, at?: string) {
-  const manifest = await selectManifest(target, name, at);
+  return restoreManifest(target, name, dataDir, await selectManifest(target, name, at));
+}
+
+export async function restoreManifest(target: BackupTarget, name: string, dataDir: string, manifest: Manifest) {
+  dataDir = resolve(dataDir);
+  await checkDestination(dataDir);
   const stage = `${dataDir}.restore-${crypto.randomUUID()}`;
-  const previous = `${dataDir}.before-restore-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
   try {
     await mkdir(stage, { recursive: true });
     await restoreObject(target, manifest.db, join(stage, "db.sqlite"), manifest.dbSha256, true);
@@ -91,12 +96,7 @@ export async function restoreData(target: BackupTarget, name: string, dataDir: s
       await restoreObject(target, `${prefix(name)}files/${row.sha256}`, join(stage, "files", row.bucket, row.id), row.sha256);
     }
     await restoreDirectories(target, prefix(name), stage, manifest);
-    const marker = `${dataDir}.restore-pending`;
-    await Bun.write(marker, previous);
-    await rename(dataDir, previous);
-    try { await rename(stage, dataDir); }
-    catch (error) { await rename(previous, dataDir); throw error; }
-    await rm(marker, { force: true });
+    const previous = await installSnapshot(stage, dataDir);
     return { timestamp: manifest.timestamp, previous };
   } finally { await rm(stage, { recursive: true, force: true }); }
 }

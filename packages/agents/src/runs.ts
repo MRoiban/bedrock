@@ -1,7 +1,9 @@
-import { and, BedrockError, eq, inArray, isNotNull, lt, notInArray, type DetachedContext } from "bedrock";
+import { BedrockError, lt, type DetachedContext } from "bedrock";
 import * as v from "valibot";
 import { Gate } from "./gate";
-import { runs, sessions } from "./schema";
+import { runs } from "./schema";
+import { remember, resume, sweepSessions } from "./sessions";
+import { CodexRoutes, WEB_PREFIX, workspace as checkWorkspace } from "./codex";
 import { fail, IMAGE_MIMES, PROVIDERS, type Adapter, type ModelInfo, type Provider, type ProviderStatus, type RunAnswers, type RunEvent, type RunQuestion, type RunRequest } from "./types";
 
 const MINUTE = 60_000;
@@ -14,8 +16,6 @@ const IMAGES_CHARS = Math.ceil(50_000_000 / 3) * 4;
 const MAX_IMAGES = 16;
 /** How long an agent waits for the person to answer its question before it goes on alone. */
 const QUESTION_MS = 10 * MINUTE;
-/** Sessions idle this long are deleted (the caller's own clock is 24 h; this leaves a margin). */
-const SESSION_KEEP_MS = 26 * 60 * MINUTE;
 const MAX_MCP_SERVERS = 4;
 const MCP_NAME = /^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
@@ -77,8 +77,8 @@ export class Runs {
   private gates: Record<Provider, Gate>;
   private live = new Set<AbortController>();
   private stopping = false;
-  private listed: Partial<Record<Provider, { until: number; value: Promise<ModelInfo[]> }>> = {};
-  private statusCache?: { at: number; value: Promise<Record<Provider, ProviderStatus>> };
+  private listed: Partial<Record<Provider | "codexWeb", { until: number; value: Promise<ModelInfo[]> }>> = {};
+  private statusCache: Partial<Record<Provider, { at: number; value: Promise<ProviderStatus> }>> = {};
 
   /** Questions agents are waiting on, by id, with the caller allowed to answer them. */
   private questions = new Map<string, { caller: string; resolve(answers: RunAnswers | null): void }>();
@@ -95,6 +95,7 @@ export class Runs {
   /** Answers a run request with a stream of JSON lines: text and tool events, then exactly one `done` or `error`. */
   async handle(request: Request, ctx: DetachedContext): Promise<Response> {
     try {
+      this.checkOwner(ctx);
       const parsed = v.safeParse(Body, await request.json().catch(() => null));
       if (!parsed.success) throw fail("INVALID_AGENT_RUN", `The run request is not valid: ${parsed.issues[0].message}`, "Send { prompt, provider?, profile?, model?, effort?, schema?, timeoutMs?, actor, images?, reasoning? }.");
       const { actor, images, mcpServers, workspace, web, session, ...rest } = parsed.output;
@@ -106,20 +107,25 @@ export class Runs {
       if (rest.profile !== "agent" && (workspace || session || web !== undefined)) {
         throw fail("INVALID_AGENT_RUN", "`workspace`, `session` and `web` belong to the agent profile.", 'Send profile "agent", or leave them out.');
       }
+      if (request.signal.aborted) throw fail("AGENT_CANCELLED", "The caller disconnected.", "Start a new run if needed.");
+      const folder = rest.profile === "agent" ? await checkWorkspace(workspace) : undefined;
+      if (session && folder && request.signal.aborted) throw fail("AGENT_CANCELLED", "The caller disconnected.", "Start a new run if needed.");
+      if (session && folder) rest.model = await resume(ctx, session, caller, rest.provider, folder, rest.model) ?? undefined;
       const { effort: asked, ...plain } = rest;
-      const effort = asked === undefined ? undefined : await this.effortFor(rest.provider, rest.model, asked);
+      const effort = asked === undefined ? undefined : await this.effortFor(rest.provider, rest.model, asked, request.signal);
       const run = {
         ...plain,
         ...(effort ? { effort } : {}),
         ...(images?.length ? { images } : {}),
         ...(mcpServers && Object.keys(mcpServers).length ? { mcpServers } : {}),
-        ...(workspace ? { workspace } : {}), ...(web !== undefined ? { web } : {}), ...(session ? { session } : {}),
+        ...(folder ? { workspace: folder } : {}), ...(web !== undefined ? { web } : {}), ...(session ? { session } : {}),
       };
       this.checkOwner(ctx, actor);
       return this.stream(run as RunRequest, caller, ctx, request.signal);
     } catch (error) {
       const known = error instanceof BedrockError ? error : fail("AGENT_FAILED", (error as Error).message, "Check `bedrock logs agents`.");
       const status = known.code === "AGENT_ACTOR_NOT_OWNER" || known.code === "AGENT_PROFILE_FORBIDDEN" ? 403 : known.code === "INVALID_AGENT_RUN" || known.code === "AGENT_EFFORT_UNSUPPORTED" ? 400
+        : known.code === "AGENT_SESSION_GONE" ? 404 : known.code === "AGENT_CANCELLED" ? 499
         : known.code === "AGENTS_NOT_CONFIGURED" || known.code === "AGENT_INTERRUPTED" ? 503 : 500;
       return Response.json({ ok: false, error: known.toJSON() }, { status });
     }
@@ -127,31 +133,50 @@ export class Runs {
 
   async status(ctx: DetachedContext) {
     this.checkOwner(ctx);
-    if (!this.statusCache || Date.now() - this.statusCache.at > MINUTE) {
-      const value = Promise.all(PROVIDERS.map(async name => [name, await this.adapters[name].status()] as const))
-        .then(entries => Object.fromEntries(entries) as Record<Provider, ProviderStatus>);
-      this.statusCache = { at: Date.now(), value };
-    }
-    const statuses = await this.statusCache.value;
-    return Object.fromEntries(PROVIDERS.map(name => [name, { ...statuses[name], load: this.gates[name].load }]));
+    const entries = await Promise.all(PROVIDERS.map(async name => {
+      let cached = this.statusCache[name];
+      if (!cached || Date.now() - cached.at > MINUTE) {
+        cached = this.statusCache[name] = { at: Date.now(), value: this.adapters[name].status() };
+      }
+      const status = await cached.value.catch(error => {
+        if (this.statusCache[name] === cached) delete this.statusCache[name];
+        throw error;
+      });
+      if (status.reason === "Codex is restarting." && this.statusCache[name] === cached) delete this.statusCache[name];
+      return [name, { ...status, load: this.gates[name].load }] as const;
+    }));
+    return Object.fromEntries(entries);
   }
 
   /** The models each vendor offers, kept for ten minutes. A vendor that cannot list them offers none. */
   async models(ctx: DetachedContext) {
     this.checkOwner(ctx);
+    const web = this.adapters.codex instanceof CodexRoutes ? this.list("codexWeb") : undefined;
     const lists = await Promise.all(PROVIDERS.map(async name => [name, await this.list(name)] as const));
-    return Object.fromEntries(lists) as Record<Provider, ModelInfo[]>;
+    const result = Object.fromEntries(lists) as Record<Provider, ModelInfo[]>;
+    if (web) result.codex = [...result.codex, ...await web];
+    return result;
   }
 
   /**
    * One vendor's models. Callers at the same moment share one request to the vendor. A vendor whose listing fails
    * is asked again after a minute, not on every call: listing can mean starting its CLI.
    */
-  private list(name: Provider): Promise<ModelInfo[]> {
+  private list(name: Provider | "codexWeb"): Promise<ModelInfo[]> {
     const kept = this.listed[name];
     if (kept && Date.now() < kept.until) return kept.value;
     const entry = { until: Date.now() + MODELS_KEEP_MS, value: Promise.resolve([] as ModelInfo[]) };
-    entry.value = this.adapters[name].models().catch(error => {
+    const codex = this.adapters.codex;
+    const listed = name === "codexWeb" ? (codex instanceof CodexRoutes ? codex.webModels() : Promise.resolve([]))
+      : name === "codex" && codex instanceof CodexRoutes ? codex.mainModels() : this.adapters[name].models();
+    entry.value = listed.then(models => {
+      if (!models.length) entry.until = Date.now() + MODELS_RETRY_MS;
+      return models;
+    }).catch(error => {
+      if (error instanceof BedrockError && error.code === "AGENT_INTERRUPTED") {
+        if (this.listed[name] === entry) delete this.listed[name];
+        return [];
+      }
       console.error(`[agents] could not list ${name} models`, (error as Error).message);
       entry.until = Date.now() + MODELS_RETRY_MS;
       return [];
@@ -169,10 +194,17 @@ export class Runs {
    * - the vendor cannot list its models, or takes too long: the level is passed on and the vendor decides.
    * A run that names no model is judged by the vendor's default model.
    */
-  private async effortFor(provider: Provider, named: string | undefined, effort: string): Promise<string | undefined> {
-    let waiting: Timer | undefined;
-    const models = await Promise.race([this.list(provider), new Promise<ModelInfo[]>(resolve => { waiting = setTimeout(() => resolve([]), this.effortWaitMs); })]);
-    clearTimeout(waiting);
+  private async effortFor(provider: Provider, named: string | undefined, effort: string, signal: AbortSignal): Promise<string | undefined> {
+    const source = provider === "codex" && this.adapters.codex instanceof CodexRoutes && named?.startsWith(WEB_PREFIX) ? "codexWeb" : provider;
+    const cancelled = () => fail("AGENT_CANCELLED", "The caller disconnected.", "Start a new run if needed.");
+    if (signal.aborted) throw cancelled();
+    const timeout = Promise.withResolvers<ModelInfo[]>();
+    const abandon = () => timeout.reject(cancelled());
+    signal.addEventListener("abort", abandon, { once: true });
+    const waiting = setTimeout(() => timeout.resolve([]), this.effortWaitMs);
+    let models: ModelInfo[];
+    try { models = await Promise.race([this.list(source), timeout.promise]); }
+    finally { clearTimeout(waiting); signal.removeEventListener("abort", abandon); }
     if (models.length === 0) return effort;
     const model = models.find(entry => named ? entry.id === named : entry.default);
     const accepted = model ? model.efforts : [...new Set(models.flatMap(entry => entry.efforts))];
@@ -202,6 +234,7 @@ export class Runs {
 
   /** Sends the agent's questions to the caller and waits for `answer`, the run's end, or QUESTION_MS. */
   private ask(questions: RunQuestion[], caller: string, send: (event: RunEvent) => void, signal: AbortSignal): Promise<RunAnswers | null> {
+    if (signal.aborted) return Promise.resolve(null);
     const id = crypto.randomUUID();
     return new Promise(resolve => {
       const finish = (answers: RunAnswers | null) => { clearTimeout(timer); signal.removeEventListener("abort", gone); this.questions.delete(id); resolve(answers); };
@@ -225,65 +258,38 @@ export class Runs {
     return Response.json({ ok: true, value: null });
   }
 
-  /** Records an agent session and that the one it came from was just used. */
-  private async remember(ctx: DetachedContext, id: string, run: RunRequest, caller: string) {
-    const now = Date.now();
-    await ctx.write(({ db }) => {
-      db.insert(sessions).values({ id, provider: run.provider, caller, workspace: run.workspace ?? "", parent: run.session ?? null, lastUsedAt: now })
-        .onConflictDoUpdate({ target: sessions.id, set: { lastUsedAt: now } }).run();
-      if (run.session) db.update(sessions).set({ lastUsedAt: now }).where(eq(sessions.id, run.session)).run();
-    }).catch(error => console.error("[agents] could not record a session", (error as Error).message));
-  }
-
-  /**
-   * Deletes sessions idle longer than SESSION_KEEP_MS, newest forks first: Codex keeps a session while a fork of it
-   * exists. A session the vendor will not delete yet is tried again next time.
-   */
-  async sweep(ctx: Pick<DetachedContext, "read" | "write">, now = Date.now()) {
-    let deleted = 0;
-    for (let pass = 0; pass < 20; pass++) {
-      const idle = await ctx.read(({ db }) => {
-        const parents = db.select({ parent: sessions.parent }).from(sessions).where(isNotNull(sessions.parent)).all().map(row => row.parent!);
-        return db.select().from(sessions).where(and(lt(sessions.lastUsedAt, now - SESSION_KEEP_MS), parents.length ? notInArray(sessions.id, parents) : undefined)).limit(100).all();
-      });
-      if (!idle.length) break;
-      const gone: string[] = [];
-      for (const session of idle) {
-        try {
-          await this.adapters[session.provider as Provider]?.forget?.(session.id, session.workspace);
-          gone.push(session.id);
-        } catch (error) { console.error(`[agents] could not delete session ${session.id}`, (error as Error).message); }
-      }
-      if (!gone.length) break;
-      await ctx.write(({ db }) => db.delete(sessions).where(inArray(sessions.id, gone)).run());
-      deleted += gone.length;
-    }
-    return deleted;
+  sweep(ctx: Pick<DetachedContext, "read" | "write">, now = Date.now()) {
+    return sweepSessions(ctx, this.adapters, () => this.stopping, now);
   }
 
   private stream(run: RunRequest, caller: string, ctx: DetachedContext, gone: AbortSignal): Response {
     const stop = new AbortController();
     let keepAlive: Timer | undefined;
+    let finished = false;
     const encoder = new TextEncoder();
     const body = new ReadableStream<Uint8Array>({
       start: controller => {
-        const write = (text: string) => {
-          if (controller.desiredSize === null) return;
+        const overflow = fail("AGENT_OUTPUT_LIMIT", "The response buffer is full.", "Read events promptly or request a shorter response.");
+        const last = encoder.encode(JSON.stringify({ type: "error", error: overflow.toJSON() }) + "\n");
+        const write = (text: string, terminal = false) => {
+          if (finished || gone.aborted || controller.desiredSize === null) return;
           const bytes = encoder.encode(text);
-          if (bytes.length > controller.desiredSize) {
-            controller.error(fail("AGENT_OUTPUT_LIMIT", "The response buffer is full.", "Read events promptly or request a shorter response."));
-            stop.abort();
+          if (bytes.length + (terminal ? 0 : last.length) > controller.desiredSize) {
+            finished = true;
+            controller.enqueue(last);
+            stop.abort(overflow);
             return;
           }
+          finished = terminal;
           controller.enqueue(bytes);
         };
-        const send = (event: RunEvent) => write(JSON.stringify(event) + "\n");
+        const send = (event: RunEvent) => write(JSON.stringify(event) + "\n", event.type === "done" || event.type === "error");
         // A run can be silent for minutes (waiting for a slot, for the person's answer, for a long command); a blank
         // line now and then keeps the connection from timing out on the way (Bun's fetch gives up after 5 idle minutes).
         keepAlive = setInterval(() => write("\n"), this.keepAliveMs);
         void this.execute(run, caller, ctx, send, stop, gone).finally(() => { clearInterval(keepAlive); try { controller.close(); } catch { /* already closed */ } });
       },
-      cancel: () => { clearInterval(keepAlive); stop.abort(); },
+      cancel: () => { finished = true; clearInterval(keepAlive); stop.abort(); },
     }, new ByteLengthQueuingStrategy({ highWaterMark: 8 * 1024 * 1024 }));
     return new Response(body, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-store" } });
   }
@@ -297,6 +303,7 @@ export class Runs {
     const leave = () => stop.abort();
     if (gone.aborted) leave(); else gone.addEventListener("abort", leave, { once: true });
     this.live.add(stop);
+    let recording: Promise<void> | undefined;
     let release: (() => void) | undefined;
     let timer: Timer | undefined;
     try {
@@ -305,12 +312,13 @@ export class Runs {
       began = Date.now();
       timer = setTimeout(() => { timedOut = true; stop.abort(); }, run.timeoutMs);
       const sent = (event: RunEvent) => {
-        if (event.type === "session") void this.remember(ctx, event.id, run, caller);
+        if (event.type === "session") recording = remember(ctx, event.id, run, caller);
         send(event);
       };
       const result = await this.adapters[run.provider].run(run, sent, stop.signal, { ask: questions => this.ask(questions, caller, sent, stop.signal) });
       model = result.model;
-      if (result.session) await this.remember(ctx, result.session, run, caller);
+      if (result.session && !recording) recording = remember(ctx, result.session, run, caller);
+      await recording;
       send({ type: "done", ...result });
     } catch (error) {
       const known = this.stopping ? fail("AGENT_INTERRUPTED", "The agents provider restarted during the run.", "Retry the run; nothing was saved.")
@@ -321,6 +329,9 @@ export class Runs {
       send({ type: "error", error: { code, message, hint } });
     } finally {
       clearTimeout(timer);
+      if (stop.signal.reason instanceof BedrockError) outcome = stop.signal.reason.code;
+      stop.abort();
+      await recording;
       this.live.delete(stop);
       gone.removeEventListener("abort", leave);
       release?.();

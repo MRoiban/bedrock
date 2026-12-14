@@ -1,3 +1,4 @@
+import { timeBounds } from "./coverage";
 import { findRollup, updateRollup } from "./rollup";
 import { setupCustom, declareCustom, writeCustom, queryCustom, customDefinitions } from "./custom-store";
 import { Database } from "bun:sqlite";
@@ -284,7 +285,7 @@ export class TelemetryStore {
     const table = rollup ? "records INDEXED BY rollup" : "records";
     if (rollup) { filter += " AND step>0 AND step=?"; params.push(query.step); }
     else filter += " AND step=0";
-    const coverage = this.db.query(`SELECT min(time) AS from_ms,max(time) AS to_ms FROM ${table} WHERE ${filter}`).get(...params);
+    const coverage = timeBounds(this.db, table, filter, params);
     if (query.kind === "logs" && query.watermark) {
       filter += " AND (json_extract(value,'$[2]') IS NOT ? OR json_extract(value,'$[3]')<=?)";
       params.push(query.watermark.boot, query.watermark.sequence);
@@ -303,10 +304,14 @@ export class TelemetryStore {
       coverage_note: "Record bounds and writer intervals; sparse data, restart and drop gaps are not zero traffic. Writer intervals may be truncated to the latest 128.",
       histogram: query.kind === "metrics" ? { version: 1, unit: "s", upper_bounds: [...bounds, null], buckets: "noncumulative" } : undefined };
   }
-  purge(pebble: string, before: number) {
+  purge(pebble: string, before: number, first = true) {
     const checkpoint = this.db.query<{ busy: number }, []>("PRAGMA wal_checkpoint(TRUNCATE)").get();
     if (checkpoint?.busy) throw new BedrockError("TELEMETRY_UNAVAILABLE", "Telemetry WAL is pinned.", "Close external readers and retry.");
-    this.db.query("DELETE FROM custom_definitions WHERE pebble=?").run(pebble);
+    if (first) {
+      this.db.query("DELETE FROM custom_definitions WHERE pebble=?").run(pebble);
+      this.db.query("DELETE FROM losses WHERE pebble=?").run(pebble);
+      this.db.query("DELETE FROM drop_snapshots WHERE pebble=?").run(pebble);
+    }
     return this.db.query("DELETE FROM records WHERE id IN (SELECT id FROM records WHERE pebble=? AND id<=? LIMIT 128)").run(pebble, before).changes;
   }
   close() { this.db.close(); }

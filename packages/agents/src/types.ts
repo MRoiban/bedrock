@@ -94,7 +94,7 @@ export interface Adapter {
   /** Resolves with the final answer; `emit` receives text and tool events on the way. Must stop work when `signal` aborts. */
   run(request: RunRequest, emit: (event: RunEvent) => void, signal: AbortSignal, hooks?: RunHooks): Promise<RunResult>;
   /** Deletes a session an agent run left behind (agent profile). */
-  forget?(session: string, workspace: string): Promise<void>;
+  forget?(session: string, workspace: string, codexModel: string | null): Promise<void>;
   stop(): Promise<void>;
 }
 

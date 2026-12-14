@@ -2,6 +2,8 @@ import type { DirectoryBackup } from "../config/hosting";
 import { BedrockError, asBedrockError, errorStatus } from "../error";
 import type { Manifest } from "./snapshot";
 
+export type WorkerTarget = { type: "fs"; directory: string } | ({ type: "r2" } & import("./r2-list").R2Credentials);
+
 export interface SnapshotInput {
   name: string;
   databasePath: string;

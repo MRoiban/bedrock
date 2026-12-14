@@ -67,6 +67,19 @@ export class ErrorTracking {
   suggestionIds(pebble: string): Promise<string[]> { return this.rpc("errors.suggestionIds", { pebble }); }
   change(pebble: string, issue: string, action: string, target?: string) { return this.rpc("errors.change", { pebble, issue, action, target }); }
   transitions(pebble: string, after: number) { return this.rpc("errors.transitions", { pebble, after }); }
-  forget(pebble: string) { this.bytes -= this.queue.filter(r => r.pebble === pebble).reduce((n, r) => n + Buffer.byteLength(JSON.stringify(r.event)), 0); this.queue = this.queue.filter(r => r.pebble !== pebble); this.rates.delete(pebble); void this.rpc("errors.forget", { pebble }).catch(() => {}); }
+  forget(pebble: string) {
+    this.bytes -= this.queue.filter(r => r.pebble === pebble).reduce((n, r) => n + Buffer.byteLength(JSON.stringify(r.event)), 0);
+    this.queue = this.queue.filter(r => r.pebble !== pebble);
+    this.rates.delete(pebble);
+    void this.purge(pebble);
+  }
+  private async purge(pebble: string) {
+    // A new report under the same name belongs to a different deployment.
+    for (let attempt = 0; attempt < 9 && !this.stopped && !this.rates.has(pebble); attempt++) {
+      try { await this.rpc("errors.forget", { pebble }); return; }
+      catch { await new Promise(resolve => setTimeout(resolve, Math.min(30_000, 500 * 2 ** attempt)).unref()); }
+    }
+    if (!this.stopped) console.warn("Error history cleanup incomplete for", pebble);
+  }
   async close() { clearInterval(this.timer); this.stopped = true; while (this.queue.length || this.busy) await this.flush(); }
 }

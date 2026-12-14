@@ -157,9 +157,8 @@ heuristic to declare background work: model it as a job or service.
 validation may be async and transform input. Function names start with a letter,
 then letters/digits/underscores; prototype names are rejected. Results must be
 JSON-serializable. Dates cross the wire as strings and `undefined` becomes `null`.
-Bedrock prepares the HTTP result before commit. A serialization error rolls back
-the write. Keep `toJSON` free of side effects, including when a mutation also
-records its result for idempotent replay.
+Bedrock encodes a public result once before commit and reuses it for delivery and
+idempotent replay. A serialization error rolls back the write.
 
 Handlers receive `FunctionContext`:
 
@@ -804,7 +803,9 @@ then `{ type: "tool_done", id, ok, durationMs?, input?, summary?, sources? }` fo
 `sources` hold and what is never forwarded). The result is `{ text, value?, model, session? }`.
 `profile: "agent"` (callers the owner lists in the provider's `AGENTS_AGENT_CALLERS` only) gives the vendor's whole
 harness, unsandboxed, in `workspace` (an existing directory your pebble owns), with `web` for search and `session`
-to continue an earlier run (forked; sessions idle 26 h are deleted, `AGENT_SESSION_GONE`). It adds `session`,
+to fork an earlier run under the same caller, provider and workspace. Omit the model to reuse a recorded
+Codex selection. Sessions expire after 26 h idle. On `AGENT_SESSION_GONE`, start a fresh run.
+Failed cleanup attempts release the session for reuse. The profile adds `session`,
 `plan` and `question` events; answer a question with `agents.answer(questionId, { [id]: [labels or text] })`.
 `agents.status()` tells you which providers can run and why not; `agents.models()` lists each provider's models
 (`{ id, name, description?, efforts, defaultEffort?, images, default? }`) for a picker. Codex also lists ChatGPT
@@ -876,7 +877,9 @@ Authorization headers. Browser clients use session cookies and ordinary
 `new WebSocket(new URL("/api/host", origin.replace(/^http/, "ws")))`.
 
 Callbacks receive detached contexts; no executor slot lasts for a connection.
-Use `ctx.read`/`ctx.write` for short database work; writes notify sync. Native Bun
+Use `ctx.read`/`ctx.write` for short database work. Writes notify sync. These local callbacks can
+return native values such as `bigint`. Public queries and mutations must still return JSON-compatible
+values, encoded before commit and reused for delivery and idempotent replay. Native Bun
 `send`, `getBufferedAmount`, and `drain` expose backpressure. `ws.data.value` is
 application-owned per-connection state (type parameter of `socket<T>`).
 `socket({ maxMessageSize?, backpressureLimit?, ...handlers })` accepts positive
@@ -1380,6 +1383,20 @@ compatible code before restoring an older schema. Releases, config and credentia
 are not included in snapshots. Daemon DB recovery requires an offline procedure;
 there is no live daemon identity restore command.
 
+If the data directory is missing, restore installs the verified snapshot directly
+and returns `previous: null`. A pre-existing recovery marker stops restore before
+the pebble is stopped. Inspect the preserved directory and resolve the interruption
+before retrying. `RESTORE_START_FAILED` means the data has already been replaced.
+The error includes the snapshot timestamp and previous path. A previously running
+or idle pebble retries startup under supervision. An interrupted swap with a missing
+database marks the pebble crashed and suspends retries until manual recovery.
+
+Publication advances backup freshness even when retention fails. Backup state records
+`phase: "prune"` and Doctor reports that publication succeeded but pruning failed. Repair the target before the next
+scheduled interval. An explicit backup still runs immediately. Unchanged large
+directory files are verified without a staging copy. Changed files may require a
+second read, and the uploaded bytes determine the published checksum.
+
 Status reports boot-time `{ version, commit, branch, dirty, platform, arch, bun }`,
 `instanceId` (new per daemon boot), and `features`: sockets, services,
 directory-backups, chunked-uploads, chunked-uploads-cancel. Human status prints this beside the daemon URL;
@@ -1678,7 +1695,9 @@ watermark, avoiding initialization gaps/duplicates. Live initialization bufferin
 is bounded to 1 MiB; overflow closes the follower. Follow remains best effort
 and may show a line whose later storage batch fails. Cloudflared keeps its existing rotated file. Disk/storage failure drops
 telemetry with one notice per outage and retries once a minute; a failed Worker
-restarts automatically. Delete purges the pebble's telemetry asynchronously.
+restarts automatically. A burst of reads can time out independently while
+ingestion continues. Delete purges the pebble's telemetry asynchronously, with
+bounded retries for transient cleanup errors.
 
 JSON metrics/log search use the Bedrock envelope with `rows`, opaque `cursor`,
 requested `range`, retained `coverage`, writer intervals and drops. Use

@@ -116,7 +116,7 @@ test("VACUUM INTO backup and restore coexist with checkpoints and a retained old
     const recovered = openDatabase(data);
     try { expect(recovered.sqlite.query("SELECT length(body) AS n FROM sample").get()).toEqual({ n: 5_000_000 }); }
     finally { await recovered.closeAsync(); }
-    expect(await Bun.file(join(restored.previous, "db.sqlite-wal")).exists()).toBe(true);
+    expect(await Bun.file(join(restored.previous!, "db.sqlite-wal")).exists()).toBe(true);
   } finally { temp.cleanup(); }
 });
 

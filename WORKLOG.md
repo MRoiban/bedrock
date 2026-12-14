@@ -1,5 +1,11 @@
 # Work log
 
+## Recovery and session retention (2026-12-14)
+
+The agents pebble has its own release. Updating the host alone leaves the old sweeper running. Its additive migration leaves legacy Codex routes unknown. Keep these records until ownership can be established. A deletion refusal must keep the database row. The hourly job reserves a leaf before calling a vendor so concurrent forks cannot race it.
+
+Keep telemetry's existing `rollup WHERE step>0` index. Changing the predicate invalidates pinned queries on rollback, and rebuilding near the physical cap can exhaust the database. A single retention replay was sensitive to a two-page change in available space. The guarded min/max reads matched the baseline in 96 local checks across sparse, empty, time-bounded and paged queries. The 16-status overlap probe preserved 256 logs, custom declarations and deletion. The 33,000-active-fork fixture took about 0.17 ms for an empty sweep here. These are isolated measurements.
+
 ## Release integration (2026-12-13 UTC)
 
 Combined the resource and stability work through `9cfe742` with the agent sessions, model lists and stream keepalives from `19f2a4f`. The provider requires a pinned owner on all four routes. Only explicit owner jobs may omit a user. Keep the separately deployed Typewriter release in mind when changing the wire format. The local-only notes below describe their original dates.

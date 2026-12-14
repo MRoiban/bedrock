@@ -1,7 +1,10 @@
 import type { ReactNode } from "react";
 import type { Client } from "bedrock/client";
 import { useUser } from "bedrock/react";
-import { Button, Panel, PanelBody, Heading, Text, Icon } from "@mroiban/onyx";
+import { Button } from "@mroiban/onyx/button";
+import { Panel, PanelBody } from "@mroiban/onyx/panel";
+import { Heading, Text } from "@mroiban/onyx/text";
+import { Icon } from "@mroiban/onyx/icon";
 
 export interface SignInGateProps { client: Pick<Client, "loginUrl">; children?: ReactNode; name?: string }
 export function SignInGate({ client, children, name = "your pebble" }: SignInGateProps) {
