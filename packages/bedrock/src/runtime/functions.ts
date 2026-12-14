@@ -13,7 +13,6 @@ import { chooseIdempotencyKey, createIdempotency, idempotencyScope } from "./ide
 
 export interface ExecuteOptions {
   idempotencyKey?: string;
-  http?: boolean;
   /** Names internal slots (route key, job name) in slow-slot warnings. */
   label?: string;
 }
@@ -89,7 +88,7 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
         if (opened && "replay" in opened) {
           sqlite.exec("COMMIT");
           committed = true;
-          return { value: opened.replay.value, reads: new Set<string>(), writes: new Set<string>(), args };
+          return { ...opened.replay, reads: new Set<string>(), writes: new Set<string>(), args };
         }
         let flushed = () => {};
         const result = await tracker.capture(() => {
@@ -98,18 +97,17 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
         });
         if (effects.failure) throw effects.failure.error;
         for (const table of invalidated) result.writes.add(table);
-        // Serialize before COMMIT so a bad result still rolls back. HTTP can send that exact response.
-        const envelope = { ok: true, value: result.value ?? null };
-        const response = options?.http ? Response.json(envelope) : undefined;
-        if (!response) JSON.stringify(envelope);
-        opened?.record(result.value);
+        // A public result must encode before commit. Reuse those bytes for replay and delivery.
+        // Detached callbacks can return local values such as bigint and file handles.
+        const json = handler ? undefined : JSON.stringify(result.value ?? null) ?? "null";
+        if (json !== undefined) opened?.record(json);
         const commitStarted = performance.now();
         sqlite.exec("COMMIT");
         recordCommit(performance.now() - commitStarted);
         committed = true;
         flushed();
         for (const cleanup of effects.commit) await cleanup().catch(error => console.error("Storage cleanup failed", error));
-        return response ? { ...result, args, response } : { ...result, args };
+        return { ...result, args, json };
       } catch (error) {
         reportServerError(error, handler ? name : kind);
         if (sqlite.inTransaction) sqlite.exec("ROLLBACK");

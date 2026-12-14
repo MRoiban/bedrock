@@ -167,3 +167,45 @@ test("fleet status flushes once with a live socket, preserves each scope and deg
     expect(unavailable.get("bench-0")?.telemetry).toMatchObject({ unavailable: true, last_5m: null, drops: { storage: expect.any(Number) } });
   } finally { await store.close(); temp.cleanup(); }
 });
+
+test("a full status queue leaves room for ingestion, declarations and deletion", async () => {
+  const temp = tempDirectory();
+  const store = new Telemetry(temp.dir, () => []);
+  try {
+    store.log("old", "gone", "stdout", "run");
+    await store.query({ ...query("logs"), pebble: "old" });
+    const status = store.statusReader();
+    const reads = Array.from({ length: 16 }, () => status("test", false));
+    await Bun.sleep(0);
+    const declarations = Array.from({ length: 16 }, () => store.declareCustom("test", {}));
+    store.forget("old");
+    store.drop("test", "queue", 2);
+    for (let i = 0; i < 256; i++) store.lifecycle("test", "spawn");
+    store.drop("test", "queue");
+    await Promise.all([...reads, ...declarations]);
+    store.lifecycle("test", "exit");
+    expect((await store.query(query("lifecycle"))).rows).toHaveLength(257);
+    expect((await store.query({ ...query("logs"), pebble: "old" })).rows).toHaveLength(0);
+    expect(store.drops("test")).toEqual({ queue: 3 });
+    await store.close();
+    const reopened = new Telemetry(temp.dir, () => []);
+    try { expect((await reopened.query(query("lifecycle"))).historical_drops.queue).toBe(3); }
+    finally { await reopened.close(); }
+  } finally { await store.close(); temp.cleanup(); }
+});
+
+test("deletion during Worker restart runs before new logs under the same name", async () => {
+  const temp = tempDirectory(), store = new Telemetry(temp.dir, () => []);
+  try {
+    store.log("test", "old", "stdout", "run");
+    expect((await store.query(query("logs"))).rows).toHaveLength(1);
+    await store.faultForTests("crash");
+    await Bun.sleep(100);
+    store.forget("test");
+    store.protect("test", ["sensitive"]);
+    await Bun.sleep(1250);
+    store.log("test", "new sensitive", "stdout", "run2");
+    const page = await store.query(query("logs"));
+    expect(page.rows.map((row: any) => row.text)).toEqual(["new [REDACTED]"]);
+  } finally { await store.close(); temp.cleanup(); }
+});

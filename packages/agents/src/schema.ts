@@ -24,6 +24,10 @@ export const sessions = sqliteTable("sessions", {
   caller: text("caller").notNull(),
   workspace: text("workspace").notNull(),
   parent: text("parent"),
+  // null predates routing records, "" means the ordinary Codex default.
+  codexModel: text("codex_model"),
+  cleanupAt: integer("cleanup_at"),
+  retryAt: integer("retry_at"),
   lastUsedAt: integer("last_used_at").notNull(),
 }, table => [index("sessions_last_used_at").on(table.lastUsedAt), index("sessions_parent").on(table.parent)]);
 

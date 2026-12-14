@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { lstatSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { agentEnv } from "./proc";
 import { RpcChild } from "./rpc";
 import { stat } from "node:fs/promises";
@@ -102,8 +102,13 @@ export class CodexRoutes implements Adapter {
   constructor(private main: Adapter, private web?: Adapter) {}
   status() { return this.main.status(); }
   async models() {
-    const [main, web] = await Promise.all([this.main.models(), this.web?.models().catch(() => []) ?? []]);
-    return [...main, ...web.filter(model => model.id.startsWith(WEB_PREFIX)).map(model => ({ ...model, default: false }))];
+    const [main, web] = await Promise.all([this.mainModels(), this.webModels().catch(() => [])]);
+    return [...main, ...web];
+  }
+  mainModels() { return this.main.models(); }
+  async webModels() {
+    const models = await this.web?.models() ?? [];
+    return models.filter(model => model.id.startsWith(WEB_PREFIX)).map(model => ({ ...model, default: false }));
   }
   run(request: RunRequest, emit: (event: RunEvent) => void, signal: AbortSignal) {
     if (!request.model?.startsWith(WEB_PREFIX)) return this.main.run(request, emit, signal);
@@ -111,6 +116,11 @@ export class CodexRoutes implements Adapter {
     // ChatGPT Web models execute on the ChatGPT website and cannot call local HTTP MCP servers.
     const { mcpServers: _ignored, ...rest } = request;
     return this.web.run(rest, emit, signal);
+  }
+  async forget(id: string, folder: string, model: string | null) {
+    const owner = model == null ? undefined : model.startsWith(WEB_PREFIX) ? this.web : this.main;
+    if (!owner?.forget) throw fail("AGENT_UNAVAILABLE", "Cannot confirm this session's Codex home.", "Keep the record until its original home is available.");
+    await owner.forget(id, folder, model);
   }
   async stop() { await Promise.all([this.main.stop(), this.web?.stop()]); }
 }
@@ -125,6 +135,7 @@ export class CodexAdapter implements Adapter {
   private child: RpcChild | undefined;
   private stopped = false;
   private idle?: Timer;
+  private keepUntil = 0;
 
   /**
    * `keepThreads` stores each thread in the Codex home instead of keeping it in memory. The ChatGPT Web bridge
@@ -201,7 +212,7 @@ export class CodexAdapter implements Adapter {
     try {
       const { rpc, mcpServers } = await untilReady(this.start(), signal);
       return await this.runThread(rpc, mcpServers, request, emit, signal);
-    } finally { this.release(); }
+    } finally { this.keepUntil = Date.now() + IDLE_STOP_MS; this.release(); }
   }
 
   private async runThread(rpc: RpcChild, mcpServers: string[], request: RunRequest, emit: (event: RunEvent) => void, signal: AbortSignal): Promise<RunResult> {
@@ -225,9 +236,21 @@ export class CodexAdapter implements Adapter {
           cwd, ephemeral: agent ? false : !this.options.keepThreads, approvalPolicy: "never", sandbox: agent ? "danger-full-access" : "read-only", config,
           ...(request.model ? { model: request.model } : {}),
         });
-      const started = await untilReady(starting, signal);
+      const started = await untilReady(starting, signal).catch(error => {
+        if (signal.aborted && (agent || this.options.keepThreads)) {
+          // A persistent thread may appear after the caller has gone, before we could publish its id.
+          this.active++;
+          void starting.then(({ thread }) => rpc.call("thread/delete", { threadId: thread.id }, 10_000))
+            .catch(error => console.warn("[agents] late Codex thread cleanup failed", (error as Error).message))
+            .finally(() => this.release());
+        }
+        throw error;
+      });
       threadId = started.thread.id;
-      if (signal.aborted) throw cancelled();
+      if (signal.aborted) {
+        if (agent) await rpc.call("thread/delete", { threadId }, 10_000).catch(() => {});
+        throw cancelled();
+      }
       if (agent) emit({ type: "session", id: threadId });
       const allowedMcp = new Set(Object.keys(request.mcpServers ?? {}));
       const done = new Promise<void>((resolve, reject) => {
@@ -275,6 +298,7 @@ export class CodexAdapter implements Adapter {
     this.child = undefined;
     this.closing = (child?.stop() ?? Promise.resolve()).finally(() => {
       this.threads = 0;
+      this.keepUntil = 0;
       this.closing = undefined;
       this.draining?.resolve();
       this.draining = undefined;
@@ -286,7 +310,8 @@ export class CodexAdapter implements Adapter {
     this.active--;
     if (this.active > 0 || this.stopped) return;
     if (this.draining) return void this.close();
-    this.idle = setTimeout(() => void this.close(), IDLE_STOP_MS);
+    // Discovery alone should not keep a CLI alive between minute-spaced status polls.
+    this.idle = setTimeout(() => void this.close(), Math.max(30_000, this.keepUntil - Date.now()));
     this.idle.unref?.();
   }
 
@@ -374,7 +399,13 @@ export class CodexAdapter implements Adapter {
 
   /** Deletes an agent session. Codex refuses while a fork still refers to it; the caller tries again later. */
   async forget(session: string) {
-    await this.withServer(rpc => rpc.call("thread/delete", { threadId: session }, 10_000));
+    try { await this.withServer(rpc => rpc.call("thread/delete", { threadId: session }, 10_000)); }
+    catch (error) {
+      // A prior delete may have completed before its local confirmation committed.
+      // Keep ambiguous failures (including "method not found") for retry.
+      const missing = /^Codex: thread ([a-z0-9_-]+) (?:not found|does not exist)\.?$/i.exec((error as Error).message);
+      if (missing?.[1] !== session) throw error;
+    }
   }
 
   private stopTurn(rpc: RpcChild, threadId: string, turn: Turn, error: Error) {
@@ -406,10 +437,10 @@ const sessionGone = () => fail("AGENT_SESSION_GONE", "That agent session no long
 
 /** An agent run's folder: the caller's, and it must already exist. */
 export async function workspace(path: string | undefined) {
-  if (!path) throw fail("INVALID_AGENT_RUN", "An agent run needs a workspace folder.", "Pass `workspace`: an existing directory your pebble owns.");
+  if (!path || !path.startsWith("/") || path.includes("\0") || path.split("/").includes("..")) throw fail("INVALID_AGENT_RUN", "An agent run needs a workspace folder.", "Pass `workspace`: an existing directory your pebble owns.");
   const info = await stat(path).catch(() => null);
   if (!info?.isDirectory()) throw fail("INVALID_AGENT_RUN", "The agent workspace does not exist.", "Create the directory before the run.");
-  return path;
+  return resolve(path);
 }
 
 const planStatus = (status: unknown): PlanStep["status"] => status === "completed" ? "completed" : status === "inProgress" || status === "in_progress" ? "inProgress" : "pending";

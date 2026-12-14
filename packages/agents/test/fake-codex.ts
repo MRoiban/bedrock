@@ -26,6 +26,8 @@ for await (const line of console) {
       setTimeout(reply, 150);
     } else reply();
   }
+  else if (method === "thread/delete" && params.threadId === "gone") send({ id, error: { code: -32600, message: "Thread gone not found" } });
+  else if (method === "thread/delete" && params.threadId === "busy") send({ id, error: { code: -32600, message: "Method not found" } });
   else if (method === "thread/delete") { deleted.push(params.threadId); send({ id, result: {} }); }
   else if (method === "turn/interrupt") {
     send({ id, result: {} });

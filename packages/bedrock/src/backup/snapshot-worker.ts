@@ -9,7 +9,9 @@ import { asBedrockError, BedrockError } from "../error";
 import { snapshotDirectories } from "./directories";
 import { captureFile } from "./capture";
 import type { Manifest } from "./snapshot";
-import type { BackupTarget } from "./target";
+import { fsTarget, r2Target, type BackupTarget } from "./target";
+import { verifiedBlob } from "./objects";
+import type { WorkerTarget } from "./snapshot-protocol";
 import { fromSnapshotError, snapshotError, type SnapshotInput, type TargetRequest, type TargetReply } from "./snapshot-protocol";
 import { version } from "../../package.json";
 
@@ -29,14 +31,31 @@ function request(message: TargetRequest): Promise<boolean | void> {
     port.postMessage(message, transfer);
   });
 }
-const target: Pick<BackupTarget, "put" | "exists"> = {
-  exists: async key => !!await request({ id: nextId++, method: "exists", key }),
-  put: async (key, body) => { await request({ id: nextId++, method: "put", key, body: body instanceof Uint8Array ? body : { path: body.name! } }); },
-};
+// Injected targets can contain functions and stay on the parent. Configured targets do all I/O here.
+function snapshotTarget(destination?: WorkerTarget): Pick<BackupTarget, "put" | "exists"> {
+  if (destination) {
+    const remote = destination.type === "fs" ? fsTarget(destination.directory) : r2Target(destination);
+    const verified = new Set<string>();
+    return {
+      async exists(key) {
+        if (verified.has(key)) return true;
+        if (!await verifiedBlob(remote, key)) return false;
+        verified.add(key);
+        return true;
+      },
+      async put(key, body) { await remote.put(key, body); verified.add(key); },
+    };
+  }
+  return {
+    exists: async key => !!await request({ id: nextId++, method: "exists", key }),
+    put: async (key, body) => { await request({ id: nextId++, method: "put", key, body: body instanceof Uint8Array ? body : { path: body.name! } }); },
+  };
+}
 const hasTable = (db: Database, name: string) => !!db.query("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name);
 
-async function snapshot(input: SnapshotInput & { temp: string }): Promise<Manifest> {
+async function snapshot(input: SnapshotInput & { temp: string; destination?: WorkerTarget }): Promise<Manifest> {
   const { name, databasePath, filesDir, now, directories, temp } = input;
+  const target = snapshotTarget(input.destination);
   const path = join(temp, "snapshot.sqlite");
   const gzipPath = join(temp, "snapshot.sqlite.gz");
   let source: Database | undefined;

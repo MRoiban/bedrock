@@ -183,3 +183,23 @@ test("a broken release leaves the healthy snapshot and identity recoverable", as
     expect(db.get("good")?.status).toBe("stopped");
   } finally { await backups.stop(); await supervisor.shutdown(); db.close(); temp.cleanup(); }
 });
+
+test("configured backups verify and repair reused blobs entirely inside the worker", async () => {
+  const { snapshotInWorker } = await import("./snapshot-thread");
+  const f = await fixture();
+  try {
+    const bytes = new Uint8Array(1024 * 1024 + 1).fill(42);
+    await Bun.write(join(f.data, "workspaces/big"), bytes);
+    const unexpected = () => { throw new Error("target I/O on parent"); };
+    const run = () => snapshotInWorker({ ...f.target, put: unexpected, exists: unexpected, stream: unexpected }, {
+      name: "notes", databasePath: f.path, filesDir: join(f.data, "files"), now: new Date(), directories: { directories: ["workspaces"] },
+    }, undefined, { type: "fs", directory: join(f.temp.dir, "target") });
+    await run();
+    const key = "pebbles/notes/files/" + sha256(bytes);
+    await f.target.put(key, new Uint8Array([0]));
+    await run();
+    expect(sha256(await f.target.get(key))).toBe(sha256(bytes));
+    const last = await run();
+    expect(last.directories?.workspaces?.[0]?.sha256).toBe(sha256(bytes));
+  } finally { f.temp.cleanup(); }
+});

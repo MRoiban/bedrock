@@ -8,10 +8,22 @@ import type { ResourceGroup } from "./resources";
 
 const recordBytes = (record: TelemetryRecord) => record.kind === "logs" ? Buffer.byteLength(record.text) + 1024 : record.kind === "custom" ? Buffer.byteLength(JSON.stringify(record)) + 1024 : 1024;
 const QUEUE_BYTES = 4 * 1024 ** 2;
-interface Pending { resolve: (value: any) => void; reject: (error: unknown) => void; timer: ReturnType<typeof setTimeout> }
+const READS = new Set(["status", "query", "custom.summary", "errors.query", "errors.transitions", "errors.suggestionIds"]);
+// Each producer already serializes its batches. Preserve FIFO ordering with purge and redaction.
+const PRODUCERS = new Set(["batch", "errors.batch", "resources"]);
+const cleanup = (op: string) => op === "forget" || op === "errors.forget";
+const lane = (op: string) => READS.has(op) ? "read" : cleanup(op) ? "cleanup" : PRODUCERS.has(op) || op === "close" ? op : "control";
+interface Pending {
+  lane: string;
+  resolve(value: any): void;
+  reject(error: unknown): void;
+  deadline?: Timer;
+  waiting?: object;
+}
 export class Telemetry {
   private worker: Worker | undefined;
   private pending = new Map<number, Pending>();
+  private watchdog: Timer | undefined;
   private sequence = 0;
   private boot = crypto.randomUUID();
   private inflightBytes = 0;
@@ -23,6 +35,8 @@ export class Telemetry {
   private warned = false;
   private timer: ReturnType<typeof setInterval>;
   private resourceTimer: ReturnType<typeof setInterval>;
+  private counterVersion = 0;
+  private savedVersion = 0;
   private counters = new Map<string, { [reason: string]: number }>();
   readonly custom = new CustomMetrics((pebble, reason, count) => this.drop(pebble, reason, count));
   private metrics = new RequestMetrics(record => this.add(record), (name, seconds) => this.drop(name, "gauge_seconds", seconds));
@@ -43,31 +57,75 @@ export class Telemetry {
     try {
       const worker = this.worker = new Worker(new URL("./worker.ts", import.meta.url).href);
       worker.onmessage = ({ data }) => {
-        const pending = this.pending.get(data.id); if (!pending) return;
-        clearTimeout(pending.timer); this.pending.delete(data.id);
-        if (data.error) pending.reject(new BedrockError(data.error.code, data.error.message, data.error.hint)); else pending.resolve(data.value);
+        if (worker !== this.worker) return;
+        const pending = this.pending.get(data.id);
+        if (!pending) return;
+        clearTimeout(pending.deadline);
+        this.pending.delete(data.id);
+        if (data.error) pending.reject(new BedrockError(data.error.code, data.error.message, data.error.hint));
+        else pending.resolve(data.value);
+        clearTimeout(this.watchdog);
+        this.watchdog = undefined;
+        if (pending.lane === "read" && !this.stopped) {
+          const next = [...this.pending.values()].find(item => item.lane === "read" && item.waiting);
+          if (next) this.send(next);
+        }
+        if (this.pending.size) this.arm();
       };
-      worker.onerror = event => { event.preventDefault(); this.crash(); };
+      worker.onerror = event => { event.preventDefault(); if (worker === this.worker) this.crash(); };
       worker.postMessage({ op: "init", home: this.home });
+      // Replay queued deletions before a recreated pebble's new protections or batches.
+      for (const pending of this.pending.values()) if (pending.waiting) this.send(pending);
       for (const [pebble, secrets] of this.protections) worker.postMessage({ op: "protect", pebble, secrets });
     } catch { this.crash(); }
   }
   private crash() {
+    clearTimeout(this.watchdog);
+    this.watchdog = undefined;
     this.worker?.terminate(); this.worker = undefined;
-    for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new BedrockError("TELEMETRY_UNAVAILABLE", "Telemetry Worker stopped.", "Telemetry restarts automatically; check daemon logs.")); }
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.deadline);
+      pending.reject(new BedrockError("TELEMETRY_UNAVAILABLE", "Telemetry Worker stopped.", "Telemetry restarts automatically. Check daemon logs."));
+    }
     this.pending.clear();
     if (!this.stopped) { const timer = setTimeout(() => this.startWorker(), 1000); timer.unref(); }
   }
+
+  // Worker operations execute serially. Only a full five seconds without progress signals a hang.
+  private arm() {
+    if (!this.watchdog) this.watchdog = setTimeout(() => this.crash(), 5000).unref();
+  }
+  private send(pending: Pending) {
+    try {
+      this.worker!.postMessage(pending.waiting);
+      delete pending.waiting;
+      this.arm();
+    } catch { this.crash(); }
+  }
   private rpc(op: string, body: object = {}) {
-    if (!this.worker || this.pending.size >= 16) return Promise.reject(new BedrockError("TELEMETRY_UNAVAILABLE", "Telemetry is unavailable or busy.", "Retry shortly; serving continues independently."));
+    const group = lane(op);
+    let used = 0;
+    for (const pending of this.pending.values()) if (pending.lane === group) used++;
+    const limit = PRODUCERS.has(op) || op === "close" ? 1 : group === "cleanup" ? 64 : 16;
+    const unavailable = () => new BedrockError("TELEMETRY_UNAVAILABLE", "Telemetry is unavailable or busy.", "Retry shortly. Serving continues independently.");
+    if ((this.stopped && op !== "close") || (!this.worker && !(this.enabled && cleanup(op))) || used >= limit) return Promise.reject(unavailable());
     const id = ++this.sequence;
     return new Promise<any>((resolve, reject) => {
-      const timer = setTimeout(() => this.crash(), 5000); timer.unref();
-      this.pending.set(id, { resolve, reject, timer });
-      try { this.worker!.postMessage({ op, id, ...body }); } catch { this.crash(); }
+      const item: Pending = { lane: group, resolve, reject, waiting: { op, id, ...body } };
+      this.pending.set(id, item);
+      if (group === "read") {
+        // Keep only one read in the Worker so a burst cannot queue ahead of every write.
+        item.deadline = setTimeout(() => {
+          if (item.waiting) this.pending.delete(id);
+          reject(unavailable());
+        }, 5000).unref();
+        if (used) return;
+      }
+      if (this.worker) this.send(item);
     });
   }
   drop(pebble: string, reason: string, count = 1) {
+    this.counterVersion++;
     let counters = this.counters.get(pebble);
     if (!counters) { counters = {}; this.counters.set(pebble, counters); }
     counters[reason] = (counters[reason] ?? 0) + count;
@@ -98,7 +156,10 @@ export class Telemetry {
     this.inflightBytes = records.reduce((n, r) => n + recordBytes(r), 0);
     this.queueBytes -= this.inflightBytes;
     this.busy = true;
-    this.batch = this.rpc("batch", { records, boot: this.boot, drops: Object.fromEntries(this.counters) }).then(result => {
+    const version = this.counterVersion;
+    const drops = version === this.savedVersion ? undefined : Object.fromEntries(this.counters);
+    this.batch = this.rpc("batch", { records, boot: this.boot, drops }).then(result => {
+      if (result.snapshotSaved) this.savedVersion = version;
       for (const drop of result.dropped) this.drop(drop.pebble, drop.kind);
       this.warned = false;
     }).catch(error => {
@@ -159,15 +220,31 @@ export class Telemetry {
     return { ...result, drops: this.drops(query.pebble), drop_scope: "daemon_boot", collected_since: this.started, now: this.now(query.pebble) };
   }
   private async purge(pebble: string) {
-    let before: number | undefined;
-    while (!this.stopped) {
-      const result = await this.rpc("forget", { pebble, before }).catch(() => null);
-      if (!result?.remaining) return;
-      before = result.before;
-      await Bun.sleep(1);
+    let before: number | undefined, failures = 0;
+    while (this.enabled && !this.stopped) {
+      if (failures && before === undefined && this.protections.has(pebble)) {
+        console.warn("Telemetry cleanup stopped after name reuse for", pebble);
+        return;
+      }
+      try {
+        const result = await this.rpc("forget", { pebble, before });
+        if (!result.remaining) return;
+        before = result.before;
+        failures = 0;
+        await Bun.sleep(1);
+      } catch {
+        if (this.stopped) return;
+        // Never start a new unbounded purge after the name has been reused.
+        if (++failures > 8) {
+          console.warn("Telemetry cleanup incomplete for", pebble);
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, Math.min(30_000, 250 * 2 ** failures)).unref());
+      }
     }
   }
   forget(pebble: string) {
+    if (!this.enabled) return;
     this.errors.forget(pebble);
     this.queue = this.queue.filter(record => record.pebble !== pebble);
     this.queueBytes = this.queue.reduce((n, r) => n + recordBytes(r), 0);
@@ -184,6 +261,6 @@ export class Telemetry {
     while ((this.busy || this.queue.length || this.metrics.hasPending()) && Date.now() < deadline) { this.flush(); await Bun.sleep(10); }
     this.stopped = true;
     try { await this.rpc("close"); } catch {}
-    this.worker?.terminate(); this.worker = undefined;
+    this.crash();
   }
 }

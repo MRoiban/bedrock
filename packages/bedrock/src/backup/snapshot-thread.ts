@@ -7,9 +7,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { BackupTarget } from "./target";
 import type { Manifest } from "./snapshot";
-import { fromSnapshotError, snapshotError, type SnapshotInput, type WorkerMessage } from "./snapshot-protocol";
+import { fromSnapshotError, snapshotError, type SnapshotInput, type WorkerTarget, type WorkerMessage } from "./snapshot-protocol";
 
-export async function snapshotInWorker(target: BackupTarget, input: SnapshotInput, signal?: AbortSignal): Promise<Manifest> {
+export async function snapshotInWorker(target: BackupTarget, input: SnapshotInput, signal?: AbortSignal, destination?: WorkerTarget): Promise<Manifest> {
   const cancelled = () => new BedrockError("BACKUP_CANCELLED", "Backup cancelled during daemon shutdown.", "Restart the daemon and retry the backup.");
   if (signal?.aborted) throw cancelled();
   let temp: string | undefined;
@@ -22,7 +22,7 @@ export async function snapshotInWorker(target: BackupTarget, input: SnapshotInpu
     temp = await mkdtemp(join(dirname(input.databasePath), `.bedrock-backup-${process.pid}-`));
     if (signal?.aborted) throw cancelled();
     worker = new Worker(new URL("./snapshot-worker.ts", import.meta.url), {
-      workerData: { ...input, databasePath: resolve(input.databasePath), filesDir: input.filesDir && resolve(input.filesDir), temp: resolve(temp) },
+      workerData: { ...input, destination, databasePath: resolve(input.databasePath), filesDir: input.filesDir && resolve(input.filesDir), temp: resolve(temp) },
     });
     const thread = worker;
     const verified = new Set<string>();

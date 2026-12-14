@@ -3,7 +3,7 @@
 // and every pebble serves the Anima runtime of its installed Golem at a path that carries Golem's
 // version, so a cached runtime can never meet a newer page. Without the runtime, under reduced
 // motion, or if anything fails, each control is plain Onyx.
-import { configureAnima } from "@mroiban/golem";
+import { configureAnima } from "@mroiban/golem/anima";
 import golem from "@mroiban/golem/package.json" with { type: "json" };
 
 /** Where this pebble serves the Anima runtime and Golem's scenes (packages/bedrock: runtime/anima.ts). */

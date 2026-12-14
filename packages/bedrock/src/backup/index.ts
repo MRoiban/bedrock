@@ -6,7 +6,8 @@ import type { DaemonDatabase } from "../daemon/db";
 import type { Releases } from "../daemon/releases";
 import { BedrockError, asBedrockError } from "../error";
 import { fsTarget, r2Target, type BackupTarget } from "./target";
-import { DEFAULT_KEEP, manifests, prune, restoreData, selectManifest } from "./snapshot";
+import { checkDestination } from "./swap";
+import { DEFAULT_KEEP, manifests, prune, restoreManifest, selectManifest } from "./snapshot";
 import { snapshotInWorker } from "./snapshot-thread";
 export { fsTarget, r2Target } from "./target";
 export { snapshot, manifests, prune, restoreData } from "./snapshot";
@@ -39,10 +40,11 @@ async function configuredTarget(home: string) {
   const config = (await readConfig(home)).backup;
   if (!config) throw new BedrockError("BACKUP_NOT_CONFIGURED", "No backup target is configured.", "Run bedrock backup setup --dir <path> or use the R2 flags.");
   validateBackup(config);
-  if (config.type === "fs") return { config, target: fsTarget(config.directory) };
+  if (config.type === "fs") return { config, target: fsTarget(config.directory), workerTarget: config };
   const credentials = await Bun.file(join(home, "backup-credentials")).json().catch(() => null);
   if (typeof credentials?.accessKeyId !== "string" || !credentials.accessKeyId || typeof credentials.secretAccessKey !== "string" || !credentials.secretAccessKey) throw new BedrockError("BACKUP_CREDENTIALS_MISSING", "R2 credentials are missing.", "Repeat bedrock backup setup on this server.");
-  return { config, target: r2Target({ ...config, ...credentials }) };
+  const workerTarget = { ...config, accessKeyId: credentials.accessKeyId, secretAccessKey: credentials.secretAccessKey };
+  return { config, target: r2Target(workerTarget), workerTarget };
 }
 
 // Only the child can safely execute a release’s top-level code.
@@ -65,10 +67,10 @@ export function createBackups(home: string, db: DaemonDatabase, releases: Releas
     try { return await work; } catch (error) { throw asBedrockError(error, "BACKUP_FAILED", "Check the backup target, credentials, disk space, and daemon logs."); }
     finally { active = undefined; }
   }
-  const target = async () => targetOverride ? { config: undefined, target: targetOverride } : configuredTarget(home);
+  const target = async () => targetOverride ? { config: undefined, target: targetOverride, workerTarget: undefined } : configuredTarget(home);
   async function run(name?: string, scheduled = false) {
     return exclusive(async () => {
-      const { config, target: destination } = await target();
+      const { config, target: destination, workerTarget } = await target();
       const result = [];
       const destinationId = config ? destinationKey(config) : "test";
       const statePath = join(home, "backup-state.json");
@@ -86,16 +88,16 @@ export function createBackups(home: string, db: DaemonDatabase, releases: Releas
       for (const pebble of [...names, "_daemon"]) {
         // Retrying one broken target must not prune healthy recovery history five minutes at a time.
         const last = pebble === "_daemon" ? next.daemon : next.pebbles[pebble];
-        if (scheduled && !next.warnings[pebble] && last && start - last < interval) continue;
+        const warning = next.warnings[pebble];
+        if (scheduled && last && start - last < interval && (!warning || warning.phase === "prune")) continue;
         try {
           const value = pebble === "_daemon"
-            ? await snapshotInWorker(destination, { name: pebble, databasePath: join(home, "bedrock.sqlite"), now: new Date() }, shutdown.signal)
+            ? await snapshotInWorker(destination, { name: pebble, databasePath: join(home, "bedrock.sqlite"), now: new Date() }, shutdown.signal, workerTarget)
             : await releases.exclusive(pebble, async () => {
                 const record = releases.record(pebble);
                 const data = pebbleDataDir(releases.supervisor.dataRoot, pebble);
-                return snapshotInWorker(destination, { name: pebble, databasePath: join(data, "db.sqlite"), filesDir: join(data, "files"), now: new Date(), directories: await directoryBackup(record.release) }, shutdown.signal);
+                return snapshotInWorker(destination, { name: pebble, databasePath: join(data, "db.sqlite"), filesDir: join(data, "files"), now: new Date(), directories: await directoryBackup(record.release) }, shutdown.signal, workerTarget);
               });
-          await prune(destination, pebble, config?.keep);
           result.push(value);
           next.lastSuccess = Date.now();
           if (pebble === "_daemon") next.daemon = next.lastSuccess;
@@ -109,8 +111,20 @@ export function createBackups(home: string, db: DaemonDatabase, releases: Releas
           next.warnings[pebble] = typed.toJSON();
           console.warn(`Backup skipped for ${pebble}`, typed.toJSON());
           result.push({ skipped: pebble, warning: typed.toJSON() });
+          await save();
+          continue;
         }
+        // A published manifest remains a usable restore point even if retention fails.
         await save();
+        try { await prune(destination, pebble, config?.keep); }
+        catch (error) {
+          const cause = asBedrockError(error, "BACKUP_PRUNE_FAILED", "Inspect backup retention and retry cleanup.");
+          const typed = new BedrockError(cause.code, `Backup published for ${pebble}, but pruning failed. ${cause.message}`, cause.hint);
+          firstError ??= typed;
+          next.warnings[pebble] = { ...typed.toJSON(), phase: "prune" };
+          console.warn(`Backup published but pruning failed for ${pebble}`, typed.toJSON());
+          await save();
+        }
       }
       if (!name && !failed) {
         next.lastFullSuccess = Math.min(next.daemon, ...names.map(n => next.pebbles[n]));
@@ -128,21 +142,33 @@ export function createBackups(home: string, db: DaemonDatabase, releases: Releas
         const record = releases.record(name);
         const destination = (await target()).target;
         const manifest = await selectManifest(destination, name, at);
+        const root = resolve(pebbleDataDir(releases.supervisor.dataRoot, name));
+        await checkDestination(root);
         await releases.supervisor.stop(name);
+        // A failed launch after a restore must keep retrying for a previously supervised release.
+        const restart = () => releases.supervisor.start(record.status === "running" || record.status === "idle" ? { ...record, status: "restarting" } : record);
         let result;
         try {
-          result = await restoreData(destination, name, pebbleDataDir(releases.supervisor.dataRoot, name), manifest.timestamp);
+          result = await restoreManifest(destination, name, root, manifest);
         } catch (error) {
+          // A failed disaster recovery must never initialize an empty replacement.
+          if (asBedrockError(error).code === "RESTORE_INTERRUPTED" || !await Bun.file(join(root, "db.sqlite")).exists()) throw error;
           if (record.status === "idle") db.status(name, "idle");
           else if (record.status !== "stopped") {
-            try { await releases.supervisor.start(record); }
-            catch (restart) {
-              throw new BedrockError("RESTORE_RESTART_FAILED", `${asBedrockError(error).message} Restart also failed: ${asBedrockError(restart).message}`, "Inspect the preserved data and logs before restarting.");
+            try { await restart(); }
+            catch (startError) {
+              throw new BedrockError("RESTORE_RESTART_FAILED", `${asBedrockError(error).message} Restart also failed: ${asBedrockError(startError).message}`, "Inspect the preserved data and logs before restarting.");
             }
           }
           throw error;
         }
-        await releases.supervisor.start(record);
+        try { await restart(); }
+        catch (error) {
+          throw new BedrockError("RESTORE_START_FAILED",
+            `Backup ${result.timestamp} was installed, but startup failed. ${asBedrockError(error).message}`,
+            `Check bedrock logs ${name} and bedrock status before retrying.${result.previous ? " Previous data is in " + result.previous : ""}`,
+            undefined, { data: result });
+        }
         return result;
       }));
     },

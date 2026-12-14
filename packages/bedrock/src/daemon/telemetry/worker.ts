@@ -48,11 +48,7 @@ const handle = async ({ data }: MessageEvent<{ op: string; id: number; home: str
     }
     if (data.op === "forget") {
       const before = data.before ?? store.db.query<{ id: number }, []>("SELECT coalesce(max(id),0) AS id FROM records").get()!.id;
-      const removed = store.purge(data.pebble, before);
-      if (!removed) {
-        store.db.query("DELETE FROM losses WHERE pebble=?").run(data.pebble);
-        store.db.query("DELETE FROM drop_snapshots WHERE pebble=?").run(data.pebble);
-      }
+      const removed = store.purge(data.pebble, before, data.before === undefined);
       self.postMessage({ id: data.id, value: { before, remaining: removed > 0 } }); return;
     }
     if (data.op === "query") { self.postMessage({ id: data.id, value: { ...store.query(data.query), historical_drops: store.historicalDrops(data.query.pebble, data.boot) } }); return; }
@@ -63,7 +59,9 @@ const handle = async ({ data }: MessageEvent<{ op: string; id: number; home: str
       const records = data.op === "resources" ? await sampleResources(data.groups) : data.records;
       for (const record of records) if (record.kind === "logs") record.text = redact(record.pebble, record.text);
       const dropped = store.write(records, Date.now(), data.drops ? { boot: data.boot, drops: data.drops } : undefined);
-      self.postMessage({ id: data.id, value: { dropped } });
+      // physicalRoom can reject a whole batch before the snapshot transaction starts.
+      const snapshotSaved = !!data.drops && !dropped.some(drop => drop.kind === "physical_budget");
+      self.postMessage({ id: data.id, value: { dropped, snapshotSaved } });
     }
   } catch (error) {
     const typed = asBedrockError(error, "TELEMETRY_UNAVAILABLE", "Free disk space or fix observability.sqlite permissions; telemetry retries once a minute.", join(home, "observability.sqlite"));
