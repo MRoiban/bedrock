@@ -1,4 +1,5 @@
 import { BedrockError } from "../error";
+import { previewBase } from "../preview";
 
 export const deployActions = ["deploy", "lifecycle", "logs", "secrets", "status", "service-tokens", "monitor"] as const;
 export interface TokenScope { pebbles: string[]; actions: string[] }
@@ -11,7 +12,8 @@ export function validateTokenScope(input: unknown): TokenScope | null {
   return { pebbles: [...new Set(scope.pebbles)], actions: [...new Set(scope.actions)] };
 }
 export function matchesPebble(scope: TokenScope, name: string) {
-  return scope.pebbles.some(glob => new RegExp(`^${glob.replaceAll("*", ".*").replaceAll("?", ".")}$`).test(name));
+  // A token for a pebble also covers its preview.
+  return scope.pebbles.some(glob => new RegExp(`^${glob.replaceAll("*", ".*").replaceAll("?", ".")}$`).test(previewBase(name)));
 }
 export function authorizeScope(scope: TokenScope | null, request: Request) {
   if (!scope) return;
@@ -19,7 +21,7 @@ export function authorizeScope(scope: TokenScope | null, request: Request) {
   let action: string | undefined;
   let name: string | undefined;
   if (request.method === "GET" && ["/api/status", "/api/pebbles"].includes(url.pathname)) action = "status";
-  else if (request.method === "POST" && url.pathname === "/api/deploy") { action = "deploy"; name = url.searchParams.get("name") ?? ""; }
+  else if (request.method === "POST" && ["/api/deploy", "/api/preview"].includes(url.pathname)) { action = "deploy"; name = url.searchParams.get("name") ?? ""; }
   else {
     const match = /^\/api\/pebbles\/([^/]+)(?:\/(.*))?$/.exec(url.pathname);
     if (match) {

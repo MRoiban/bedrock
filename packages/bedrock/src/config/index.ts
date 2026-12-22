@@ -1,3 +1,4 @@
+import { isPreview } from "../preview";
 import { validateMetrics } from "../metrics/declarations";
 export { metric } from "../metrics/declarations";
 export type { Metrics, MetricMap, MetricDefinition } from "../metrics/declarations";
@@ -35,6 +36,7 @@ export function definePebble<const P extends PebbleConfig>(config: P): P {
   if ("plugins" in config) throw new BedrockError("INVALID_CONFIG", "Plugins are no longer supported.", "Plugins were removed; spread the plugin's schema/routes/jobs/sockets/services objects into definePebble directly.");
   if (validated.has(config)) return config;
   validateName(config.name);
+  if (isPreview(config.name)) throw new BedrockError("INVALID_PEBBLE_NAME", "Names ending in --preview are reserved.", "Choose another name; bedrock deploy --preview adds the suffix itself.");
   if (config.maxRequestBodySize !== undefined && (!Number.isSafeInteger(config.maxRequestBodySize) || config.maxRequestBodySize <= 0 || config.maxRequestBodySize > 1024 ** 4)) throw new BedrockError("INVALID_CONFIG", "Invalid maxRequestBodySize.", "Use a positive integer byte limit up to 1 TiB; stream custom request bodies.");
   for (const key of publicRouteKeys(config.routes)) validatePublicRouteKey(key);
   for (const [field, value] of Object.entries(config)) {

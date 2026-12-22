@@ -1,3 +1,4 @@
+import { isPreview } from "../preview";
 import { ingestMetrics } from "./telemetry/custom-ingest";
 import { databaseReadable } from "../db/readable";
 import { Alerts } from "./alerts";
@@ -164,7 +165,8 @@ async function startLocked(options: StartDaemonOptions, home: string, config: Re
             return await proxyHttp(request, child.port, child.releaseId, complete, { "x-forwarded-proto": protocol }, observation);
           }
           const hasSessionCookie = request.headers.get("cookie")?.split(";").some(part => part.trim().split("=", 1)[0] === "bedrock_session") ?? false;
-          const bearer = !hasSessionCookie && request.headers.get("authorization")?.startsWith("Bearer brk_") === true;
+          // The copied tokens of a preview must not open it.
+          const bearer = !hasSessionCookie && !isPreview(target) && request.headers.get("authorization")?.startsWith("Bearer brk_") === true;
           const token = hasSessionCookie ? cookieToken(request) : null;
           const session = sessions.resolve(token, !websocket);
           if (url.pathname === "/_bedrock/logout" && request.method === "POST") return auth.logout(request, origin);
@@ -229,6 +231,7 @@ async function startLocked(options: StartDaemonOptions, home: string, config: Re
     });
     alerts.setProxyPort(server.port!);
     supervisor.apiUrl = `http://127.0.0.1:${server.port}`;
+    supervisor.publicUrl = name => config.domain === "localhost" ? `http://${name}.localhost:${server!.port}` : `https://${name}.${config.domain}`;
     if (options.devPebble) {
       if (!dev) throw new BedrockError("INVALID_DEV_DOMAIN", "A dev pebble requires development mode.", "Use bedrock dev.");
       supervisor.devOptions = options.devPebble;

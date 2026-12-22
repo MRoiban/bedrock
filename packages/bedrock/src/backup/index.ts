@@ -1,3 +1,4 @@
+import { isPreview } from "../preview";
 import { backupState, destinationKey } from "./state";
 import type { DirectoryBackup } from "../config/hosting";
 import { join, resolve } from "node:path";
@@ -82,7 +83,7 @@ export function createBackups(home: string, db: DaemonDatabase, releases: Releas
       let failed = false;
       let firstError: BedrockError | undefined;
       const save = () => atomicWrite(statePath, JSON.stringify(next) + "\n");
-      const names = name ? [name] : db.list().map(record => record.name);
+      const names = name ? [name] : db.list().map(record => record.name).filter(name => !isPreview(name));
       const interval = (config?.intervalMinutes ?? 60) * 60000;
       const start = Date.now();
       for (const pebble of [...names, "_daemon"]) {

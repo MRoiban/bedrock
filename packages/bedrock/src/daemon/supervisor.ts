@@ -21,6 +21,7 @@ import { PebbleLogs } from "./logs";
 import { pebbleDataDir } from "./config";
 import { CONTROL_VERSION } from "../runtime/protocol";
 import { routingProblem } from "../runtime/routing";
+import { isPreview, previewBase } from "../preview";
 import { nextRun } from "../jobs/cron";
 import { bunConfigArgs } from "../runtime/bundler";
 
@@ -75,6 +76,7 @@ export const restartTiming = { baseMs: 250, fastCapMs: 30000, capMs: 300000, sta
 
 export class Supervisor {
   apiUrl = "";
+  publicUrl = (_name: string) => "";
   alerts?: Alerts;
   readiness(name: string, child: Child) {
     return this.request(name, "readiness", {}, { child, stoppedHint: "Start the pebble.", timeout: { ms: 2000, error: () => new BedrockError("READINESS_TIMEOUT", "Readiness probe timed out.", "Check pebble logs and restart if needed.") } }) as Promise<{ state: Readiness }>;
@@ -190,7 +192,7 @@ export class Supervisor {
   // The pebble's own scheduler runs the job; the daemon only makes sure it is awake for that minute.
   async wakeForJobs() {
     for (const record of this.db.list()) {
-      if (record.status !== "idle" || !this.jobDueWithin(await this.sleepingJobs(record.release), JOB_LEAD_MS)) continue;
+      if (record.status !== "idle" || isPreview(record.name) || !this.jobDueWithin(await this.sleepingJobs(record.release), JOB_LEAD_MS)) continue;
       void this.ensure(record.name).catch(() => { /* Crash supervision reports and retries failed wakes. */ });
     }
   }
@@ -276,6 +278,9 @@ export class Supervisor {
     const releaseId = basename(release) + (this.dev ? `-${started}` : "");
     const record = this.db.get(name);
     const previous = record?.release === release ? record.previous_release : record?.release;
+    const preview = isPreview(name), declared = previewBase(name);
+    // A preview's first start must obey the same migration rules as deploying over the running pebble.
+    const replaced = preview && !record ? this.db.get(declared) : record;
     const logs = this.logs(name);
     let ready!: (value: { name: string; port: number; stopTimeout?: number }) => void;
     let failed!: (error: unknown) => void;
@@ -293,12 +298,13 @@ export class Supervisor {
     try {
       processChild = Bun.spawn(this.cgroups?.command(cgroup, command) ?? command, {
         cwd: release, stdin: "ignore", stdout: "pipe", stderr: "pipe",
-        env: childEnvironment(process.env, secretEnv, devSource, { BEDROCK_API_URL: this.apiUrl, BEDROCK_HOME: this.home, BEDROCK_RELEASE: release,
+        env: childEnvironment(process.env, secretEnv, devSource, { BEDROCK_API_URL: this.apiUrl, BEDROCK_PUBLIC_URL: this.publicUrl(name), BEDROCK_HOME: this.home, BEDROCK_RELEASE: release,
           BEDROCK_RELEASE_ID: releaseId, BEDROCK_PREVIOUS_RELEASE: previous ? resolve(previous) : "",
           BEDROCK_DEV: devSource ? "1" : "0",
           BEDROCK_CONTROL_VERSION: CONTROL_VERSION,
-          BEDROCK_LIVE_MIGRATION: !devSource && record && record.release !== release && record.status !== "stopped" ? "1" : "0",
-          BEDROCK_CRON: devSource && this.devOptions.cron === false ? "0" : "1",
+          BEDROCK_LIVE_MIGRATION: !devSource && replaced && replaced.release !== release && replaced.status !== "stopped" ? "1" : "0",
+          BEDROCK_CRON: preview || devSource && this.devOptions.cron === false ? "0" : "1",
+          ...(preview ? { BEDROCK_PREVIEW: "1" } : {}),
           BEDROCK_DATA: devSource ? this.devOptions.dataDir ?? join(release, ".bedrock") : pebbleDataDir(this.dataRoot, name), BEDROCK_IDENTITY_SECRET: deriveIdentitySecret(this.master, name), BEDROCK_CREATORS: JSON.stringify(this.creators) }),
         ipc(message: unknown) {
           if ((message as { op?: string })?.op === "metrics.capture") {
@@ -358,14 +364,15 @@ export class Supervisor {
         processChild.exited.then(() => { throw new BedrockError("PEBBLE_START_FAILED", `${name} exited before it was ready.`, `Check bedrock logs ${name}; fix its code or migrations and redeploy.`); }),
         new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new BedrockError("HEALTH_TIMEOUT", `${name} did not start within ${readyMs / 1000} seconds.`, `Check bedrock logs ${name} and remove blocking startup work.`)), readyMs); }),
       ]);
-      if (value.name !== name || !Number.isInteger(value.port) || value.port < 1) throw new BedrockError("PEBBLE_NAME_MISMATCH", "Deployed pebble name does not match the requested name.", "Use the name from definePebble in the deploy request.");
+      if (value.name !== declared || !Number.isInteger(value.port) || value.port < 1) throw new BedrockError("PEBBLE_NAME_MISMATCH", "Deployed pebble name does not match the requested name.", "Use the name from definePebble in the deploy request.");
       child.port = value.port;
       const health = await fetch(`http://127.0.0.1:${child.port}/_bedrock/health`, { signal: AbortSignal.timeout(3000) });
       const info = await health.json();
-      if (!health.ok || info.name !== name || processChild.exitCode !== null) throw new BedrockError("HEALTH_FAILED", `${name} failed its health check.`, `Check bedrock logs ${name} before retrying.`);
-      const access = info.access;
+      if (!health.ok || info.name !== declared || processChild.exitCode !== null) throw new BedrockError("HEALTH_FAILED", `${name} failed its health check.`, `Check bedrock logs ${name} before retrying.`);
+      // Previews hold a copy of real data: creators only, whatever the pebble allows in production.
+      const access = preview ? "creators" : info.access;
       if (!["public", "users", "creators"].includes(access) && !(access && Array.isArray(access.allow) && access.allow.every((email: unknown) => typeof email === "string"))) throw new BedrockError("HEALTH_FAILED", "Invalid child access policy.", "Return a valid access value in the health check.");
-      const publicRoutes = info.public_routes ?? [];
+      const publicRoutes = preview ? [] : info.public_routes ?? [];
       if (!Array.isArray(publicRoutes) || publicRoutes.some((key: unknown) => typeof key !== "string")) throw new BedrockError("HEALTH_FAILED", "Invalid public route list.", "Return registered public route keys in the health check.");
       publicRoutes.forEach(validatePublicRouteKey);
       const exclusiveServices = info.exclusive_services;
@@ -373,7 +380,7 @@ export class Supervisor {
       child.exclusiveServices = exclusiveServices;
       child.jobSchedules = Array.isArray(info.job_schedules) ? info.job_schedules : [];
       child.publicRoutes = publicRoutes;
-      child.oauth = info.oauth === true;
+      child.oauth = !preview && info.oauth === true;
       validateMetrics(info.metrics); child.metrics = info.metrics ?? {};
       if (Object.keys(child.metrics!).length) void this.telemetry?.declareCustom(name, child.metrics!).catch(() => this.telemetry?.drop(name, "custom_declaration"));
       const declarations = { jobs: info.jobs, services: info.services };

@@ -1,3 +1,4 @@
+import { isPreview } from "../../preview";
 import { backupState as readBackupState } from "../../backup/state";
 import { join } from "node:path";
 import { BedrockError } from "../../error";
@@ -74,7 +75,8 @@ export class Alerts {
     this.timer = setInterval(tick, 30000); this.timer.unref(); tick();
   }
   private async probe(db: DaemonDatabase, supervisor: Supervisor, config: DaemonConfig, tunnel: () => boolean | null) {
-    const records = db.list(), pebbles: PebbleCheck[] = [];
+    // Nobody is paged for a preview.
+    const records = db.list().filter(record => !isPreview(record.name)), pebbles: PebbleCheck[] = [];
     let index = 0;
     const work = async () => {
       while (index < records.length) {

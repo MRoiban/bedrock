@@ -88,6 +88,8 @@ export const daemonCommand = (async (parsed: Parsed, json: boolean, options: { o
     const pebble = await loadPebble(dir);
     const status = (await (await call(flags, "/api/status")).json()).value;
     checkDaemonFeatures(pebble, status);
+    const preview = !!flags["--preview"];
+    if (preview && !status.features?.includes("previews")) throw new BedrockError("DAEMON_UPDATE_REQUIRED", "This daemon cannot deploy previews yet.", "Run bedrock self-update --remote, then retry.");
     const provenance = await gitProvenance(dir);
     const temp = await mkdtemp(join(tmpdir(), "bedrock-deploy-"));
     try {
@@ -95,8 +97,18 @@ export const daemonCommand = (async (parsed: Parsed, json: boolean, options: { o
       await createArchive(dir, archive);
       const warnings = await deployWarnings(dir, archive, provenance);
       const first = !status.pebbles.some((record: { name: string }) => record.name === pebble.name);
-      const result = await (await call(flags, `/api/deploy?name=${pebble.name}`, { method: "POST", body: Bun.file(archive), headers: { "content-type": "application/gzip", "x-bedrock-provenance": encodeProvenance(provenance) } })).json();
+      const result = await (await call(flags, `/api/${preview ? "preview" : "deploy"}?name=${pebble.name}`, { method: "POST", body: Bun.file(archive), headers: { "content-type": "application/gzip", "x-bedrock-provenance": encodeProvenance(provenance) } })).json();
       warnExclusive(pebble.name, result);
+      if (preview) {
+        if (json) return { command, ...result, url: result.value.url, warnings };
+        for (const warning of warnings) console.log(`Warning: ${warning}`);
+        console.log(plain(`✓ Preview of ${pebble.name}, on a copy of its data (creators only)\n${result.value.url}`));
+        console.log("Jobs do not run on a schedule, and secrets are not copied.");
+        if (result.value.services.length) console.log(plain(`Services are running on the copied data: ${result.value.services.join(", ")}.`));
+        console.log(`Remove it with bedrock rm ${result.value.name} --yes.`);
+        if ((options.tty ?? process.stdin.isTTY) && !flags["--no-open"]) await (options.open ?? openBrowser)(result.value.url);
+        return;
+      }
       const domain = status.domain ?? new URL((await connection(flags)).url).hostname.replace(/^bedrock\./, "");
       const url = domain === "localhost" ? `http://${pebble.name}.localhost:${new URL((await connection(flags)).url).port}` : `https://${pebble.name}.${domain}`;
       if (!json) {

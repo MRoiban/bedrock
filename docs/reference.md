@@ -1681,6 +1681,22 @@ without the token. Scoped deploy tokens get 403. The token's metadata holds
 target's `Host` when `BEDROCK_API_URL` is set. Queries and mutations time out after 30 seconds
 unless you pass a signal.
 
+### Preview deploys
+
+`bedrock deploy --preview` posts the archive to `POST /api/preview?name=<pebble>` (token
+action `deploy` on that pebble; older daemons answer 404). The daemon prepares the release,
+stops the pebble `<name>--preview`, empties its data directory, copies the live database with `VACUUM INTO`
+in a Worker, hard-links bucket files listed in that copy (copying across filesystems),
+and starts it. The candidate runs under live-migration rules when the live pebble
+is not stopped. A failed deploy leaves no preview running. The live pebble is neither paused nor changed.
+
+The child gets `BEDROCK_PREVIEW=1` and `BEDROCK_CRON=0`, and only secrets set for
+`<name>--preview`. The daemon treats its access as `creators`, its public routes as empty and
+OAuth as off, and ignores bearer tokens. Previews are skipped by scheduled backups, readiness and backup alerts,
+doctor's backup age and job wake-ups. Deploy-token globs match a preview by its base
+name. The `--preview` suffix is refused in `definePebble` and `/api/deploy`. Deleting the base
+pebble deletes its preview. Every deployed child also gets `BEDROCK_PUBLIC_URL`, its own origin.
+
 The local admin token may select an **already existing, configured creator** with
 `--as <email>` (API query `?as=<email>`). Its identity is the exact token loaded
 from `$BEDROCK_HOME/admin-token`, never the request's source address: tunneled

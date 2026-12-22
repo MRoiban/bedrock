@@ -105,12 +105,16 @@ export const commands: readonly CommandSpec[] = [
     description: "Archive the current directory or the supplied directory and upload it to the daemon. The daemon installs dependencies, applies migrations and health-checks the replacement before switching traffic. Interactive text output opens the pebble URL unless --no-open is set; JSON output never opens a browser.",
     suggestFor: ["push", "publish", "ship"],
     args: [{ name: "dir", summary: "Pebble directory (default: current directory)" }],
-    flags: [{ name: "--no-open", summary: "Do not open the deployed pebble in a browser" }],
+    flags: [
+      { name: "--preview", summary: "Deploy to <name>--preview on a fresh copy of the live data" },
+      { name: "--no-open", summary: "Do not open the deployed pebble in a browser" },
+    ],
     examples: [
       { run: "bedrock deploy", summary: "Deploy the current pebble" },
+      { run: "bedrock deploy --preview", summary: "Try the current code on a copy of its live data, for creators only" },
       { run: "bedrock deploy ./notes --no-open", summary: "Deploy another directory without opening a browser" },
     ],
-    docs: ["guide/operations.md#host-operations-and-backups", "guide/client.md#production-browser-assets"],
+    docs: ["guide/operations.md#host-operations-and-backups", "guide/previews.md#previews", "guide/client.md#production-browser-assets"],
   },
   {
     name: "ls", group: "ship", remote: true,

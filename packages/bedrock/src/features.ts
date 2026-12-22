@@ -2,7 +2,7 @@ import { publicRouteKeys } from "./config/public-route";
 import type { PebbleConfig } from "./config";
 import { BedrockError } from "./error";
 
-export const daemonFeatures = ["public-routes", "sockets", "services", "directory-backups", "chunked-uploads", "chunked-uploads-cancel", "access-allow-creators", "pebble-secrets", "scoped-deploy-tokens", "service-tokens", "connections"];
+export const daemonFeatures = ["public-routes", "sockets", "services", "directory-backups", "chunked-uploads", "chunked-uploads-cancel", "access-allow-creators", "pebble-secrets", "scoped-deploy-tokens", "service-tokens", "connections", "previews"];
 export function requiredFeatures(pebble: PebbleConfig): string[] {
   const required = new Set<string>();
   if (publicRouteKeys(pebble.routes).length) required.add("public-routes");

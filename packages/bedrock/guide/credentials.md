@@ -21,7 +21,8 @@ reserved. Values come from stdin or a hidden prompt, never CLI argv. Secrets are
 private `$BEDROCK_HOME/pebbles/<name>/secrets.json`, outside releases/data and
 excluded from DB/directory backups; back up credentials separately. Every launch
 receives an allow-listed host environment, then pebble secrets, then reserved
-`BEDROCK_*` values, including `BEDROCK_API_URL` pointing to the loopback daemon API.
+`BEDROCK_*` values, including `BEDROCK_API_URL` pointing to the loopback daemon API and
+`BEDROCK_PUBLIC_URL`, the pebble's own address.
 The allow-list contains runtime/OS essentials, locale (`LC_*` included), proxy
 and certificate settings, matched case-insensitively. Supply credentials through
 `bedrock secrets`, never the daemon/service environment. Attached dev sources

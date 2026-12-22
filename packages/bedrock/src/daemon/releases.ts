@@ -9,6 +9,8 @@ import { BedrockError, asBedrockError } from "../error";
 import { extract, installRelease } from "./archive";
 import type { DaemonDatabase, PebbleRecord } from "./db";
 import { pebbleDataDir } from "./config";
+import { copyPebbleData } from "./preview-data";
+import { isPreview, previewName } from "../preview";
 import { Supervisor, stopChild, retireChild, type Child } from "./supervisor";
 
 export class Releases {
@@ -65,7 +67,8 @@ export class Releases {
     catch (error) { if (moved) await rename(old, current); throw error; }
     if (moved) await rm(old, { recursive: true, force: true });
   }
-  async deploy(name: string, request: Request) {
+  /** With `base`, `name` is that pebble's preview: a separate pebble started on a fresh copy of its data. */
+  async deploy(name: string, request: Request, base?: string) {
     return this.exclusive(name, async () => {
       const root = join(this.home, "pebbles", name);
       const release = join(root, "releases", `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`);
@@ -80,7 +83,7 @@ export class Releases {
         await Bun.write(archive, new Response(request.body));
         await extract(archive, release);
         await Bun.write(join(release, provenanceFile), JSON.stringify(decodeProvenance(request.headers.get("x-bedrock-provenance"))));
-        const path = join(pebbleDataDir(this.supervisor.dataRoot, name), "db.sqlite");
+        const path = join(pebbleDataDir(this.supervisor.dataRoot, base ?? name), "db.sqlite");
         if (await Bun.file(path).exists()) await assertRollbackSafe(path, release);
         await installRelease(release);
         const secrets = await createSecrets(this.home).env(name);
@@ -89,6 +92,7 @@ export class Releases {
         await buildReleaseWeb(release, { ...secrets, BEDROCK_HOME: this.home,
           BEDROCK_DATA: pebbleDataDir(this.supervisor.dataRoot, name), BEDROCK_RELEASE_ID: basename(release),
           BEDROCK_API_URL: this.supervisor.apiUrl }, value => logs.redact(value));
+        if (base) await this.resetPreview(name, base);
         child = await this.supervisor.launch(name, release);
         const exclusive_services = await this.switch(name, child, this.db.get(name));
         activated = true;
@@ -99,6 +103,8 @@ export class Releases {
         if (!activated && this.db.get(name)?.release !== release) {
           if (child) await stopChild(child);
           await rm(release, { recursive: true, force: true });
+          // Without a record nobody could remove this copy of live data.
+          if (base && !this.db.get(name)) await rm(pebbleDataDir(this.supervisor.dataRoot, name), { recursive: true, force: true });
         }
         if (this.db.get(name)?.release === release) {
           if (child && this.supervisor.child(name) !== child) await stopChild(child);
@@ -107,6 +113,15 @@ export class Releases {
         throw asBedrockError(error, "DEPLOY_FAILED", `Check bedrock logs ${name}, fix the archive or dependencies, and redeploy. The previous release is still selected.`, root);
       } finally { await rm(archive, { force: true }); }
     });
+  }
+  // Every preview deploy starts again from production's current data, so its migrations run for real.
+  private async resetPreview(name: string, base: string) {
+    await this.supervisor.stop(name);
+    this.db.remove(name);
+    const data = pebbleDataDir(this.supervisor.dataRoot, name);
+    await rm(data, { recursive: true, force: true });
+    await mkdir(data, { recursive: true, mode: 0o700 });
+    await copyPebbleData(pebbleDataDir(this.supervisor.dataRoot, base), data);
   }
   async rollback(name: string, force = false) {
     return this.exclusive(name, async () => {
@@ -140,9 +155,11 @@ export class Releases {
       return this.record(name);
     });
   }
-  async delete(name: string) {
+  async delete(name: string): Promise<{ name: string; deleted: boolean }> {
     return this.exclusive(name, async () => {
       this.record(name);
+      const preview = isPreview(name) || name.length > 23 ? undefined : previewName(name);
+      if (preview && this.db.get(preview)) await this.delete(preview);
       await this.supervisor.stop(name);
       await rm(join(this.home, "pebbles", name), { recursive: true, force: true });
       await rm(join(this.supervisor.dataRoot, "pebbles", name), { recursive: true, force: true });

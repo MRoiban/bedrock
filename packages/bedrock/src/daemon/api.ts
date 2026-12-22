@@ -12,6 +12,7 @@ import { createConnections } from "./connections";
 import { createSecrets } from "./secrets";
 import type { BuildInfo } from "../version";
 import { daemonFeatures } from "../features";
+import { isPreview, previewName } from "../preview";
 import { tokenHash } from "./db";
 import { validateName } from "../config";
 import { BedrockError, asBedrockError } from "../error";
@@ -153,7 +154,17 @@ export function createApi(db: DaemonDatabase, releases: Releases, supervisor: Su
     else if (request.method === "POST" && url.pathname === "/api/deploy") {
       const name = url.searchParams.get("name") ?? "";
       validateName(name);
+      if (isPreview(name)) throw new BedrockError("INVALID_PEBBLE_NAME", `${name} is reserved for a preview.`, "Run bedrock deploy --preview from the original project.");
       value = await releases.deploy(name, request);
+    }
+    // Its own path: an older daemon answers 404 instead of deploying a preview to production.
+    else if (request.method === "POST" && url.pathname === "/api/preview") {
+      const base = url.searchParams.get("name") ?? "";
+      validateName(base);
+      const name = previewName(base);
+      releases.record(base);
+      const deployed = await releases.deploy(name, request, base);
+      value = { ...deployed, base, url: pebbleOrigin(name), services: Object.values((await Bun.file(join(deployed.release, ".bedrock-idle.json")).json()).services ?? []) };
     } else {
       const match = /^\/api\/pebbles\/([^/]+)(?:\/(logs|start|stop|restart|rollback))?$/.exec(url.pathname);
       if (!match) throw new BedrockError("NOT_FOUND", "Unknown daemon endpoint.", "Use /api/pebbles, /api/deploy, or /api/tokens.");
