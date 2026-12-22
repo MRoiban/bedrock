@@ -1,5 +1,17 @@
 # Work log
 
+## Ledger improvements (2026-12-22)
+Seven owner-picked items plus Comms, one commit each, on `feat/ledger-improvements` (from `fix/recovery-agent-lifecycle`). Nothing deployed or pushed.
+
+- **Comms is now in this repo** (`packages/comms`, owner decision). It was copied from the private standalone project at its `841e93d` and stripped of real domains and account ids. This GitHub repo is public, so a push publishes that code; keep the owner's values in secrets.
+- The live `comms` pebble still runs the standalone project. To move: update the daemon, deploy `packages/comms` over the existing `comms` pebble (same database and migrations), set `COMMS_MAIL_DOMAIN` and `COMMS_CF_ZONE_ID`, which used to be hard-coded, then per caller run `bedrock connect <caller> comms` and replace its copied client with `bedrock/comms`. Connecting reuses the client of the same name and kills its old token, so change caller code and token together. `bedrock-monitor` is the daemon's alert client, not a pebble: leave its token alone. Retire the standalone project only after callers and data are checked.
+- Upgrade the daemon before pebbles that use `bedrock connect`, `sleep` or previews.
+- `database.reader()` helps only when a write awaits something. SQLite calls are synchronous, so a long statement still blocks the pebble's single thread.
+- The mail Worker (`packages/comms/worker`) has its own dependencies and is skipped by the root `bun test`.
+- On this host with load near 50, the "deploys notes" test needs about 55 s of its 60 s limit, nearly all in `bun install`; rerun it alone with a longer limit before calling it a regression.
+- `backup-rollback` and `daemon-suggestions` can fail with `BACKUP_BUSY` on a slow disk: the daemon starts its first scheduled backup right after boot, and the test's own backup collides with it. Not fixed.
+- Full suite split in groups at load 53: 11 failures, 9 of them time limits; all 11 passed when rerun with long limits.
+
 ## Recovery and session retention (2026-12-14)
 
 The agents pebble has its own release. Updating the host alone leaves the old sweeper running. Its additive migration leaves legacy Codex routes unknown. Keep these records until ownership can be established. A deletion refusal must keep the database row. The hourly job reserves a leaf before calling a vendor so concurrent forks cannot race it.
