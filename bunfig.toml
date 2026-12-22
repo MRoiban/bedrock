@@ -1,2 +1,4 @@
 [test]
 preload = ["./packages/bedrock/test/preload.ts"]
+# The mail Worker installs its own dependencies; run its tests with packages/comms/scripts/verify.sh.
+pathIgnorePatterns = ["packages/comms/worker/**"]

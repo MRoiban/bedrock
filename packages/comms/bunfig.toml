@@ -1,0 +1,6 @@
+[serve.static]
+plugins = ["./scripts/browser-dependencies.ts"]
+
+[test]
+# The Worker has its own dependencies and test command.
+pathIgnorePatterns = ["worker/**"]

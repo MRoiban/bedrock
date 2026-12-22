@@ -11,7 +11,9 @@
     "./bundler": "./src/runtime/bundler.ts",
     "./testing": "./src/testing/index.ts",
     "./agents": "./src/agents/index.ts",
-    "./connect": "./src/connect/index.ts"
+    "./connect": "./src/connect/index.ts",
+    "./comms": "./src/comms/index.ts",
+    "./comms-client": "./src/comms/client.ts"
   },
   "bin": {
     "bedrock": "./src/cli/index.ts"

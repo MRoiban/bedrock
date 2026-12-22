@@ -17,6 +17,7 @@ This page is enough for a small change. Read the topic file for the area you tou
 | [Auth](guide/auth.md) | choose `access`, open a public route, issue pebble tokens, or connect MCP clients with OAuth |
 | [Storage](guide/storage.md) | store uploads or files |
 | [Calling another pebble](guide/connections.md) | use data or features of another pebble |
+| [Messages to people](guide/messages.md) | send email, Discord or phone notifications |
 | [Previews](guide/previews.md) | try a change on a copy of live data |
 | [Jobs and sleep](guide/jobs.md) | schedule work, or care when an idle pebble sleeps |
 | [Sockets and services](guide/sockets-and-services.md) | run your own WebSocket protocol or a long-lived resource |

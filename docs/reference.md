@@ -1681,6 +1681,14 @@ without the token. Scoped deploy tokens get 403. The token's metadata holds
 target's `Host` when `BEDROCK_API_URL` is set. Queries and mutations time out after 30 seconds
 unless you pass a signal.
 
+`bedrock/comms` is the client of the `comms` provider pebble (`packages/comms`). It
+wraps the standalone client in `bedrock/comms-client` (also served by the pebble at
+`/client.ts` for apps that are not pebbles) and turns `CommsError` into `BedrockError`, with the
+HTTP status and extra fields in `data`. The provider declares the `caller` profile and
+registers a connected pebble as a client on its first API call, using `ctx.token.caller`. An
+existing client of that name is reused and its previous token stops resolving. Revoked clients
+get `UNKNOWN_CLIENT`.
+
 ### Preview deploys
 
 `bedrock deploy --preview` posts the archive to `POST /api/preview?name=<pebble>` (token

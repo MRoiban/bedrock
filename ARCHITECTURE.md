@@ -61,6 +61,7 @@ Metrics were accepted for all pebbles by owner decision (2026-11-27).
 The owner chose an agents provider pebble (2026-12-05): five pebbles each started agent CLIs themselves. It is a
 pebble shipped in this repository, so the non-goal above stands. Its client, `bedrock/agents`, has one caller so
 far (typewriter); rule 5 applies until a second pebble uses it.
+The owner chose a comms provider pebble (2026-12-22) on the same terms: four pebbles each carried a copy of its client.
 
 ## 4. Stack
 
@@ -142,6 +143,8 @@ The concept budget a pebble author learns, and nothing more:
 | `socket` / `service` | Application WebSockets and long-lived in-process resources |
 | `metrics` | Declared counters, gauges and timings collected by Bedrock |
 | `agents` | Ask the `agents` provider pebble to run an AI agent; pebbles never start agent CLIs |
+| `comms` | Send people messages through the `comms` provider pebble |
+| `connect` | Call another pebble with the token `bedrock connect` made |
 | `tokens` | Per-user bearer tokens for native and scripted clients |
 | `backup.directories` | Opt plain data trees into backups |
 
