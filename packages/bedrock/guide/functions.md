@@ -48,8 +48,11 @@ Drizzle table objects or SQL table names to post-commit sync notifications. Pref
 Queries run inside read-only transactions. Mutations, and by default jobs and custom routes, run
 inside write transactions, serialized within a process. Throwing rolls back SQL
 and storage effects; errors become `BedrockError(code, message, hint)`. Middleware
-executes inside the same transaction. Each call is one slot of the pebble's
-serialized queue, so slow work inside it delays every other database request.
+executes inside the same transaction. Writes share one queue on the pebble's write
+connection; queries, `ctx.read`, file reads and token checks share another on a
+read-only connection. Each call is one slot, so slow work inside it delays
+every other call in that queue. A write that waits never delays reads: until it commits, they see
+the previous data. Do not rely on `TEMP` tables or connection `PRAGMA`s from a write in a query.
 A slot longer than `BEDROCK_SLOW_SLOT_MS` (default 200 ms) logs one warning with
 its kind, name and duration (plus `commit N ms` when the commit dominated);
 repeats of the same name are summarized once a minute. In `bedrock dev`, in tests, and in production with

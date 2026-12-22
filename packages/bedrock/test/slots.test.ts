@@ -151,7 +151,7 @@ test("repeated slow slots of one name log once, then a summary per window; commi
   const { runSlot, recordCommit } = await import("../src/runtime/slots");
   const warn = spyOn(console, "warn").mockImplementation(() => {});
   const options = { pebble: "slots-window", slowMs: 5, strict: false, windowMs: 100 };
-  const slow = (commit = false) => runSlot(options, { kind: "mutation", name: "save" }, async () => {
+  const slow = (commit = false) => runSlot(options, { kind: "mutation", name: "save", queue: "write" }, async () => {
     await Bun.sleep(15);
     if (commit) recordCommit(14);
   });

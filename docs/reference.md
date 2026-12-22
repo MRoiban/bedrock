@@ -2003,8 +2003,15 @@ Custom HTTP routes may set `definePebble({ maxRequestBodySize: bytes })` (positi
 Proxied pebble HTTP requests have no idle timeout, so slow handlers and long streams work; Cloudflare still applies its own ~100-second limit for time to the first response byte.
 
 Queries, mutations, transactional routes and jobs, storage requests and each
-detached `ctx.read`/`ctx.write` run as one slot of the pebble's serialized queue;
-a slot that awaits anything slow holds every other database request. Every slot
+detached `ctx.read`/`ctx.write` run as one slot of a serialized queue. There are
+two: the write queue (mutations, transactional routes and jobs, uploads and
+deletes, `ctx.write`) and the read queue (queries, `ctx.read`, file reads, token
+checks). The read queue has its own read-only SQLite connection, opened on first
+use, so reads run while a write slot is open and see the last committed snapshot.
+SQLite calls themselves are synchronous on one thread: only a slot that awaits
+gives way. A slot that awaits anything slow holds every other call in its queue.
+A live query whose refresh overlaps a commit to a table it newly depends on is read
+again before that save is acknowledged. Every slot
 is timed from when it starts (the previous slot has released) to when it ends.
 A slot longer than `BEDROCK_SLOW_SLOT_MS` (milliseconds, default 200, read when
 the runtime starts) logs one `console.warn` line naming its kind (`query`,

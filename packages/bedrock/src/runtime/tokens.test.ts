@@ -81,13 +81,11 @@ test("last-used writes wait for mutation slots, survive rollback, and are thrott
     const started = new Promise<void>(resolve => { entered = resolve; });
     const held = f.execute.job(async () => { entered(); await new Promise<void>(resolve => { release = resolve; }); });
     await started;
-    let resolved = false;
-    const lookup = f.execute.identify(request(created.token)).then(value => { resolved = true; return value; });
-    await Bun.sleep(1);
-    expect(resolved).toBe(false);
+    // Authentication reads never wait for the held write.
+    expect((await f.execute.identify(request(created.token))).token?.name).toBe("read");
     const flush = f.execute.flushTokens();
     release();
-    await Promise.all([held, lookup, flush]);
+    await Promise.all([held, flush]);
     const first = used();
     expect(first).toBeNumber();
     await f.execute("query", "who", null, request(created.token));

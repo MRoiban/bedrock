@@ -25,6 +25,8 @@ interface Subscription {
   dirty: boolean;
   immediate: number;
   reading?: Promise<void>;
+  /** Tables committed while a refresh runs: its snapshot may predate them. */
+  landed: Set<string>;
 }
 const fail = (code: string, message: string) => new BedrockError(code, message, "Use the documented Bedrock WebSocket protocol.");
 const failure = (error: unknown, code?: string, hint?: string) => {
@@ -68,14 +70,32 @@ export function createSync(execute: ReturnType<typeof createExecutor>, release: 
     for (const table of reads) if (table === "*" || writes.has(table)) return true;
     return false;
   }
+  // Reads do not wait for writes, so a commit can land mid-refresh on a table only the new read set
+  // names. One more read covers it; anything later goes through the usual timer, so writes cannot starve this.
+  async function read(sub: Subscription) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!sub.active) return;
+      sub.landed = new Set();
+      await refresh(sub, !!sub.validated);
+      if (sub.dirty || !intersects(sub.reads, sub.landed)) return;
+    }
+    schedule(sub);
+  }
+  function schedule(sub: Subscription) {
+    sub.dirty = true;
+    if (sub.timer || sub.immediate) return;
+    sub.timer = setTimeout(() => {
+      delete sub.timer;
+      void ensureFresh(sub);
+    }, 16);
+  }
   // Join a queued read. A commit received while it was queued can change its dependencies.
   // Wait only for this save's revision, so continuous writes cannot starve the acknowledgement.
   function ensureFresh(sub: Subscription): Promise<void> | undefined {
     if (!sub.active || !sub.dirty) return sub.reading;
     sub.dirty = false;
     const previous = sub.reading;
-    const read = () => sub.active ? refresh(sub, !!sub.validated) : undefined;
-    const reading = (previous ? previous.then(read) : refresh(sub, !!sub.validated)).finally(() => {
+    const reading = (previous ? previous.then(() => read(sub)) : read(sub)).finally(() => {
       if (sub.reading === reading) delete sub.reading;
     });
     sub.reading = reading;
@@ -85,13 +105,8 @@ export function createSync(execute: ReturnType<typeof createExecutor>, release: 
     if (!writes.size) return;
     for (const subscriptions of sockets.values()) {
       for (const sub of subscriptions.values()) {
-        if (!intersects(sub.reads, writes)) continue;
-        sub.dirty = true;
-        if (sub.timer || sub.immediate) continue;
-        sub.timer = setTimeout(() => {
-          delete sub.timer;
-          void ensureFresh(sub);
-        }, 16);
+        if (sub.reading) for (const table of writes) sub.landed.add(table);
+        if (intersects(sub.reads, writes)) schedule(sub);
       }
     }
   });
@@ -122,7 +137,7 @@ export function createSync(execute: ReturnType<typeof createExecutor>, release: 
             if (typeof message.query !== "string") throw fail("INVALID_MESSAGE", "A subscription needs a query name.");
             if (subscriptions.has(id)) throw fail("DUPLICATE_SUBSCRIPTION", "This subscription id is already in use.");
             if (subscriptions.size >= 100) throw fail("SUBSCRIPTION_LIMIT", "A socket supports at most 100 subscriptions.");
-            const sub: Subscription = { socket, user: socket.data.user, id, query: message.query, args: message.args, reads: new Set(["*"]), active: true, dirty: true, immediate: 0 };
+            const sub: Subscription = { socket, user: socket.data.user, id, query: message.query, args: message.args, reads: new Set(["*"]), active: true, dirty: true, immediate: 0, landed: new Set() };
             subscriptions.set(id, sub);
             await ensureFresh(sub);
           } else if (message.op === "mut") {

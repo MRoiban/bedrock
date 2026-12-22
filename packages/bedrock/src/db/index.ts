@@ -2,7 +2,7 @@ import { pebbleTokens, migrateTokens } from "../runtime/token-schema";
 import { idempotencyMigration } from "../runtime/idempotency";
 import { files, storageMigration } from "../storage/schema";
 import type { Database } from "bun:sqlite";
-import { openWriter } from "./writer";
+import { openReader, openWriter } from "./writer";
 import { checkStartup } from "../backup/swap";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -27,7 +27,8 @@ export function openDatabase(dataDir: string, schema: Record<string, unknown> = 
   try {
     checkStartup(dataDir);
     mkdirSync(resolve(dataDir), { recursive: true });
-    sqlite = openWriter(join(dataDir, "db.sqlite"));
+    const path = join(dataDir, "db.sqlite");
+    sqlite = openWriter(path);
     // NORMAL avoids fsync on most commits (WAL reuse can still sync): WAL still survives process crashes, and power loss can drop only the latest commits.
     sqlite.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
     sqlite.exec(storageMigration);
@@ -41,8 +42,16 @@ export function openDatabase(dataDir: string, schema: Record<string, unknown> = 
     const db = drizzle(sqlite, { schema, logger: tracker });
     const checkpoints = createCheckpoints(sqlite, join(resolve(dataDir), "db.sqlite"));
     // Finalize cached statements so Windows can move or remove the database after close.
-    const closeWriter = () => sqlite!.close(true);
-    return { dataDir, sqlite, db, tracker, tableNames, refreshTracking, checkpoints,
+    // The reader goes first: a read-only connection cannot run SQLite's last-close checkpoint.
+    const closeWriter = () => { reader?.sqlite.close(true); reader = undefined; sqlite!.close(true); };
+    let reader: { sqlite: Database; db: typeof db } | undefined;
+    // Opened on first use, so migrations finish first and tools that never query pay nothing.
+    const openedReader = () => {
+      if (reader) return reader;
+      const connection = openReader(path);
+      return reader = { sqlite: connection, db: drizzle(connection, { schema, logger: tracker }) };
+    };
+    return { dataDir, sqlite, db, reader: openedReader, tracker, tableNames, refreshTracking, checkpoints,
       close() { checkpoints.stop(); closeWriter(); },
       closeAsync(deadline = Date.now() + 500) { return checkpoints.close(closeWriter, deadline); },
     };

@@ -3,7 +3,7 @@ import { BedrockError } from "../error";
 
 export interface SlotOptions {
   pebble: string;
-  /** Warn when one slot holds the write queue longer than this. */
+  /** Warn when one slot holds its queue longer than this. */
   slowMs: number;
   /** Throw NETWORK_IN_SLOT for fetch calls made inside a slot. */
   strict: boolean;
@@ -11,7 +11,7 @@ export interface SlotOptions {
   windowMs?: number;
 }
 
-export interface SlotInfo { kind: string; name: string }
+export interface SlotInfo { kind: string; name: string; queue: "read" | "write" }
 
 interface SlotState { owner: object; strict: boolean; open: boolean; commitMs: number }
 
@@ -40,7 +40,7 @@ function warnSlow(options: SlotOptions, info: SlotInfo, elapsed: number, commitM
   const repeat = repeats.get(key);
   if (repeat) { repeat.count++; repeat.max = Math.max(repeat.max, elapsed); return; }
   const commit = commitMs >= elapsed / 2 ? ` (commit ${commitMs} ms)` : "";
-  console.warn(`${label} held the write queue for ${elapsed} ms${commit} (BEDROCK_SLOW_SLOT_MS=${options.slowMs}). ${commit ? COMMIT_HINT : SLOW_HINT}`);
+  console.warn(`${label} held the ${info.queue} queue for ${elapsed} ms${commit} (BEDROCK_SLOW_SLOT_MS=${options.slowMs}). ${commit ? COMMIT_HINT : SLOW_HINT}`);
   repeats.set(key, { count: 0, max: 0 });
   setTimeout(() => {
     const summary = repeats.get(key)!;
@@ -63,10 +63,10 @@ export function strictSlotsFromEnv(env: Record<string, string | undefined> = pro
 }
 
 export function slotInfo(kind: "query" | "mutation", name: string, internal: boolean, label?: string): SlotInfo {
-  if (!internal) return { kind, name };
-  const mode = kind === "query" ? "read" : "write";
-  if (name === "detached" || name === "storage") return { kind: `${name} ${mode}`, name: label ?? name };
-  return { kind: name, name: label ?? name };
+  const queue = kind === "query" ? "read" : "write";
+  if (!internal) return { kind, name, queue };
+  if (name === "detached" || name === "storage") return { kind: `${name} ${queue}`, name: label ?? name, queue };
+  return { kind: name, name: label ?? name, queue };
 }
 
 export function nestedSlot(owner: object) {
@@ -92,7 +92,7 @@ function guardFetch() {
   const guarded = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
     const slot = shared.slots.getStore();
     // Thrown synchronously so even an unawaited fetch fails the slot.
-    if (slot?.strict && slot.open) throw new BedrockError("NETWORK_IN_SLOT", "fetch() was called inside a query, mutation, job, or route slot, which would block every other write to this pebble.",
+    if (slot?.strict && slot.open) throw new BedrockError("NETWORK_IN_SLOT", "fetch() was called inside a query, mutation, job, or route slot, which would block every other call waiting on that queue.",
       "Move the fetch to a detached route or a service, then use ctx.read/ctx.write only for the database part.");
     return original(input, init);
   }) as typeof fetch;
