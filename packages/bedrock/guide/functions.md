@@ -21,6 +21,7 @@ Part of the [author guide](../AGENTS.md).
 | `services` | Long-lived `service({ start, stop?, stopTimeout?, exclusive? })` definitions by unique name |
 | `backup` | `{ directories: ["workspaces"], exclude?: ["**/node_modules/**"] }` |
 | `jobs` | Map of `job(cron, handler)` definitions |
+| `sleep` | `true` or `false` overrides whether a quiet pebble may [sleep](jobs.md#idle-lifecycle); omit to let Bedrock decide |
 
 `query(fn)`, `query(standardSchema, fn)`, `mutation(fn)`,
 `mutation(standardSchema, fn)`, and `mutation({ args, idempotencyKey?, run })` retain argument/result types. Standard Schema v1

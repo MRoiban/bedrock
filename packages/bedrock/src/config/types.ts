@@ -109,6 +109,9 @@ export interface PebbleConfig<Q extends FunctionMap = FunctionMap, M extends Fun
    * the pebble an OAuth 2.1 provider: true grants `*`, a list offers those profiles as scopes. */
   tokens?: boolean | { profiles?: Record<string, readonly string[]>; oauth?: boolean | readonly string[] };
   backup?: import("./hosting").DirectoryBackup;
+  /** `true` promises that nothing important runs outside requests and jobs, so the pebble may sleep when quiet even if
+   * its code uses timers, fetch or npm packages. `false` keeps it awake. Unset, Bedrock decides from the source. */
+  sleep?: boolean;
   /** HTTP body ceiling in bytes (default 90 MiB, maximum 1 TiB). Stream large custom bodies. */
   maxRequestBodySize?: number;
   web?: string;

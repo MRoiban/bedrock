@@ -959,15 +959,15 @@ $BEDROCK_HOME (default ~/.bedrock)
   Daemon restart preserves idle pebbles asleep; running/restarting pebbles still
   start at boot. Data moves preserve the registry state. Backups read SQLite
   directly and use release backup metadata, so do not wake sleeping pebbles.
-- **Sleep safety is conservative.** Any declared job or service (including an
-  exclusive service) keeps a pebble awake. Immediately before sleep the daemon
+- **Sleep safety is conservative.** Any declared service (including an
+  exclusive service) keeps a pebble awake; jobs do not (see below). Immediately before sleep the daemon
   asks the child over IPC to check pending HTTP requests, WebSockets, queued and
-  detached execution, and unexpired resumable uploads (24-hour expiry). Failure
+  detached execution, running jobs, and unexpired resumable uploads (24-hour expiry). Failure
   or timeout keeps the child awake. Health info supplies job/service names and
-  access policy; `.bedrock-idle.json` beside the release persists these and its
+  access policy; `.bedrock-idle.json` beside the release persists these, job schedules and its
   source eligibility, alongside public-route and backup metadata.
-  Bun currently omits live timers from resource/handle introspection. Therefore
-  eligibility also requires a conservative scan of `pebble.ts` and its static
+  Bun currently omits live timers from resource/handle introspection. Therefore,
+  unless the author sets `sleep`, eligibility also requires a conservative scan of `pebble.ts` and its static
   local imports: unknown imports, dynamic imports, timers, outbound fetch/sockets,
   workers, process/global access, dynamic execution and Bun APIs other than
   `Bun.file` keep it awake, even when only used inside a request handler or comment.
@@ -977,9 +977,18 @@ $BEDROCK_HOME (default ~/.bedrock)
   TypeScript configuration, import aliases and unreadable configurations also
   keep it awake, so preloads/plugins cannot silently introduce background work. This is a
   heuristic for trusted source, not a sandbox or proof against computed/obfuscated
-  access to runtime APIs. No new author option is added. In-memory caches/state
+  access to runtime APIs. `definePebble({ sleep: true })` replaces the scan with the
+  author's promise that nothing important runs outside requests and jobs;
+  `sleep: false` keeps the pebble awake. `sleep: true` with services is
+  `INVALID_CONFIG`. In-memory caches/state
   may be lost; persist durable state in SQLite/files and declare autonomous work
   as a job or service rather than hiding loops at module scope.
+- **The daemon wakes sleeping pebbles for their jobs.** The one-minute sweep
+  starts an idle pebble when a job is due within 90 seconds, using the schedules
+  saved in `.bedrock-idle.json`. The pebble's own scheduler then claims and runs
+  the job, so at-most-once behavior is unchanged. A pebble does not go to sleep
+  when a job is due within the quiet period plus 90 seconds, so one with a job every
+  few minutes stays awake. While the daemon is down no job runs, as before.
 - **Quiet running pebbles hibernate in place on supported Linux hosts.** The
   production daemon detects a writable, delegated cgroup v2 memory controller
   at startup; missing support (including development mode) logs one disable line
@@ -1723,7 +1732,7 @@ spans with no start/success evidence as missing without walking every minute;
 even a long empty backlog therefore needs only one step per job. Dense evidence
 continues over subsequent sweeps/restarts, keeping one incident for the gap;
 no old backlog window is discarded and no executions are replayed.
-Intentionally idle/stopped pebbles have no expected-run pages. Removed jobs and
+Stopped pebbles have no expected-run pages; idle ones do, because the daemon wakes them for their jobs. Removed jobs and
 pebbles resolve their obsolete incidents on the next sweep.
 
 Criticality belongs to the **host config**, using existing job names, with no new

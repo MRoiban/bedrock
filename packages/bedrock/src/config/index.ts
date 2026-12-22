@@ -56,6 +56,8 @@ export function definePebble<const P extends PebbleConfig>(config: P): P {
     if (definition.stopTimeout !== undefined && (!Number.isSafeInteger(definition.stopTimeout) || definition.stopTimeout <= 0)) throw new BedrockError("INVALID_SERVICE", `Invalid stopTimeout for ${name}.`, "Use a positive integer in milliseconds; the shared service deadline is capped at 30000 ms.");
   }
   validateDirectories(config.backup);
+  if (config.sleep !== undefined && typeof config.sleep !== "boolean") throw new BedrockError("INVALID_CONFIG", "Invalid sleep option.", "Use sleep: true, sleep: false, or omit it.");
+  if (config.sleep && Object.keys(config.services ?? {}).length) throw new BedrockError("INVALID_CONFIG", "A pebble with services cannot sleep.", "Services run for as long as the pebble does. Remove sleep: true, or replace the service with a job.");
   const tableNames = new Set<string>();
   for (const table of Object.values(config.schema ?? {})) if (is(table, Table)) {
     const name = getTableName(table);

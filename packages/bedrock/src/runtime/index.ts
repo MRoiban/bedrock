@@ -105,7 +105,7 @@ export async function startPebble(options: StartPebbleOptions) {
     if (oauth) Object.assign(routes, oauth.oauthRoutes(pebble, execute));
     routes["/_bedrock/files/*"] = files.handle;
     routes[`${animaPrefix}*`] = createAnimaHandler(dir);
-    routes["/_bedrock/health"] = { GET: () => Response.json({ ok: true, metrics: pebble.metrics ?? {}, exclusive_services: services.exclusiveNames, name: pebble.name, access: pebble.access ?? "public", stopTimeout: services.stopTimeout, public_routes: publicRouteKeys(pebble.routes), oauth: oauthScopes(pebble) !== null, backup: pebble.backup ?? null, jobs: Object.keys(pebble.jobs ?? {}), job_schedules: Object.entries(pebble.jobs ?? {}).map(([name, job]) => ({ name, cron: job.cron })), services: Object.keys(pebble.services ?? {}) }) };
+    routes["/_bedrock/health"] = { GET: () => Response.json({ ok: true, metrics: pebble.metrics ?? {}, exclusive_services: services.exclusiveNames, name: pebble.name, access: pebble.access ?? "public", stopTimeout: services.stopTimeout, public_routes: publicRouteKeys(pebble.routes), oauth: oauthScopes(pebble) !== null, backup: pebble.backup ?? null, sleep: pebble.sleep ?? null, jobs: Object.keys(pebble.jobs ?? {}), job_schedules: Object.entries(pebble.jobs ?? {}).map(([name, job]) => ({ name, cron: job.cron })), services: Object.keys(pebble.services ?? {}) }) };
     routes["/_bedrock/q/:name"] = { POST: functionHandler(execute, "query") };
     routes["/_bedrock/m/:name"] = { POST: functionHandler(execute, "mutation") };
     routes["/_bedrock/*"] = () => Response.json({ ok: false, error: new BedrockError("NOT_FOUND", "Unknown Bedrock endpoint.", "Use POST /_bedrock/q/<name> or /_bedrock/m/<name>.").toJSON() }, { status: 404 });
@@ -163,7 +163,7 @@ export async function startPebble(options: StartPebbleOptions) {
         return { state: services.ready() ? "ready" as const : "degraded" as const };
       }, stopTimeout: services.stopTimeout, db: database.db, execute, jobs,
       async canIdle() {
-        return !Object.keys(pebble.jobs ?? {}).length && !Object.keys(pebble.services ?? {}).length
+        return !jobs.busy() && !Object.keys(pebble.services ?? {}).length
           && !server.pendingRequests && !server.pendingWebSockets && !execute.pending() && !await files.active();
       },
       stop() {

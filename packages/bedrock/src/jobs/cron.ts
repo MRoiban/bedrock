@@ -32,3 +32,18 @@ export function parseCron(expression: string) {
   };
   return Object.assign((date: Date) => matchesDay(date) && sets[0]!.has(date.getMinutes()) && sets[1]!.has(date.getHours()), { matchesDay });
 }
+
+/** The first matching minute after `after`, or MAX_SAFE_INTEGER for a date that never comes. */
+export function nextRun(cron: string, after: number) {
+  const matches = parseCron(cron);
+  let time = (Math.floor(after / 60000) + 1) * 60000;
+  // Leap days can be eight years apart around a non-leap century.
+  const end = time + 9 * 366 * 86400000;
+  while (time < end) {
+    const date = new Date(time);
+    if (matches(date)) return time;
+    if (!matches.matchesDay(date)) time = date.setHours(24, 0, 0, 0);
+    else time += 60000;
+  }
+  return Number.MAX_SAFE_INTEGER;
+}

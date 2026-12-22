@@ -1,26 +1,14 @@
 import { BedrockError } from "../../error";
-import { parseCron } from "../../jobs/cron";
+import { nextRun } from "../../jobs/cron";
 import type { JobEvent, PebbleCheck } from "./model";
 import type { AlertStore } from "./store";
 interface Deadline { pebble: string; name: string; cron: string; release: string; due: number }
-export function nextRun(cron: string, after: number) {
-  const matches = parseCron(cron);
-  let time = (Math.floor(after / 60000) + 1) * 60000;
-  // Leap days can be eight years apart around a non-leap century.
-  const end = time + 9 * 366 * 86400000;
-  while (time < end) {
-    const date = new Date(time);
-    if (matches(date)) return time;
-    if (!matches.matchesDay(date)) time = date.setHours(24, 0, 0, 0);
-    else time += 60000;
-  }
-  return Number.MAX_SAFE_INTEGER;
-}
+export { nextRun };
 export class JobDeadlines {
   constructor(private store: AlertStore, private critical: { [pebble: string]: string[] }) {}
   register(pebble: PebbleCheck) {
     const db = this.store.db;
-    if (pebble.status === "idle" || pebble.status === "stopped") {
+    if (pebble.status === "stopped") {
       db.query("DELETE FROM jobs WHERE pebble=?").run(pebble.name);
       return;
     }
@@ -67,7 +55,7 @@ export class JobDeadlines {
     const evidence = db.query<{ scheduled: number }, [string, string, number, number]>("SELECT scheduled FROM runs WHERE pebble=? AND job=? AND scheduled>=? AND scheduled<? AND state IN ('started','succeeded') ORDER BY scheduled LIMIT 1");
     for (const job of db.query<Deadline, []>("SELECT * FROM jobs ORDER BY due").all()) {
       const pebble = pebbles.find(p => p.name === job.pebble);
-      if (!pebble || ["idle", "stopped"].includes(pebble.status)) continue;
+      if (!pebble || pebble.status === "stopped") continue;
       const overdue = db.query("SELECT 1 FROM runs r WHERE pebble=? AND job=? AND state='started' AND at<? AND NOT EXISTS(SELECT 1 FROM runs x WHERE x.run=r.run AND x.state IN ('succeeded','failed','interrupted')) LIMIT 1").get(job.pebble, job.name, now - 600000);
       if (overdue) this.store.condition(job.pebble, "critical-job", true, job.name, this.isCritical(job.pebble, job.name));
       let due = job.due, missed = false;

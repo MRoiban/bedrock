@@ -86,7 +86,9 @@ export class Alerts {
           if (supervisor.child(record.name) !== child) { child = supervisor.child(record.name); readiness = "starting"; }
         }
         this.readiness.set(record.name, { state: readiness, observed_at: Date.now() });
-        pebbles.push({ name: record.name, status: record.status, release: record.release, readiness, ...(child?.jobSchedules ? { jobs: child.jobSchedules } : {}) });
+        pebbles.push({ name: record.name, status: record.status, release: record.release, readiness, ...(child?.jobSchedules ? { jobs: child.jobSchedules }
+          // A sleeping pebble is woken for its jobs, so they are still expected to run.
+          : record.status === "idle" ? { jobs: await supervisor.sleepingJobs(record.release) } : {}) });
       }
     };
     await Promise.all([work(), work()]);

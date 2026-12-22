@@ -21,6 +21,7 @@ import { PebbleLogs } from "./logs";
 import { pebbleDataDir } from "./config";
 import { CONTROL_VERSION } from "../runtime/protocol";
 import { routingProblem } from "../runtime/routing";
+import { nextRun } from "../jobs/cron";
 import { bunConfigArgs } from "../runtime/bundler";
 
 export type ExclusiveServices = "none" | "running" | "failed";
@@ -67,6 +68,8 @@ export const REPLACE_READY_MS = 15_000;
 /** Boot, wake and crash recovery have nothing to fall back to: on a cold, busy disk patience beats a retry loop. */
 export const START_READY_MS = 60_000;
 const BOOT_STARTS = 4;
+/** Longer than the one-minute sweep, so a sleeping pebble is always up before its job is due. */
+const JOB_LEAD_MS = 90_000;
 
 export const restartTiming = { baseMs: 250, fastCapMs: 30000, capMs: 300000, stableMs: 600000, now: Date.now, random: Math.random };
 
@@ -175,11 +178,28 @@ export class Supervisor {
     try { return await work; }
     finally { if (state.waking === work) delete state.waking; this.launches.delete(work); }
   }
+  /** Job schedules saved with a release; its child is not running to ask. */
+  async sleepingJobs(release: string): Promise<JobSchedule[]> {
+    const saved = await Bun.file(join(release, ".bedrock-idle.json")).json().catch(() => null);
+    return Array.isArray(saved?.job_schedules) ? saved.job_schedules : [];
+  }
+  private jobDueWithin(schedules: JobSchedule[], ms: number) {
+    const now = this.timing.now();
+    return schedules.some(({ cron }) => nextRun(cron, now) - now <= ms);
+  }
+  // The pebble's own scheduler runs the job; the daemon only makes sure it is awake for that minute.
+  async wakeForJobs() {
+    for (const record of this.db.list()) {
+      if (record.status !== "idle" || !this.jobDueWithin(await this.sleepingJobs(record.release), JOB_LEAD_MS)) continue;
+      void this.ensure(record.name).catch(() => { /* Crash supervision reports and retries failed wakes. */ });
+    }
+  }
   private sweeping = false;
   private async sweepQuiet() {
     if (this.sweeping || this.stopping) return;
     this.sweeping = true;
     try {
+      await this.wakeForJobs();
       await this.sweepIdle();
       for (const [name, state] of this.states) {
         const child = state.child;
@@ -201,6 +221,8 @@ export class Supervisor {
     for (const [name, state] of this.states) {
       const child = state.child;
       if (this.stopping || state.sleeping || !child?.idleSafe || child.devSource || child.requests || Date.now() - child.lastActive < this.idleMs) continue;
+      // Sleeping just before a job would only trade a quiet process for a restart.
+      if (this.jobDueWithin(child.jobSchedules ?? [], JOB_LEAD_MS + this.idleMs)) continue;
       if ([...this.requests.values()].some(request => request.child === child)) continue;
       const generation = state.generation;
       try {
@@ -355,9 +377,9 @@ export class Supervisor {
       validateMetrics(info.metrics); child.metrics = info.metrics ?? {};
       if (Object.keys(child.metrics!).length) void this.telemetry?.declareCustom(name, child.metrics!).catch(() => this.telemetry?.drop(name, "custom_declaration"));
       const declarations = { jobs: info.jobs, services: info.services };
-      child.idleSafe = !this.dev && Object.values(declarations).every(names => Array.isArray(names) && names.length === 0) && await idleSourceSafe(release);
+      child.idleSafe = !this.dev && Array.isArray(info.services) && info.services.length === 0 && info.sleep !== false && (info.sleep === true || await idleSourceSafe(release));
       if (!devSource) {
-        await Bun.write(join(release, ".bedrock-idle.json"), JSON.stringify({ ...declarations, metrics: child.metrics, safe: child.idleSafe, access }));
+        await Bun.write(join(release, ".bedrock-idle.json"), JSON.stringify({ ...declarations, job_schedules: child.jobSchedules, metrics: child.metrics, safe: child.idleSafe, access }));
         await Bun.write(join(release, ".bedrock-public-routes.json"), JSON.stringify(publicRoutes));
         // Backups read this instead of importing pebble code into the daemon.
         await Bun.write(join(release, ".bedrock-backup.json"), JSON.stringify(info.backup ?? null));

@@ -42,7 +42,7 @@ without a reply. Service-token operations use the same channel. Unknown
 
 ## Idle lifecycle
 
-Production pebbles without background work may sleep after 15 quiet minutes.
+Production pebbles without services may sleep after 15 quiet minutes.
 `bedrock status`, the API and dashboard show `idle`, with no child process. The
 next HTTP request, WebSocket upgrade or daemon operation needing the child waits
 for a shared, health-checked start. Idle pebbles remain asleep across daemon
@@ -58,10 +58,11 @@ after a long quiet period can take tens of milliseconds as pages fault back.
 There is nothing to configure. Development mode never hibernates.
 
 **In-memory state and caches disappear on sleep.** Keep durable state in SQLite
-or files. Any declared `job` or `service`, including an exclusive service, keeps
-the process awake: use a job for scheduled work and a service for continuous
-background resources. Do not use a dummy service just to retain a cache or hide
-background loops at module scope. No keep-awake option is needed.
+or files. Any declared `service`, including an exclusive one, keeps the process
+awake. Jobs do not: the daemon wakes a sleeping pebble about a minute before a
+job is due, and does not let it sleep when one is due soon. Use a job for
+scheduled work and a service for continuous background resources. Do not hide
+background loops at module scope.
 
 Open sync/application WebSockets, active HTTP uploads/response streams, queued
 and detached work, IPC calls and unexpired resumable uploads prevent sleep.
@@ -71,3 +72,16 @@ dynamic APIs and unknown dependencies keep it running, including uses inside
 handlers or comments; only `bedrock` and `node:path`/`path` external imports are
 trusted. This heuristic favors leaving uncertain code awake. Do not rely on the
 heuristic to declare background work: model it as a job or service.
+
+When the scan is wrong about your pebble, say so:
+
+```ts
+definePebble({ name: "notes", sleep: true })
+```
+
+- `sleep: true` promises that nothing important runs outside requests and jobs,
+  so timers, `fetch` and npm packages no longer keep the pebble awake. Timers
+  stop and module-level state is lost whenever it sleeps. It cannot be combined
+  with `services` (`INVALID_CONFIG`).
+- `sleep: false` keeps the pebble awake, for example for a cache that is slow to rebuild.
+- Leave it out to let Bedrock decide.
