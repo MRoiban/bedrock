@@ -1,13 +1,15 @@
 import { expect, test } from "bun:test";
-import { isAbsolute } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { authorGuide, commandJSON, overviewJSON, renderCommandHelp, renderOverview, renderTopicHelp, topicJSON, usageSynopses } from "./help";
 import type { CommandSpec, Group } from "./spec";
+
+const observability = join(dirname(authorGuide), "guide/observability.md");
 
 const logs: CommandSpec = {
   name: "logs", summary: "Read logs", description: "Read or follow retained pebble logs.", group: "observe", remote: true,
   args: [{ name: "pebble", required: true, summary: "Deployed pebble" }],
   flags: [{ name: "--follow", short: "-f", summary: "Follow new logs" }, { name: "--since", value: "<age>", summary: "Read recent logs" }, { name: "--step", value: "<step>", choices: ["1m", "1h", "1d"], summary: "Rollup size" }],
-  examples: [{ run: "bedrock logs notes -f", summary: "Follow notes" }], docs: ["AGENTS.md#error-tracking"],
+  examples: [{ run: "bedrock logs notes -f", summary: "Follow notes" }], docs: ["guide/observability.md#error-tracking"],
 };
 const tree: readonly CommandSpec[] = [
   ...(["server", "access", "cli", "build", "ship"] as Group[]).map(group => ({ name: group, group, summary: `${group} summary` })),
@@ -48,7 +50,7 @@ test("command help includes arguments, ordered options, choices, examples and ab
   expect(options.indexOf("--token")).toBeLessThan(options.indexOf("--json"));
   expect(options.indexOf("--json")).toBeLessThan(options.indexOf("-h, --help"));
   expect(text).toContain("Examples\n   bedrock logs notes -f  Follow notes");
-  expect(text).toEndWith(`See also\n   ${authorGuide}#error-tracking`);
+  expect(text).toEndWith(`See also\n   ${observability}#error-tracking`);
   expect(renderCommandHelp(["logs"], logs, true)).toContain("\x1b[1mOptions\x1b[0m");
 });
 
@@ -75,7 +77,7 @@ test("JSON overview returns the recursively visible tree, topics and shared flag
 
 test("JSON command preserves the usage/description contract and all structured fields", () => {
   const value = commandJSON(["logs"], logs);
-  expect(value).toMatchObject({ command: "logs", usage: usageSynopses(["logs"], logs)[0], description: logs.description, summary: logs.summary, args: logs.args, examples: logs.examples, docs: [`${authorGuide}#error-tracking`], subcommands: [] });
+  expect(value).toMatchObject({ command: "logs", usage: usageSynopses(["logs"], logs)[0], description: logs.description, summary: logs.summary, args: logs.args, examples: logs.examples, docs: [`${observability}#error-tracking`], subcommands: [] });
   expect(value.flags.map(flag => flag.name)).toEqual(["--follow", "--since", "--step", "--url", "--token", "--json", "--help"]);
   expect(commandJSON(["alerts"], tree.find(spec => spec.name === "alerts")!).description).toBe("Manage alerts");
 });

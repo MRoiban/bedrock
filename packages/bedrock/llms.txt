@@ -1,6 +1,6 @@
 # Bedrock
 
-> Bedrock is a personal cloud for small TypeScript apps called pebbles. Bun runs each pebble in its own process, with SQLite, Google login, reactive queries, file storage, jobs, application sockets and services. Use the shipped AGENTS.md as the complete pebble author guide.
+> Bedrock is a personal cloud for small TypeScript apps called pebbles. Bun runs each pebble in its own process, with SQLite, Google login, reactive queries, file storage, jobs, application sockets and services. Start with the shipped AGENTS.md, then read only the guide/ topic you need.
 
 ## Minimal pebble.ts
 
@@ -19,27 +19,27 @@ export default definePebble({
 ## Author guide
 
 - [A complete pebble](AGENTS.md#a-complete-pebble): runnable example, setup and `link:` dependencies.
-- [Configuration and functions](AGENTS.md#configuration-and-functions): config, context and HTTP functions.
-- [Idempotency](AGENTS.md#idempotency): idempotency keys and safe mutation retries.
-- [Errors](AGENTS.md#errors): structured error data and HTTP status mapping.
-- [Schema and migrations](AGENTS.md#schema-and-migrations): database changes, rollback and detached work.
-- [Public HTTP routes](AGENTS.md#public-http-routes): anonymous HTTP handlers on protected pebbles.
-- [Authentication, authorization and trust](AGENTS.md#authentication-authorization-and-trust): access policies and pebble tokens.
-- [OAuth for MCP connectors](AGENTS.md#oauth-for-mcp-connectors-and-other-apps): let claude.ai, ChatGPT and native apps act as a user.
-- [Live queries and explicit invalidation](AGENTS.md#live-queries-and-explicit-invalidation): subscriptions and write tracking.
-- [Storage](AGENTS.md#storage): buckets, uploads and file policies.
-- [Jobs](AGENTS.md#jobs): cron and manual runs.
-- [AI agents](AGENTS.md#ai-agents): run Codex, Claude or Antigravity through the provider pebble.
-- [Composition](AGENTS.md#composition): share schema/routes/jobs/sockets/services maps.
-- [Application sockets and long-lived services](AGENTS.md#application-sockets-and-long-lived-services): protocols and lifecycle.
-- [Browser client and React](AGENTS.md#browser-client-and-react): client, hooks, UI and release freshness.
-- [Host operations and backups](AGENTS.md#host-operations-and-backups): install, doctor, deploy, tunnel, service and recovery.
-- [Error tracking](AGENTS.md#error-tracking): default capture, private maps, issue commands and digest transitions.
-- [Custom metrics](AGENTS.md#custom-metrics).
-- [Daemon telemetry](AGENTS.md#daemon-telemetry): status, RED/resource rollups and searchable logs.
-- [Readiness and alerting](AGENTS.md#readiness-and-alerting).
-- [Secrets, scoped deploy tokens and service tokens](AGENTS.md#secrets-scoped-deploy-tokens-and-service-tokens): credentials and delegated administration.
-- [Testing your pebble](AGENTS.md#testing-your-pebble).
+- [Configuration and functions](guide/functions.md#configuration-and-functions): config, context and HTTP functions.
+- [Idempotency](guide/functions.md#idempotency): idempotency keys and safe mutation retries.
+- [Errors](guide/functions.md#errors): structured error data and HTTP status mapping.
+- [Schema and migrations](guide/database.md#schema-and-migrations): database changes, rollback and detached work.
+- [Public HTTP routes](guide/auth.md#public-http-routes): anonymous HTTP handlers on protected pebbles.
+- [Authentication, authorization and trust](guide/auth.md#authentication-authorization-and-trust): access policies and pebble tokens.
+- [OAuth for MCP connectors](guide/auth.md#oauth-for-mcp-connectors-and-other-apps): let claude.ai, ChatGPT and native apps act as a user.
+- [Live queries and explicit invalidation](guide/database.md#live-queries-and-explicit-invalidation): subscriptions and write tracking.
+- [Storage](guide/storage.md#storage): buckets, uploads and file policies.
+- [Jobs](guide/jobs.md#jobs): cron and manual runs.
+- [AI agents](guide/ai-agents.md#ai-agents): run Codex, Claude or Antigravity through the provider pebble.
+- [Composition](guide/functions.md#composition): share schema/routes/jobs/sockets/services maps.
+- [Application sockets and long-lived services](guide/sockets-and-services.md#application-sockets-and-long-lived-services): protocols and lifecycle.
+- [Browser client and React](guide/client.md#browser-client-and-react): client, hooks, UI and release freshness.
+- [Host operations and backups](guide/operations.md#host-operations-and-backups): install, doctor, deploy, tunnel, service and recovery.
+- [Error tracking](guide/observability.md#error-tracking): default capture, private maps, issue commands and digest transitions.
+- [Custom metrics](guide/observability.md#custom-metrics).
+- [Daemon telemetry](guide/observability.md#daemon-telemetry): status, RED/resource rollups and searchable logs.
+- [Readiness and alerting](guide/observability.md#readiness-and-alerting).
+- [Secrets, scoped deploy tokens and service tokens](guide/credentials.md#secrets-scoped-deploy-tokens-and-service-tokens): credentials and delegated administration.
+- [Testing your pebble](guide/testing.md#testing-your-pebble).
 - [Common mistakes](AGENTS.md#common-mistakes): author checks.
 
 ## Key CLI commands
@@ -58,4 +58,4 @@ bedrock secrets set hello API_TOKEN --restart
 bedrock rollback hello
 ```
 
-- [CLI usage](AGENTS.md#host-operations-and-backups): help, suggestions, exit codes, completion.
+- [CLI usage](guide/operations.md#host-operations-and-backups): help, suggestions, exit codes, completion.

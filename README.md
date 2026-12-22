@@ -182,7 +182,7 @@ and notify live queries automatically after commit. `invalidate()` is only
 needed for raw SQL via `$client` or writes outside bedrock; notify external
 writes from a mutation, job, or route. Prefer registered Drizzle table objects
 (`ctx.invalidate([items])`); SQL names (`ctx.invalidate(["items"])`) also work.
-See the [author reference](packages/bedrock/AGENTS.md#live-queries-and-explicit-invalidation)
+See the [author reference](packages/bedrock/guide/database.md#live-queries-and-explicit-invalidation)
 for the raw SQL escape hatch.
 
 ## Application hosts
@@ -206,7 +206,7 @@ Add `backup: { directories: ["workspaces"], exclude: ["**/node_modules/**"] }`
 to preserve plain data trees through the disk/R2 backup commands. Snapshots are
 best effort while live; symlinks are skipped. In-memory sessions do not survive
 a deployment. Editors can veto stale-tab reload indefinitely with
-`createClient({ beforeReload: () => !dirty })`. See [the author guide](packages/bedrock/AGENTS.md#application-sockets-and-long-lived-services)
+`createClient({ beforeReload: () => !dirty })`. See [the author guide](packages/bedrock/guide/sockets-and-services.md#application-sockets-and-long-lived-services)
 for lifecycle, browser connections and typed contexts.
 
 ## Operations

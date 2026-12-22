@@ -2466,7 +2466,7 @@ against end users and the internet, not hostile creators.
 - Every CLI command supports `--json` (machine-readable output, one JSON object on stdout, except doctor returns its checks array) and is idempotent.
 - Errors are typed (`BedrockError` with `code`, `message`, `hint`) — the hint says how to fix it.
 - `bedrock dev` runs the full stack locally (daemon + pebble + fake auth) at `http://<pebble>.localhost:<port>`.
-- The package ships the complete author guide `AGENTS.md` and a short `llms.txt` index.
+- The package ships the author guide (`AGENTS.md`, plus one file per topic in `guide/`) and a short `llms.txt` index.
 - Destructive commands such as `bedrock rm` and `bedrock backup restore` require `--yes`.
 
 ### CLI usage

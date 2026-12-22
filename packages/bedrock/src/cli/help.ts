@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { commands } from "./commands";
 import { commandAt, flagsFor, visibleCommands } from "./registry";
 import { globalFlags, remoteFlags, type CommandSpec, type FlagSpec, type Group } from "./spec";
@@ -114,7 +114,7 @@ function helpForm(spec: CommandSpec): CommandSpec {
 }
 
 function docPaths(spec: CommandSpec) {
-  return (spec.docs ?? []).map(doc => `${authorGuide}${doc.includes("#") ? doc.slice(doc.indexOf("#")) : ""}`);
+  return (spec.docs ?? []).map(doc => resolve(dirname(authorGuide), doc));
 }
 
 export function renderCommandHelp(path: readonly string[], spec: CommandSpec, color = false) {

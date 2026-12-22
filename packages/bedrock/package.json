@@ -18,6 +18,7 @@
   "files": [
     "src",
     "AGENTS.md",
+    "guide",
     "llms.txt"
   ],
   "dependencies": {

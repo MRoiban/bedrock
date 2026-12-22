@@ -171,5 +171,5 @@ credentials kept out of other pebbles' environments.
 - Errors are `BedrockError(code, message, hint)`; the hint says how to fix it.
 - `bedrock dev` runs the full stack locally with fake auth; agents can test auth
   flows without credentials.
-- The package ships `AGENTS.md` (the complete author guide) and `llms.txt` (a short index).
+- The package ships `AGENTS.md` (the author guide, with one file per topic in `guide/`) and `llms.txt` (a short index).
 - Destructive commands require `--yes`.

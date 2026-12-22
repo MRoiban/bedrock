@@ -58,7 +58,7 @@ export interface CommandSpec {
   /** Hand-written synopsis lines (without "bedrock <path>") when the generated one would mislead. */
   usage?: readonly string[];
   examples?: readonly Example[];
-  /** Section anchors in the shipped author guide, e.g. "AGENTS.md#error-tracking". */
+  /** Sections of the shipped author guide, relative to the package, e.g. "guide/observability.md#error-tracking". */
   docs?: readonly string[];
   /** Internal commands (e.g. __dev_worker): runnable, never listed, suggested or completed. */
   hidden?: boolean;

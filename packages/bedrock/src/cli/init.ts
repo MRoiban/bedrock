@@ -43,7 +43,7 @@ Export Drizzle tables from pebble.ts. Run bedrock db generate after schema chang
 Use bedrock db new <name> for renames and backfills. Run bedrock db check before committing; bedrock db plan shows pending SQL.
 Run bun install, then bun run dev. Data lives in .bedrock/; never commit it.
 Bedrock packages are link: dependencies, so copies and git worktrees of this pebble install anywhere; never change them to file: paths.
-Read node_modules/bedrock/llms.txt for the index and node_modules/bedrock/AGENTS.md for the complete API, jobs, auth, storage, sync, client/react, and @bedrock/ui.
+Read node_modules/bedrock/llms.txt for the index and node_modules/bedrock/AGENTS.md for the guide; it points to one file per topic (jobs, auth, storage, sync, client/react, @bedrock/ui). Read only the topics you touch.
 All CLI commands support --json. Never open real ~/.bedrock in tests.
 `,
     ".gitignore": "node_modules/\n.bedrock/\n",
@@ -167,7 +167,7 @@ Bedrock packages are link: dependencies, so copies and git worktrees of this peb
 Hooks run inside BedrockProvider. useQuery subscribes live; writes use useMutation.
 UploadButton uploads immediately; keep the attachment id for the next mutation.
 Use document.documentElement.dataset.theme = "light" or "dark" to change Onyx tokens.
-Read node_modules/bedrock/llms.txt for the index and node_modules/bedrock/AGENTS.md for the full author API and common mistakes.
+Read node_modules/bedrock/llms.txt for the index and node_modules/bedrock/AGENTS.md for the guide and common mistakes; it points to one file per topic. Read only the topics you touch.
 Commit migrations/*.sql (there is no meta/); use bedrock db new <name> for renames and backfills.
 Run bun run typecheck and bedrock db check before deploying. Never commit .bedrock/.
 `,
