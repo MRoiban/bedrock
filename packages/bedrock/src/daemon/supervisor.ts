@@ -62,6 +62,12 @@ export async function retireChild(child: Child) {
   await stopChild(child);
 }
 
+/** A deploy keeps its old release serving, so a slow candidate fails fast. */
+export const REPLACE_READY_MS = 15_000;
+/** Boot, wake and crash recovery have nothing to fall back to: on a cold, busy disk patience beats a retry loop. */
+export const START_READY_MS = 60_000;
+const BOOT_STARTS = 4;
+
 export const restartTiming = { baseMs: 250, fastCapMs: 30000, capMs: 300000, stableMs: 600000, now: Date.now, random: Math.random };
 
 export class Supervisor {
@@ -75,7 +81,13 @@ export class Supervisor {
   private loggers = new Map<string, PebbleLogs>();
   private stopping = false;
   private restoring = new Map<string, Promise<void>>();
-  joinRestore(name: string) { return this.restoring.get(name); }
+  private bootQueue: string[] = [];
+  /** Waits for a pebble's boot start and moves it to the front of the queue: someone wants it now. */
+  joinRestore(name: string) {
+    const index = this.bootQueue.indexOf(name);
+    if (index > 0) this.bootQueue.unshift(...this.bootQueue.splice(index, 1));
+    return this.restoring.get(name);
+  }
   private launches = new Set<Promise<unknown>>();
   private idleTimer?: ReturnType<typeof setInterval>;
   constructor(readonly home: string, readonly db: DaemonDatabase, private readonly master: string, readonly creators: string[] = [], readonly dev = false, readonly dataRoot = home, private readonly idleMs = QUIET_MEMORY_MS, private readonly timing = restartTiming, private readonly cgroups?: PebbleCgroups, private readonly hibernateMs = QUIET_MEMORY_MS, readonly telemetry?: Telemetry) {
@@ -148,7 +160,7 @@ export class Supervisor {
       if (this.stopping || state.generation !== generation) return;
       state.child = child;
       this.crashed(name, child);
-    }).then(async child => {
+    }, START_READY_MS).then(async child => {
       if (this.stopping || state.generation !== generation || this.db.get(name)?.release !== record.release || this.db.get(name)?.status !== "idle") {
         await stopChild(child);
         return this.child(name);
@@ -220,7 +232,7 @@ export class Supervisor {
   }
   devOptions: { dataDir?: string; cron?: boolean } = {};
 
-  async launch(name: string, release: string, devSource = false, onFailure?: (child: Child) => void): Promise<Child> {
+  async launch(name: string, release: string, devSource = false, onFailure?: (child: Child) => void, readyMs = REPLACE_READY_MS): Promise<Child> {
     if (!devSource) checkStartup(pebbleDataDir(this.dataRoot, name));
     const state = this.state(name);
     const current = this.child(name);
@@ -229,13 +241,13 @@ export class Supervisor {
     if (current && current.process.exitCode === null || state.launching || candidate) assertConcurrentWalSafe(this.db.db);
     state.launching = (state.launching ?? 0) + 1;
     try {
-      const child = await this.spawnChild(name, release, devSource, onFailure);
+      const child = await this.spawnChild(name, release, devSource, onFailure, readyMs);
       (state.candidates ??= new Set()).add(child);
       void child.process.exited.then(() => state.candidates?.delete(child));
       return child;
     } finally { state.launching!--; }
   }
-  private async spawnChild(name: string, release: string, devSource: boolean, onFailure?: (child: Child) => void): Promise<Child> {
+  private async spawnChild(name: string, release: string, devSource: boolean, onFailure: ((child: Child) => void) | undefined, readyMs: number): Promise<Child> {
     const problem = routingProblem(Bun.version);
     if (problem) throw problem;
     const started = this.timing.now();
@@ -322,7 +334,7 @@ export class Supervisor {
       const value = await Promise.race([
         readiness,
         processChild.exited.then(() => { throw new BedrockError("PEBBLE_START_FAILED", `${name} exited before it was ready.`, `Check bedrock logs ${name}; fix its code or migrations and redeploy.`); }),
-        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new BedrockError("HEALTH_TIMEOUT", `${name} did not start within 15 seconds.`, `Check bedrock logs ${name} and remove blocking startup work.`)), 15000); }),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new BedrockError("HEALTH_TIMEOUT", `${name} did not start within ${readyMs / 1000} seconds.`, `Check bedrock logs ${name} and remove blocking startup work.`)), readyMs); }),
       ]);
       if (value.name !== name || !Number.isInteger(value.port) || value.port < 1) throw new BedrockError("PEBBLE_NAME_MISMATCH", "Deployed pebble name does not match the requested name.", "Use the name from definePebble in the deploy request.");
       child.port = value.port;
@@ -416,7 +428,7 @@ export class Supervisor {
     state.timer = setTimeout(() => {
       delete state.timer;
       delete state.nextRetryAt;
-      const work = this.launch(name, release, devSource).then(async next => {
+      const work = this.launch(name, release, devSource, undefined, START_READY_MS).then(async next => {
         if (this.stopping || state.generation !== generation || (!devSource && !["restarting", "crashed"].includes(this.db.get(name)?.status ?? ""))) return stopChild(next);
         this.activate(name, next, false);
         this.db.status(name, "running");
@@ -444,7 +456,7 @@ export class Supervisor {
     await this.stop(record.name, false);
     if (stale()) return;
     let child: Child;
-    try { child = await this.launch(record.name, record.release); }
+    try { child = await this.launch(record.name, record.release, false, undefined, START_READY_MS); }
     catch (error) {
       if (stale()) return;
       if (asBedrockError(error).code === "RESTORE_INTERRUPTED") { this.db.status(record.name, "crashed"); throw error; }
@@ -480,12 +492,12 @@ export class Supervisor {
     catch { console.error(`Could not write crash failure for ${name}; recovery will keep retrying.`); }
   }
   async restore() {
-    // Queue serial starts up front so requests and control operations can join the same work.
-    let previous = Promise.resolve();
+    // Queue starts up front so requests and control operations can join the same work.
+    const starts = new Map<string, () => Promise<void>>();
     for (const saved of this.db.list()) {
       if (!["running", "restarting", "crashed"].includes(saved.status)) continue;
       const name = saved.name;
-      previous = previous.then(async () => {
+      const start = async () => {
         const record = this.db.get(name);
         if (this.stopping || !record || record.release !== saved.release || record.status === "stopped" || record.status === "idle") return;
         try { await this.start(record); }
@@ -495,10 +507,15 @@ export class Supervisor {
           if (!state.timer && asBedrockError(error).code !== "RESTORE_INTERRUPTED") { state.failures++; this.retry(name, record.release); }
           this.reportFailure(name, error);
         }
-      }).finally(() => { this.restoring.delete(name); });
-      this.restoring.set(name, previous);
+      };
+      const done = Promise.withResolvers<void>();
+      this.restoring.set(name, done.promise);
+      starts.set(name, () => start().finally(() => { this.restoring.delete(name); done.resolve(); }));
+      this.bootQueue.push(name);
     }
-    await previous;
+    // A few at once: one slow pebble no longer delays the rest, without starting every process on one disk.
+    const work = async () => { for (let name; (name = this.bootQueue.shift());) await starts.get(name)!(); };
+    await Promise.all(Array.from({ length: BOOT_STARTS }, work));
   }
   async shutdown() {
     this.stopping = true;

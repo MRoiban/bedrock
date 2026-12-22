@@ -928,7 +928,11 @@ $BEDROCK_HOME (default ~/.bedrock)
   minutes (twice the retry cap) resets the failure streak. Start/deploy/rollback
   replacements reset it too. Stop, deletion and shutdown cancel pending retries;
   replacement activation supersedes them. At boot, `running`, `restarting` and
-  `crashed` pebbles are restored, and failed restoration keeps retrying.
+  `crashed` pebbles are restored, four at a time, and failed restoration keeps
+  retrying. A request for a pebble still waiting for its boot start moves it to
+  the front of the queue. Boot starts, wakes and crash retries get 60 seconds to
+  become ready, because a cold disk is slow and nothing else is serving; deploy,
+  rollback and restart replacements get 15 seconds.
   `/api/status` and `/api/pebbles` include `next_retry_at` (Unix milliseconds,
   or null when no retry timer is pending), also available through CLI JSON.
 - On Linux, child `oom_score_adj` is raised to the daemon's value plus 500,
