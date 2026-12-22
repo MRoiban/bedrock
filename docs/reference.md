@@ -1004,14 +1004,25 @@ $BEDROCK_HOME (default ~/.bedrock)
   prevent reclaim. Jobs/services/timers keep running and live state survives;
   pages fault back on demand. Reclaim runs once per child per quiet period and
   only proxied activity re-arms it, so jobs pulling pages back cannot cause churn.
+- **Work without requests also counts as activity for hibernation.** Each one-minute
+  sweep reads the child cgroup's `cpu.stat`; using 10% of one core or more since the
+  previous sweep restarts the quiet period. This covers detached terminals, agents and
+  other subprocesses, which share the pebble's cgroup.
+- **Reclaim that does not pay off backs off.** If more than half of the released
+  anonymous memory is back within four quiet periods (one hour), that child's quiet period
+  is multiplied by 4, up to 24 hours. It returns to 15 minutes after a
+  reclaim whose memory stays out, or with a new child process.
   First requests after a long quiet period may take tens of milliseconds.
 - Reclaim writes the child's `memory.stat` anonymous byte count with
   `swappiness=200` to `memory.reclaim`: file pages (including SQLite's page cache)
   are never targeted. EAGAIN/partial reclaim is normal. The host must have free
   swap for the uncompressed anonymous bytes plus `max(256 MiB, 25% of those
   bytes)` reserved for other users. There is no fallback to file-page reclaim.
-  A short-lived Worker performs the blocking write, one child at a time, keeping
-  the daemon event loop free. Failures are best effort and leave the child running.
+  A short-lived Worker performs the blocking writes in 16 MiB steps, one child at a time,
+  keeping the daemon event loop free. Activity stops it after the current step, as do 60
+  seconds or three partial steps in a row. A step already in the kernel cannot be cancelled, so the
+  daemon waits for it before any other reclaim starts. Failures are best effort and leave the
+  child running.
 - Each child has `memory.high = max(1 GiB, 25% of physical RAM)`, a generous
   runaway throttle well above ordinary small pebble usage; `memory.max` is never
   set. This is resource management for trusted processes, not isolation.
@@ -1019,7 +1030,7 @@ $BEDROCK_HOME (default ~/.bedrock)
   `memory: { resident, swapped, hibernated_at }`. Resident is cgroup
   `memory.current` in bytes (including charged cache/kernel memory, not process
   RSS); swapped is `memory.swap.current` in bytes. `hibernated_at` is the Unix
-  millisecond time of the completed reclaim attempt, cleared by proxied activity.
+  millisecond time the reclaim attempt ended, cleared by proxied activity.
   A partial reclaim still counts. All three are null without a supported live
   child cgroup. Hibernation keeps status `running`; it adds no author option.
 - Reserved subdomains: `auth`, `bedrock` (daemon API/dashboard), `www`.

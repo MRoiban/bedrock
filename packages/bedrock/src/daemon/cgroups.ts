@@ -1,11 +1,27 @@
 import { access, mkdir, readFile, readdir, rmdir, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import type { ReclaimReply } from "./reclaim-worker";
 
 export const QUIET_MEMORY_MS = 15 * 60_000;
 const GiB = 1024 ** 3;
+// Small enough that a request arriving mid-reclaim stops it after one step, even on a slow swap disk.
+const RECLAIM_STEP = 16 * 1024 ** 2;
+const RECLAIM_BUDGET_MS = 60_000;
+const MAX_PARTIAL_STEPS = 3;
+// Idle runtimes with timers and probes stay near 1-3% of a core; detached terminals and agents sit far above.
+const BUSY_CPU_SHARE = 0.1;
+const MAX_WAIT_FACTOR = 96;
 export const emptyMemory = { resident: null, swapped: null, hibernated_at: null };
-export interface ChildCgroup { path: string; attempted: boolean; activity: number; hibernatedAt: number | null }
+export interface ChildCgroup {
+  path: string; attempted: boolean; activity: number; hibernatedAt: number | null;
+  /** Last sweep that saw the child doing real CPU work without a request. */
+  busyAt: number;
+  cpu?: { usage: number; at: number };
+  /** Multiplies the quiet period while reclaimed memory keeps coming straight back. */
+  waitFactor: number;
+  released?: { bytes: number; anon: number; at: number };
+}
 interface DetectionOptions { root?: string; proc?: string; platform?: string; dev?: boolean; log?: (message: string) => void }
 
 export function meminfo(text: string, key: string) {
@@ -64,7 +80,7 @@ export class PebbleCgroups {
     try {
       await mkdir(path);
       await writeFile(join(path, "memory.high"), String(this.high));
-      return { path, attempted: false, activity: 0, hibernatedAt: null };
+      return { path, attempted: false, activity: 0, hibernatedAt: null, busyAt: 0, waitFactor: 1 };
     } catch {
       await rmdir(path).catch(() => {});
       this.warn();
@@ -90,6 +106,27 @@ export class PebbleCgroups {
       return { resident: resident!, swapped: swapped!, hibernated_at: group.hibernatedAt };
     } catch { return { ...emptyMemory }; }
   }
+  /** Called every sweep. Requests alone cannot show detached work or reclaim that did not pay off. */
+  async observe(group: ChildCgroup, quietMs: number, now = Date.now()) {
+    const usage = await readStat(group.path, "cpu.stat", "usage_usec");
+    if (usage !== undefined) {
+      const last = group.cpu;
+      if (last && now > last.at && (usage - last.usage) / 1000 / (now - last.at) >= BUSY_CPU_SHARE) group.busyAt = now;
+      group.cpu = { usage, at: now };
+    }
+    const released = group.released;
+    if (!released) return;
+    const anon = await readStat(group.path, "memory.stat", "anon");
+    if (anon === undefined || group.released !== released) return;
+    if (anon - released.anon > released.bytes / 2) {
+      // Swapping out memory that is needed again within the hour only moves it through the disk twice.
+      group.waitFactor = Math.min(MAX_WAIT_FACTOR, group.waitFactor * 4);
+      delete group.released;
+    } else if (now - released.at > quietMs * 4) {
+      group.waitFactor = 1;
+      delete group.released;
+    }
+  }
   async hibernate(group: ChildCgroup, quiet: () => boolean) {
     if (this.busy || group.attempted || !quiet()) return;
     this.busy = true;
@@ -100,7 +137,10 @@ export class PebbleCgroups {
       if (!anon || meminfo(memory, "SwapFree") < anon + Math.max(256 * 1024 ** 2, anon / 4) || !quiet() || group.attempted) return;
       group.attempted = true;
       const activity = group.activity;
-      await reclaim(group.path, anon);
+      const undisturbed = () => group.activity === activity && quiet();
+      await reclaim(group.path, anon, undisturbed);
+      const left = await readStat(group.path, "memory.stat", "anon");
+      if (left !== undefined && left < anon) group.released = { bytes: anon - left, anon: left, at: Date.now() };
       if (group.activity === activity) group.hibernatedAt = Date.now();
     } catch { this.warn(); }
     finally { this.busy = false; }
@@ -111,18 +151,35 @@ export class PebbleCgroups {
   }
 }
 
-function reclaim(path: string, bytes: number) {
-  return new Promise<void>((resolve, reject) => {
-    const worker = new Worker(new URL("./reclaim-worker.ts", import.meta.url).href);
-    const timer = setTimeout(() => finish(new Error("Memory reclaim timed out")), 60_000);
-    timer.unref();
-    const finish = (error?: unknown) => {
-      clearTimeout(timer);
-      worker.terminate();
-      if (error) reject(error); else resolve();
-    };
-    worker.onmessage = ({ data }: MessageEvent<string | null>) => finish(data);
-    worker.onerror = event => { event.preventDefault(); finish(event.message); };
-    worker.postMessage({ path: join(path, "memory.reclaim"), bytes });
+async function readStat(path: string, file: string, key: string) {
+  const text = await readFile(join(path, file), "utf8").catch(() => "");
+  const value = text.match(new RegExp(`^${key} (\\d+)$`, "m"))?.[1];
+  return value === undefined ? undefined : Number(value);
+}
+
+/**
+ * The kernel write cannot be cancelled, and terminating a Worker inside it leaks the descriptor and
+ * lets the next reclaim run alongside it. So stop between steps and always wait for the current one.
+ */
+async function reclaim(path: string, bytes: number, undisturbed: () => boolean) {
+  const worker = new Worker(new URL("./reclaim-worker.ts", import.meta.url).href);
+  // A stuck disk must not keep a stopping daemon alive. Web Worker types omit Bun's unref.
+  (worker as Worker & { unref(): void }).unref();
+  const deadline = Date.now() + RECLAIM_BUDGET_MS;
+  try {
+    let partial = 0;
+    for (let left = bytes; left > 0 && partial < MAX_PARTIAL_STEPS && Date.now() < deadline && undisturbed(); left -= RECLAIM_STEP) {
+      const reply = await step(worker, { path: join(path, "memory.reclaim"), bytes: Math.min(left, RECLAIM_STEP) });
+      if ("error" in reply) throw new Error(reply.error);
+      partial = reply.partial ? partial + 1 : 0;
+    }
+  } finally { worker.terminate(); }
+}
+
+function step(worker: Worker, request: { path: string; bytes: number }) {
+  return new Promise<ReclaimReply>((resolve, reject) => {
+    worker.onmessage = ({ data }: MessageEvent<ReclaimReply>) => resolve(data);
+    worker.onerror = event => { event.preventDefault(); reject(new Error(event.message)); };
+    worker.postMessage(request);
   });
 }

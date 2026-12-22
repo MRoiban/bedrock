@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { mkdir, readFile, rm, rmdir } from "node:fs/promises";
+import { readlinkSync } from "node:fs";
+import { mkdir, readFile, readdir, rm, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tempDirectory } from "../../test/helpers";
 import { detectCgroups, emptyMemory, PebbleCgroups } from "./cgroups";
@@ -74,7 +75,7 @@ test("hibernate once per quiet period, swap margin, status and activity during r
     expect(await Bun.file(join(a.path, "memory.reclaim")).text()).toBe("untouched");
     await Bun.write(join(f.proc, "meminfo"), "SwapFree:       8388608 kB\n");
     await cg.hibernate(a, () => true);
-    expect(await Bun.file(join(a.path, "memory.reclaim")).text()).toBe("157286400 swappiness=200");
+    expect(await Bun.file(join(a.path, "memory.reclaim")).text()).toStartWith(`${157286400 % (16 * 1024 ** 2)} swappiness=200`);
     expect((await cg.status(a)).hibernated_at).toBeNumber();
     await Bun.write(join(a.path, "memory.reclaim"), "once");
     await cg.hibernate(a, () => true);
@@ -95,6 +96,72 @@ test("hibernate once per quiet period, swap margin, status and activity during r
     expect(await cg.status(a)).toEqual(emptyMemory);
   } finally { f.cleanup(); }
 });
+
+test("detached CPU work counts as activity, idle timers do not", async () => {
+  const f = await fixture();
+  try {
+    const cg = (await detectCgroups(f.options))!, a = (await cg.create("sample"))!;
+    const cpu = (usec: number) => Bun.write(join(a.path, "cpu.stat"), `usage_usec ${usec}\nuser_usec 0\n`);
+    await cg.observe(a, 900_000, 1_000_000);
+    await cpu(5_000_000);
+    await cg.observe(a, 900_000, 1_060_000);
+    expect(a.busyAt).toBe(0);
+    await cpu(5_000_000 + 60_000_000 * 0.03);
+    await cg.observe(a, 900_000, 1_120_000);
+    expect(a.busyAt).toBe(0);
+    await cpu(6_800_000 + 60_000_000 * 0.3);
+    await cg.observe(a, 900_000, 1_180_000);
+    expect(a.busyAt).toBe(1_180_000);
+  } finally { f.cleanup(); }
+});
+
+test("the quiet period grows while released memory returns and resets once it stays out", async () => {
+  const f = await fixture();
+  try {
+    const cg = (await detectCgroups(f.options))!, a = (await cg.create("sample"))!;
+    const anon = (bytes: number) => Bun.write(join(a.path, "memory.stat"), `anon ${bytes}\n`);
+    for (const factor of [4, 16]) {
+      a.released = { bytes: 100, anon: 10, at: 1000 };
+      await anon(60);
+      await cg.observe(a, 900, 1100);
+      expect(a.released).toBeDefined();
+      await anon(61);
+      await cg.observe(a, 900, 1200);
+      expect(a.waitFactor).toBe(factor);
+      expect(a.released).toBeUndefined();
+    }
+    a.released = { bytes: 100, anon: 10, at: 1000 };
+    await anon(20);
+    await cg.observe(a, 900, 4700);
+    expect(a.waitFactor).toBe(1);
+  } finally { f.cleanup(); }
+});
+
+test.skipIf(process.platform !== "linux")("a blocked reclaim holds the lock, stops on activity and leaks nothing", async () => {
+  const f = await fixture();
+  try {
+    const cg = (await detectCgroups(f.options))!, a = (await cg.create("one"))!, b = (await cg.create("two"))!;
+    for (const group of [a, b]) await Bun.write(join(group.path, "memory.stat"), "anon 157286400\n");
+    await Bun.write(join(b.path, "memory.reclaim"), "untouched");
+    // Opening a FIFO for writing blocks until a reader appears, like a kernel write on a stuck disk.
+    const fifo = join(a.path, "memory.reclaim");
+    expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+    const work = cg.hibernate(a, () => true);
+    while (!a.attempted) await Bun.sleep(1);
+    await Bun.sleep(300);
+    await cg.hibernate(b, () => true);
+    expect(b.attempted).toBe(false);
+    cg.activity(a);
+    const reader = Bun.spawn(["cat", fifo], { stdout: "pipe" });
+    await work;
+    expect(await new Response(reader.stdout).text()).toBe(`${16 * 1024 ** 2} swappiness=200`);
+    expect(a.hibernatedAt).toBeNull();
+    const open = (await readdir("/proc/self/fd")).filter(fd => { try { return readlinkSync(`/proc/self/fd/${fd}`) === fifo; } catch { return false; } });
+    expect(open).toEqual([]);
+    await cg.hibernate(b, () => true);
+    expect(b.hibernatedAt).toBeNumber();
+  } finally { f.cleanup(); }
+}, 15000);
 
 test.skipIf(process.platform !== "linux")("join-before-exec preserves IPC, environment, PID, exit codes and signals", async () => {
   const temp = tempDirectory();

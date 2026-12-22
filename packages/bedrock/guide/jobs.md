@@ -55,6 +55,8 @@ running pebble may instead be hibernated after 15 minutes: anonymous memory move
 to swap (compressed when the host provides compressed swap). The process, jobs,
 services and timers keep running, and live state survives. The first request
 after a long quiet period can take tens of milliseconds as pages fault back.
+A pebble whose processes keep using CPU is not quiet, and one that needs its memory
+straight back is left alone for longer.
 There is nothing to configure. Development mode never hibernates.
 
 **In-memory state and caches disappear on sleep.** Keep durable state in SQLite

@@ -206,11 +206,12 @@ export class Supervisor {
       for (const [name, state] of this.states) {
         const child = state.child;
         if (!child?.cgroup || !this.cgroups) continue;
-        const quiet = () => !this.stopping && !state.sleeping && this.child(name) === child && child.process.exitCode === null
-          && !child.devSource && !child.requests && Date.now() - child.lastActive >= this.hibernateMs
-          && ![...this.requests.values()].some(request => request.child === child);
-        const before = child.cgroup.hibernatedAt;
         const group = child.cgroup;
+        await this.cgroups.observe(group, this.hibernateMs);
+        const quiet = () => !this.stopping && !state.sleeping && this.child(name) === child && child.process.exitCode === null
+          && !child.devSource && !child.requests && Date.now() - Math.max(child.lastActive, group.busyAt) >= this.hibernateMs * group.waitFactor
+          && ![...this.requests.values()].some(request => request.child === child);
+        const before = group.hibernatedAt;
         // A slow reclaim must not hold the next idle sweep behind a blocking kernel call.
         void this.cgroups.hibernate(group, quiet).then(() => {
           if (!this.stopping && group.hibernatedAt !== before && group.hibernatedAt) this.telemetry?.lifecycle(name, "hibernate", child.releaseId);

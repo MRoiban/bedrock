@@ -1,5 +1,12 @@
 # Work log
 
+## Hibernation swapped out live Babel sessions (2026-12-22)
+Read from the host's own per-minute memory history (`observability.sqlite`, `resources`, 5.5 days), old daemon `5664f22`.
+- `sweepQuiet` only looked at requests. Babel's detached Codex sessions ran at 30-50% CPU and were reclaimed about 15 minutes after the last request, 48 times; most of the memory was back within 10 minutes. `university-mail` (Chromium, about 0.7% CPU) was worse: 106 reclaims, 54 GB swapped out, all back within 30 minutes. CPU alone cannot spot that one, hence the back-off.
+- `worker.terminate()` does not cancel a `memory.reclaim` write. The thread runs on, its descriptor leaks for good and `busy` was released, so reclaims piled up. The 16 descriptors open in the daemon are probably 16 such timeouts. Timed-out reclaims logged no `hibernate` event.
+- `workingset_refault_anon` and `memory.swap.current` do not show memory returning reliably here; regrowth of `anon` does.
+- Controlled run (three variants at once, 64 MiB children, two idle intervals): old code reclaimed the live child twice, worst pause about 42 ms against 1-4 ms; the new code never touched it, and still released the idle child. Swap was already moving to the SSD that day, so HDD latency was not reproduced.
+
 ## Ledger improvements (2026-12-22)
 Seven owner-picked items plus Comms, one commit each, on `feat/ledger-improvements` (from `fix/recovery-agent-lifecycle`). Nothing deployed or pushed.
 
