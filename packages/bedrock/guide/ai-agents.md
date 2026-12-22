@@ -60,12 +60,10 @@ On the provider, set the required `AGENTS_OWNER` secret to the subscription owne
 restart. Codex refuses a home containing `AGENTS.md` or `AGENTS.override.md`. In that case sign in to a
 clean Codex home and set `AGENTS_CODEX_HOME` on the provider.
 
-The owner then configures each caller on the host.
+The owner then [connects](connections.md#calling-another-pebble) each caller on the host.
 
 ```sh
-bedrock pebble-token create agents --name <pebble> --permissions profile:caller --as <owner email> --json
-printf '%s' "https://agents.<domain>" | bedrock secrets set <pebble> AGENTS_URL
-printf '%s' "<token>" | bedrock secrets set <pebble> AGENTS_TOKEN --restart
+bedrock connect <pebble> agents --as <owner email>
 ```
 
 Tests: `const undo = agents.use(async run => ({ text: "stub", value: {...}, model: null }))` answers runs without

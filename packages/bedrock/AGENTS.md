@@ -16,6 +16,7 @@ This page is enough for a small change. Read the topic file for the area you tou
 | [Database](guide/database.md) | change the schema, write migrations, do slow work around the database, or use raw SQL with live queries |
 | [Auth](guide/auth.md) | choose `access`, open a public route, issue pebble tokens, or connect MCP clients with OAuth |
 | [Storage](guide/storage.md) | store uploads or files |
+| [Calling another pebble](guide/connections.md) | use data or features of another pebble |
 | [Jobs and sleep](guide/jobs.md) | schedule work, or care when an idle pebble sleeps |
 | [Sockets and services](guide/sockets-and-services.md) | run your own WebSocket protocol or a long-lived resource |
 | [Browser client](guide/client.md) | build the UI: client, React hooks, `@bedrock/ui`, connection state, production assets |

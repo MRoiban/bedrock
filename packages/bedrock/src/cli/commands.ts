@@ -441,6 +441,24 @@ export const commands: readonly CommandSpec[] = [
     docs: ["guide/credentials.md#secrets-scoped-deploy-tokens-and-service-tokens"],
   },
   {
+    name: "connect", group: "access", remote: true,
+    summary: "Let one pebble call another",
+    description: "Create a token on <to> for <from>, save it as the <TO>_URL and <TO>_TOKEN secrets of <from>, and restart <from> if it is running. Run it again to rotate: the older connection token is revoked once the restarted pebble is serving. The token is never printed. Needs an unscoped creator token, or the local admin token with --as.",
+    args: [
+      { name: "from", required: true, summary: "Pebble that makes the calls; may be deployed later" },
+      { name: "to", required: true, summary: "Running pebble to call; declares tokens" },
+    ],
+    flags: [
+      { name: "--permissions", value: "<grants>", summary: "Comma-separated grants (default: profile:caller)" },
+      { name: "--as", value: "<email>", summary: "Existing creator to act as when using the local admin token" },
+    ],
+    examples: [
+      { run: "bedrock connect typewriter agents", summary: "Connect to a provider that declares a caller profile" },
+      { run: "bedrock connect chrono notes --permissions query:list,mutation:add --as you@example.com", summary: "Grant exactly two functions, from the server" },
+    ],
+    docs: ["guide/connections.md#calling-another-pebble"],
+  },
+  {
     name: "session", group: "access", remote: true,
     summary: "Create a one-time creator sign-in link for a deployed pebble",
     description: "Mint a temporary sign-in link using an unscoped creator token or the local admin token with --as. The deployed pebble needs no token opt-in; the redeemed session carries the creator's global identity until its fixed expiry.",

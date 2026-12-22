@@ -5,6 +5,7 @@ import type { PebbleConfig, TokenIdentity, TokenMetadata, User, TokenApi, Functi
 import { BedrockError } from "../error";
 import { resolveUser } from "./identity";
 import { checkAccess } from "./access";
+import { CALLER } from "../connect/names";
 import { tokenProfiles, validatePermission } from "../config/token-permissions";
 
 interface Row { id: string; user_id: string; user_json: string; name: string; permissions: string; created_at: number; last_used_at: number | null; expires_at: number | null; revoked_at: number | null; metadata: string | null }
@@ -25,6 +26,7 @@ function serializeMetadata(metadata: unknown) {
   const json = valid ? JSON.stringify(metadata) : "";
   if (!valid || Buffer.byteLength(json) > 4096)
     throw new BedrockError("INVALID_TOKEN_METADATA", "Invalid token metadata.", "Pass metadata as an object of at most 32 string values whose JSON is at most 4 KB.");
+  if (CALLER in (metadata as object)) throw new BedrockError("INVALID_TOKEN_METADATA", `Token metadata cannot set ${CALLER}.`, "Use another key; only bedrock connect may name a calling pebble.");
   return json;
 }
 export function createTokens(pebble: PebbleConfig, sqlite: Database, db: FunctionContext["db"]) {
@@ -47,7 +49,8 @@ export function createTokens(pebble: PebbleConfig, sqlite: Database, db: Functio
   function tokenIdentity(id: string, name: string, permissionsJson: string, metadataJson: string | null): TokenIdentity {
     const permissions = JSON.parse(permissionsJson) as string[];
     const { effective, profiles } = expand(permissions);
-    return { id, name, permissions, effective, profiles, metadata: metadataJson ? JSON.parse(metadataJson) : {} };
+    const metadata = metadataJson ? JSON.parse(metadataJson) as Record<string, string> : {};
+    return { id, name, permissions, effective, profiles, metadata, ...(metadata[CALLER] ? { caller: metadata[CALLER] } : {}) };
   }
   function identify(request: Request, connection = sqlite): RequestIdentity {
     const authorization = request.headers.get("authorization");

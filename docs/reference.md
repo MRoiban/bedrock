@@ -1665,6 +1665,22 @@ this API and prints the raw token once; `pebble-token revoke <pebble> <id> --yes
 revokes it. Both accept `--as <email>`, `--url`, `--token`, and `--json` (one JSON
 value on stdout). There is no service-token list API, so no CLI `ls` command.
 
+`bedrock connect <from> <to> [--permissions <a,b>] [--as <email>]` calls
+`POST /api/pebbles/:to/connections` with `{ from, permissions? }` (default
+`["profile:caller"]`). The daemon creates a token on `to` named after `from`, saves
+`<TO>_URL` and `<TO>_TOKEN` (upper case, `-` becomes `_`) as secrets of `from`, and
+restarts `from` if it has a process; `from` may be undeployed. It then revokes every
+older connection token of that pair, whichever creator made it. Tokens made by
+`pebble-token create` are never touched. If saving fails, the new token is revoked. If the restart
+fails, the call returns `CONNECTION_NOT_LIVE`, the secrets stay saved and older tokens keep working. The
+response is `{ from, to, token_id, permissions, secrets, deployed, restarted, revoked }`,
+without the token. Scoped deploy tokens get 403. The token's metadata holds
+`bedrock.caller`, exposed as `ctx.token.caller`; `ctx.tokens.create` refuses that key.
+`bedrock/connect` exports `connect(name)` with `query`, `mutate` and `fetch`, and
+`isConnected(name)`. It sends requests to the daemon's loopback port with the
+target's `Host` when `BEDROCK_API_URL` is set. Queries and mutations time out after 30 seconds
+unless you pass a signal.
+
 The local admin token may select an **already existing, configured creator** with
 `--as <email>` (API query `?as=<email>`). Its identity is the exact token loaded
 from `$BEDROCK_HOME/admin-token`, never the request's source address: tunneled
@@ -2125,8 +2141,8 @@ function. Call `run` from a detached route, a `{ transaction: false }` job, a so
 **Configuration.** Set `AGENTS_OWNER` on the provider to the subscription owner's creator email.
 Runs, answers, models and status require that identity. Missing or blank values disable access with
 `AGENTS_NOT_CONFIGURED`. The caller reads two secrets: `AGENTS_URL` (`https://agents.<domain>`) and `AGENTS_TOKEN`, a
-pebble token on `agents` with `profile:caller` (`route:POST /v1/runs`, `route:GET /v1/status`, `route:GET /v1/models`, `route:POST /v1/runs/answer`), minted with
-`bedrock pebble-token create agents --name <caller> --permissions profile:caller --as <owner>`. The token's name
+pebble token on `agents` with `profile:caller` (`route:POST /v1/runs`, `route:GET /v1/status`, `route:GET /v1/models`, `route:POST /v1/runs/answer`), set by
+`bedrock connect <caller> agents --as <owner>`. The token's name
 is the caller name in the run log. When `BEDROCK_API_URL` is set (every deployed child), requests go to the
 daemon's loopback port with the provider's `Host`, never through the tunnel. Missing secrets throw
 `AGENTS_NOT_CONFIGURED`.

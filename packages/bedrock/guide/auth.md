@@ -112,7 +112,7 @@ curl https://uploads.example.com/api/upload \
 write slots and participate in the transaction; token callers cannot mint tokens
 or revoke another user's token. Disabled APIs throw `TOKENS_DISABLED`.
 `ctx.token` (also on detached contexts) is `{ id, name, permissions, effective,
-profiles, metadata }` or null; jobs always get null. Expiry is an optional future
+profiles, metadata, caller? }` or null (`caller` names the pebble a [connection](connections.md#being-called) was made for); jobs always get null. Expiry is an optional future
 Unix millisecond timestamp.
 
 Permissions default to deny: `*`, `query:<name>`, `mutation:<name>`,

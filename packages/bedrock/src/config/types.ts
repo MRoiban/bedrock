@@ -19,6 +19,8 @@ export interface TokenIdentity {
   /** Granted profiles that exist in the running pebble's config. */
   profiles: string[];
   metadata: Record<string, string>;
+  /** The pebble this token was created for by `bedrock connect`. Only the daemon can set it. */
+  caller?: string;
 }
 export interface TokenMetadata extends TokenIdentity { createdAt: number; lastUsedAt: number | null; expiresAt: number | null; unknownProfiles: string[] }
 export interface TokenApi {

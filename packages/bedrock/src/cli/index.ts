@@ -160,6 +160,7 @@ const handlers: Record<string, Handler> = {
   rollback: daemon, rm: daemon, token: daemon, whoami: daemon, status: daemon, metrics: daemon,
   tunnel: ops, service: ops, doctor: ops, login: ops, logout: ops,
   "pebble-token": creator, session: creator,
+  connect: async (parsed, json) => (await import("./connect")).connectCommand(parsed, json),
   secrets: async (parsed, json) => (await import("./secrets")).secretsCommand(parsed, json),
   backup: async (parsed, json) => (await import("./backup")).backupCommand(parsed, json),
   alerts: async (parsed, json) => (await import("./alerts")).alertsCommand(parsed, json),

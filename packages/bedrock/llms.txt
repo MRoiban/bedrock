@@ -30,6 +30,7 @@ export default definePebble({
 - [Storage](guide/storage.md#storage): buckets, uploads and file policies.
 - [Jobs](guide/jobs.md#jobs): cron and manual runs.
 - [AI agents](guide/ai-agents.md#ai-agents): run Codex, Claude or Antigravity through the provider pebble.
+- [Calling another pebble](guide/connections.md#calling-another-pebble): `bedrock connect` and `bedrock/connect`.
 - [Composition](guide/functions.md#composition): share schema/routes/jobs/sockets/services maps.
 - [Application sockets and long-lived services](guide/sockets-and-services.md#application-sockets-and-long-lived-services): protocols and lifecycle.
 - [Browser client and React](guide/client.md#browser-client-and-react): client, hooks, UI and release freshness.

@@ -73,7 +73,7 @@ test("a pebble runs an agent through the provider pebble: token, loopback, strea
 
     const unconfigured = await (await ask({ prompt: "x", email })).json();
     expect(unconfigured.code).toBe("AGENTS_NOT_CONFIGURED");
-    expect(unconfigured.hint).toContain("bedrock pebble-token create agents");
+    expect(unconfigured.hint).toContain("bedrock connect <this pebble> agents");
 
     const minted = await (await api(`/api/pebbles/agents/service-tokens?as=${email}`, { method: "POST", body: JSON.stringify({ name: "writer", permissions: ["profile:caller"] }) })).json();
     expect(minted.value.token).toStartWith("brk_");

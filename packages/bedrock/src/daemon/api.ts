@@ -8,6 +8,7 @@ import { tokenCreator } from "./creator";
 import type { SessionLinks } from "../auth/session-links";
 import { join } from "node:path";
 import { authorizeScope, matchesPebble, type TokenScope } from "./token-scope";
+import { createConnections } from "./connections";
 import { createSecrets } from "./secrets";
 import type { BuildInfo } from "../version";
 import { daemonFeatures } from "../features";
@@ -32,6 +33,8 @@ export function daemonError(error: unknown, request?: Request) {
 }
 export function createApi(db: DaemonDatabase, releases: Releases, supervisor: Supervisor, tunnelStatus = () => ({ running: false, pid: null as number | null }), backups?: ReturnType<typeof import("../backup").createBackups>, config?: import("./config").DaemonConfig, maintenance?: { info: BuildInfo; update: () => Promise<unknown> }, identity?: { adminToken: string; links: SessionLinks; port: () => number }) {
   const secrets = createSecrets(db.home);
+  const connections = createConnections(releases, supervisor, secrets);
+  const pebbleOrigin = (name: string) => config!.domain === "localhost" ? `http://${name}.localhost:${identity!.port()}` : `https://${name}.${config!.domain}`;
   const instanceId = crypto.randomUUID();
   return async (request: Request) => {
     const token = /^Bearer (\S+)$/.exec(request.headers.get("authorization") ?? "")?.[1];
@@ -65,8 +68,7 @@ export function createApi(db: DaemonDatabase, releases: Releases, supervisor: Su
       const name = sessionMatch[1]!; validateName(name); releases.record(name);
       const user = tokenCreator(db, token, identity.adminToken, config.creators, url.searchParams.get("as"));
       const body = await request.json().catch(() => { throw new BedrockError("INVALID_ARGS", "Invalid JSON body.", "Send { ttl?: \"15m\" }."); });
-      const origin = config.domain === "localhost" ? `http://${name}.localhost:${identity.port()}` : `https://${name}.${config.domain}`;
-      const value = identity.links.create(user, name, body?.ttl, origin);
+      const value = identity.links.create(user, name, body?.ttl, pebbleOrigin(name));
       return Response.json({ ok: true, value }, { headers: { "cache-control": "no-store" } });
     }
     if (serviceMatch && (request.method === "POST" && !serviceMatch[2] || request.method === "DELETE" && serviceMatch[2])) {
@@ -74,6 +76,13 @@ export function createApi(db: DaemonDatabase, releases: Releases, supervisor: Su
       const user = tokenCreator(db, token, identity?.adminToken ?? "", config?.creators ?? [], url.searchParams.get("as"));
       const body = request.method === "POST" ? await request.json().catch(() => { throw new BedrockError("INVALID_ARGS", "Invalid JSON body.", "Send { name, permissions: string[] }."); }) : undefined;
       const value = await releases.exclusive(name, () => supervisor.serviceTokens(name, user, body, serviceMatch[2]));
+      return Response.json({ ok: true, value }, { headers: { "cache-control": "no-store" } });
+    }
+    const connectMatch = /^\/api\/pebbles\/([^/]+)\/connections$/.exec(url.pathname);
+    if (connectMatch && request.method === "POST" && identity && config) {
+      const user = tokenCreator(db, token, identity.adminToken, config.creators, url.searchParams.get("as"));
+      const body = await request.json().catch(() => { throw new BedrockError("INVALID_ARGS", "Invalid JSON body.", "Send { from, permissions?: string[] }."); });
+      const value = await connections.connect(connectMatch[1]!, user, pebbleOrigin(connectMatch[1]!), body);
       return Response.json({ ok: true, value }, { headers: { "cache-control": "no-store" } });
     }
     const errorMatch = /^\/api\/pebbles\/([^/]+)\/errors(?:\/([^/]+))?(?:\/([^/]+))?$/.exec(url.pathname);
