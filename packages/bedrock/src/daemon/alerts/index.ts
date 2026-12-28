@@ -39,7 +39,9 @@ export class Alerts {
     if (!this.stopped) { const timer = setTimeout(() => this.startWorker(), 60000); timer.unref(); }
   }
   private rpc(op: string, body: object = {}) {
-    if (!this.worker || this.pending.size >= 128) return Promise.reject(new BedrockError("ALERTS_UNAVAILABLE", "Alerts unavailable or busy.", "Retry shortly and inspect daemon logs; serving continues."));
+    // Reserve room for probes and job events even when issue writes hit SQLite's lock timeout.
+    const limit = op === "issues" ? 16 : 128;
+    if (!this.worker || this.pending.size >= limit) return Promise.reject(new BedrockError("ALERTS_UNAVAILABLE", "Alerts unavailable or busy.", "Retry shortly and inspect daemon logs; serving continues."));
     const id = ++this.id;
     return new Promise<any>((resolve, reject) => {
       const timer = setTimeout(() => this.crash(), 5000); timer.unref();

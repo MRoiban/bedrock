@@ -20,7 +20,7 @@ async function fixture(scopes: Record<string, { pebbles: string[]; actions: stri
   const api = async (token: string, path: string, method = "GET", body?: unknown) => {
     const response = await fetch(new URL(path, daemon.server.url), {
       method, headers: { host: "bedrock.example.test", authorization: `Bearer ${tokens[token] ?? token}` },
-      ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }),
+      ...(body === undefined ? {} : { body: typeof body === "string" || body instanceof ReadableStream ? body : JSON.stringify(body) }),
     });
     return { status: response.status, ...await response.json() as { value: any; error: any } };
   };
@@ -78,6 +78,7 @@ test("scoped tokens see, file and fix issues only for their own pebbles", async 
     monitor: { pebbles: ["bot-*"], actions: ["monitor"] },
     reader: { pebbles: ["bot-*"], actions: ["logs"] },
     operator: { pebbles: ["bot-*"], actions: ["lifecycle"] },
+    maintainer: { pebbles: ["bot-*"], actions: ["lifecycle", "logs"] },
     deployer: { pebbles: ["*"], actions: ["deploy", "status", "secrets", "service-tokens"] },
   });
   try {
@@ -106,7 +107,11 @@ test("scoped tokens see, file and fix issues only for their own pebbles", async 
     for (const [token, path, method] of denied) expect((await f.api(token, path, method, method === "POST" ? report : undefined)).status, `${token} ${method} ${path}`).toBe(403);
     expect((await f.api("invalid", "/api/issues")).status).toBe(401);
     expect((await f.api("admin", "/api/issues/2")).value.state).toBe("open");
-    expect((await f.api("operator", "/api/issues/1/fix", "POST")).value.state).toBe("fixed");
+    const receipt = { id: 1, pebble: "bot-one", state: "open" };
+    expect((await f.api("operator", "/api/pebbles/bot-one/issues", "POST", report)).value).toEqual({ ...receipt, created: false });
+    expect((await f.api("operator", "/api/issues/1/fix", "POST")).value).toEqual({ ...receipt, state: "fixed" });
+    expect((await f.api("maintainer", "/api/issues/1/fix", "POST")).value).toMatchObject({ ...report, state: "fixed" });
+    expect((await f.api("operator", "/api/pebbles/bot-one/issues", "POST", report)).value).toEqual({ ...receipt, id: 3, created: true });
   } finally { await f.close(); }
 }, 30000);
 
@@ -115,8 +120,17 @@ test("invalid reports are refused, and reports stay out of errors and alerts and
   const file = (body: unknown, pebble = "bot-one") => f.api("admin", `/api/pebbles/${pebble}/issues`, "POST", body);
   try {
     for (const body of ["not json", [], {}, { title: "x" }, { ...report, title: " " }, { ...report, title: "two\nlines" }, { ...report, title: "x".repeat(201) }, { ...report, description: 5 },
-      { ...report, description: "x".repeat(20_001) }, { ...report, description: "a\0b" }, { ...report, hypothesis: "" }, { ...report, hypothesis: "x".repeat(10_001) }, { ...report, hypotesis: "typo" }])
+      { ...report, description: "x".repeat(20_001) }, { ...report, description: "a\0b" }, { ...report, hypothesis: "" }, { ...report, hypothesis: "x".repeat(10_001) }, { ...report, hypotesis: "typo" },
+      { ...report, title: "a\u2028b" }, { ...report, description: "\ud800" }, " ".repeat(256 * 1024) + JSON.stringify(report)])
       expect(await file(body), JSON.stringify(body).slice(0, 60)).toMatchObject({ status: 400, error: { code: "INVALID_ARGS" } });
+    const oversized = new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.alloc(256 * 1024, " "));
+        controller.enqueue(Buffer.from(JSON.stringify(report)));
+        controller.close();
+      },
+    });
+    expect(await file(oversized)).toMatchObject({ status: 400, error: { code: "INVALID_ARGS", message: expect.stringContaining("256 KiB") } });
     for (const query of ["state=closed", "cursor=x", "cursor=-1"]) expect((await f.api("admin", `/api/issues?${query}`)).status, query).toBe(400);
     expect(await file(report, "bot-on")).toMatchObject({ status: 404, error: { code: "PEBBLE_NOT_FOUND", data: { suggestions: ["bot-one"] } } });
     expect(await f.api("admin", "/api/issues?pebble=bot-on")).toMatchObject({ status: 404, error: { data: { suggestions: ["bot-one"] } } });

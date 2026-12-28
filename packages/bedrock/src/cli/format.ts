@@ -118,8 +118,9 @@ const formatters: Record<string, Formatter> = {
     table([v], reportColumns, o.width), ...(v.fixed_at == null ? [] : [`Fixed: ${time(v.fixed_at)}`]),
     `\n${text(v.title)}\n\n${text(v.description)}`, ...(v.hypothesis == null ? [] : [`\nHypothesis (unconfirmed):\n${text(v.hypothesis)}`]),
   ].join("\n")),
-  "issues create": action("id", (v, o) => confirmation(`${v.created ? "Filed" : "Already filed as"} issue ${text(v.id)} for ${text(v.pebble)}.`, o, `issues show ${text(v.id)}`)),
-  "issues fix": action("id", (v, o) => confirmation(`Issue ${text(v.id)} for ${text(v.pebble)} is fixed.`, o, "issues")),
+  "issues create": action("id", (v, o) => confirmation(`${v.created ? "Filed" : "Already filed as"} issue ${text(v.id)} for ${text(v.pebble)}.`, o,
+    "description" in v ? `issues show ${text(v.id)}` : undefined)),
+  "issues fix": action("id", (v, o) => confirmation(`Issue ${text(v.id)} for ${text(v.pebble)} is fixed.`, o, "description" in v ? "issues" : undefined)),
   "alerts ls": (value, options) => {
     const data = object(value), incidents = rows(data?.incidents);
     if (!data || !incidents) return undefined;

@@ -155,7 +155,11 @@ bedrock issues show 12 --json            # description and hypothesis
 bedrock issues fix 12 --json             # once the fix is live
 ```
 
-`create` returns the issue plus `created`. Filing an identical open issue again returns
+Send at most 256 KiB of UTF-8 JSON. Keep the title to one line. The limits after
+trimming are 200 UTF-16 code units for the title, 20,000 for the description and
+10,000 for the optional hypothesis.
+
+`create` returns the issue plus `created` if you can read reports. Filing an identical open issue again returns
 the existing one with `created: false`, so retry freely. A hypothesis is unconfirmed:
 check it before acting on it. Never put secrets or personal data in a report; Bedrock
 stores the text as written. If a fixed bug returns, file a new issue.
@@ -168,8 +172,10 @@ curl https://bedrock.example.com/api/pebbles/notes/issues -H "Authorization: Bea
 curl 'https://bedrock.example.com/api/issues?pebble=notes&state=open' -H "Authorization: Bearer $BEDROCK_TOKEN"
 ```
 
-A token scoped to **monitor** for the right pebbles can do all of this. See
-[the reference](../../../docs/reference.md#issue-reports) for limits, fields and permissions.
+A token scoped to **monitor** for the right pebbles can do all of this. The **logs**
+action allows reading reports. **lifecycle** allows filing and fixing them. Without
+read access, writes return only `id`, `pebble`, `state` and, on filing, `created`.
+See [the reference](../../../docs/reference.md#issue-reports) for storage and retry behavior.
 
 ### Custom metrics
 

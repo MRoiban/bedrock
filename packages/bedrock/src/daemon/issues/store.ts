@@ -18,7 +18,8 @@ export class IssueStore {
       // AUTOINCREMENT: an ID quoted in a commit or a chat must never name another issue.
       db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=50;
         CREATE TABLE IF NOT EXISTS issues(id INTEGER PRIMARY KEY AUTOINCREMENT, pebble TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, hypothesis TEXT, created_at INTEGER NOT NULL, fixed_at INTEGER);
-        CREATE INDEX IF NOT EXISTS issue_pebble ON issues(pebble);`);
+        CREATE INDEX IF NOT EXISTS issue_pebble ON issues(pebble);
+        CREATE INDEX IF NOT EXISTS issue_open_title ON issues(pebble, title) WHERE fixed_at IS NULL;`);
     } catch (error) { db.close(); throw error; }
   }
   /** An identical open report is returned instead of filed twice, so a caller can retry after a lost response. */

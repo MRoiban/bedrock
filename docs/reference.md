@@ -1096,7 +1096,8 @@ $BEDROCK_HOME (default ~/.bedrock)
 - CLI credentials are `{url, token}` in `~/.config/bedrock/credentials.json`
   (or `$XDG_CONFIG_HOME/bedrock/credentials.json`), mode 0600. Explicit URL/token
   flags override environment variables; the reachable local daemon takes priority
-  over saved remote credentials. An explicit URL can use a saved token only for
+  over saved remote credentials even if the token cannot list pebbles (403).
+  An explicit URL can use a saved token only for
   its matching origin. Tokens are never forwarded through HTTP redirects.
 - `bedrock logout` revokes the saved token remotely before deleting credentials;
   offline failure retains credentials for retry. Manage hashed deploy tokens with `bedrock token create`, `bedrock token ls`
@@ -1357,8 +1358,9 @@ are Unix milliseconds (`fixed_at` null while open). IDs are integers, unique acr
 daemon and never reused. Lists default to open issues, newest first, at most 100 per
 page, without `description` and `hypothesis`; pass the returned `cursor` for the next page.
 
-- Text is trimmed and must be nonempty without NUL: a one-line title up to 200 characters,
-  a description up to 20,000 and a hypothesis up to 10,000. Unknown fields are refused, so
+- Send up to 256 KiB of UTF-8 JSON. Text must be well-formed Unicode, nonempty after
+  trimming and free of NUL. The one-line title can have up to 200 UTF-16 code units,
+  the description 20,000 and the hypothesis 10,000. Unknown fields are refused, so
   a misspelled `hypothesis` is not lost. Violations return 400 `INVALID_ARGS`.
 - The pebble must exist when an issue is filed (404 `PEBBLE_NOT_FOUND`, with suggestions).
   Issues stay after `bedrock rm` and can still be listed and fixed. A later pebble with
@@ -1369,13 +1371,17 @@ page, without `description` and `hypothesis`; pass the returned `cursor` for the
 - Pebble globs apply to every route. Lists contain only matching pebbles; naming another
   pebble returns 403 `FORBIDDEN`. An ID outside the scope returns the same 404 `NOT_FOUND`
   as an unknown ID.
+- A token with `lifecycle` but neither `logs` nor `monitor` gets only
+  `{ id, pebble, state }` when fixing and `{ id, pebble, state, created }` when filing.
 - Reports are stored as written, without the scrubbing that captured errors get.
 
 Storage is `$BEDROCK_HOME/issues.sqlite`, written by the alerts Worker with full
 synchronization, so a filed issue survives a restart. It has its own file so reports
 cannot use the page budget of pending alerts, and a broken file does not stop paging. A
-storage failure returns `ISSUES_UNAVAILABLE`; a stopped or busy Worker returns
-`ALERTS_UNAVAILABLE`. Both are safe to retry. Issues have no retention limit and, like alert
+storage failure returns `ISSUES_UNAVAILABLE` (or `DISK_FULL` for space exhaustion).
+A stopped or busy Worker returns `ALERTS_UNAVAILABLE`. It refuses new issue requests at
+16 pending operations to leave capacity for alerts. Retry after the fault clears.
+Issues have no retention limit and, like alert
 state, are not in the daemon backups.
 
 ### Custom metrics

@@ -34,7 +34,7 @@ export async function connection(flags: Record<string, string | true>, options: 
   if (port && (local || explicitToken)) {
     try {
       const response = await (options.fetch ?? fetch)(`http://127.0.0.1:${port}/api/pebbles`, { headers: { host: `bedrock.localhost:${port}`, authorization: `Bearer ${explicitToken ?? local}` }, signal: AbortSignal.timeout(1000) });
-      if (response.ok || response.status === 401) return { url: `http://bedrock.localhost:${port}`, token: explicitToken ?? local };
+      if (response.ok || response.status === 401 || response.status === 403) return { url: `http://bedrock.localhost:${port}`, token: explicitToken ?? local };
     } catch {}
   }
   const credentials = await credentialsReader();

@@ -4,6 +4,7 @@
 Owner asked (by voice) for a way for agents to file bugs. On `feat/ledger-improvements`, not deployed or pushed. The live daemon needs an upgrade before `bedrock issues` works against it.
 - Shape follows GitHub Issues (file under the pebble, list across pebbles, open by default), cut to the owner's fields. No comments, labels, assignees, editing or reopening on purpose.
 - Own file `issues.sqlite` in the alerts Worker: `errors.sqlite` is disposable and `alerts.sqlite` has a page budget that pending pages need. It is not in backups; adding it is an open choice for the owner.
+- Review of `48db9b0`: 128 issue requests could crowd out an alert snapshot. At 50 ms per locked write that queue could also exceed the Worker's 5 s deadline. With the new limit, a local replay holding a write lock on `issues.sqlite` queued the alert in 0.82 s. The Worker and disk are still shared.
 - Splitting `bun test` into file groups can fail a random test with `RangeError: Cannot use a closed database` from `sweepQuiet`: a test leaves a `Supervisor` idle timer running after closing its database. Also seen on `200caa2`, so it is not from this change. Not fixed.
 
 ## Hibernation swapped out live Babel sessions (2026-12-22)

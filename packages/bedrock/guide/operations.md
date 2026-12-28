@@ -156,6 +156,7 @@ be used as pebble or bucket names on Windows.
 Remote CLI credentials live in XDG_CONFIG_HOME/bedrock/credentials.json or
 ~/.config/bedrock/credentials.json, mode 0600. Precedence: explicit flags, env
 BEDROCK_URL/BEDROCK_TOKEN, reachable local daemon, saved remote credentials.
+A local daemon that denies the token permission to list pebbles still counts as reachable.
 `bedrock login <domain>` on the server explains how to use the local admin token
 with `pebble-token create --as` or `session create --as`. For browser login tokens,
 run login on the computer with the browser: its callback listens on 127.0.0.1.
