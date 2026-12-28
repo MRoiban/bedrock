@@ -1,0 +1,76 @@
+/* Layout only; every visual element comes from Onyx. */
+.comms-layout { width: 100%; display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 24px; align-items: start; min-height: 70vh; }
+.comms-sidebar { position: sticky; top: 16px; height: auto !important; width: 200px !important; }
+.comms-main { min-width: 0; }
+.comms-title { font-size: 24px; margin: 0 0 16px; }
+.comms-stack { display: flex; flex-direction: column; gap: 16px; }
+.comms-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.comms-between { justify-content: space-between; width: 100%; }
+.comms-grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+.comms-grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 16px; }
+.comms-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 220px)); gap: 12px; }
+.comms-counts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; text-align: center; }
+.comms-count { font-size: 28px; font-variant-numeric: tabular-nums; }
+.comms-chip { display: inline-flex; align-items: center; gap: 6px; margin-right: 12px; }
+.comms-check { display: inline-flex; align-items: center; gap: 6px; }
+.comms-actions { display: flex; gap: 4px; justify-content: flex-end; }
+.comms-muted { opacity: 0.7; }
+.comms-pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--onyx-font-mono, monospace); font-size: 13px; margin: 0; }
+.comms-error { font-size: 13px; overflow-wrap: anywhere; }
+.comms-sheet { width: min(720px, 100vw) !important; max-width: 100vw !important; }
+.comms-sheet h3 { font-size: 14px; margin: 0 0 6px; }
+@media (max-width: 760px) { .comms-layout { grid-template-columns: 1fr; } .comms-sidebar { position: static; width: 100% !important; } }
+
+/* People: the invitation is the primary action; details stay within each card. */
+.comms-people, .comms-person-sheet, .comms-person-confirm { overflow-wrap: anywhere; }
+.comms-people p, .comms-person-sheet p { margin: 0; }
+.comms-people-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.comms-people-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 16px; align-items: start; }
+.comms-person-card, .comms-person-card [data-slot="panel-body"], .comms-person-heading { min-width: 0; }
+.comms-person-heading { display: flex; flex-direction: column; gap: 4px; }
+.comms-person-heading strong { font-size: 17px; }
+.comms-person-heading code { font-size: 12px; }
+.comms-person-status { font-size: 14px; line-height: 1.5; }
+.comms-person-status-connected { color: var(--onyx-status-success, var(--onyx-text-foreground)); }
+.comms-people button, .comms-person-sheet button, .comms-person-confirm button { min-height: 44px; height: auto; white-space: normal; }
+.comms-people input, .comms-person-sheet input, .comms-select { min-height: 44px; min-width: 0; font-size: 16px; }
+.comms-people .comms-check, .comms-person-sheet .comms-check { min-height: 44px; align-items: center; }
+.comms-check > [data-slot="checkbox"] { flex-shrink: 0; }
+.comms-disclosure { min-width: 0; }
+.comms-disclosure > summary { min-height: 44px; align-content: center; cursor: pointer; border-radius: 6px; }
+.comms-disclosure > summary:focus-visible { outline: 2px solid var(--onyx-control-focus-ring, currentColor); outline-offset: 2px; }
+.comms-disclosure[open] > summary { margin-bottom: 12px; }
+.comms-channel-options { border: 0; padding: 0; margin: 0; min-width: 0; }
+.comms-channel-options legend { font-size: 14px; font-weight: 500; }
+.comms-person-sheet[data-side="bottom"] { width: min(100%, 520px); max-width: 100vw; margin-inline: auto; max-height: calc(100dvh - 16px); overflow-y: auto; padding-bottom: max(20px, env(safe-area-inset-bottom)); border-radius: 16px 16px 0 0; }
+.comms-person-sheet [data-slot="sheet-body"] { overflow: visible; min-width: 0; flex: 0 0 auto; }
+.comms-person-sheet [data-slot="sheet-header"] { flex-direction: column; align-items: stretch; gap: 8px; flex-shrink: 0; }
+.comms-person-sheet [data-slot="sheet-title"] { padding-right: 0; }
+.comms-invite-link { box-sizing: border-box; resize: none; display: block; width: 100%; padding: 12px; border: 1px solid var(--onyx-border-default, #888); border-radius: 8px; background: var(--onyx-surface-input, transparent); color: inherit; font: inherit; font-size: 14px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.comms-invite-buttons { display: flex; gap: 8px; }
+.comms-invite-buttons > button { flex: 1; }
+.comms-qr-wrap { display: flex; justify-content: center; }
+.comms-invite-qr { display: block; width: 240px; height: 240px; flex-shrink: 0; background: #fff; color-scheme: light; border-radius: 4px; }
+.comms-expiry { text-align: center; font-size: 14px; }
+.comms-full { width: 100%; }
+.comms-select { box-sizing: border-box; width: 100%; border: 1px solid var(--onyx-border-default, #888); border-radius: 6px; padding: 8px 12px; background: var(--onyx-surface-input, transparent); color: inherit; }
+.comms-select option { background: var(--onyx-surface-dialog, #fff); color: var(--onyx-text-foreground, #111); }
+.comms-person-confirm { overflow-wrap: anywhere; }
+.comms-person-confirm [data-slot="dialog-footer"] { margin-top: 20px; }
+.comms-pending-invite { padding-block: 8px; border-top: 1px solid var(--onyx-border-default, #888); }
+@media (max-width: 760px) {
+  .comms-layout { gap: 16px; }
+  .comms-sidebar { min-width: 0; overflow: hidden; }
+  .comms-sidebar [data-slot="sidebar-content"] { overflow-x: auto; overflow-y: hidden; }
+  .comms-sidebar [data-slot="sidebar-group"] { padding: 4px; }
+  .comms-sidebar [data-slot="sidebar-menu"] { display: flex; flex-direction: row; width: max-content; gap: 4px; }
+  .comms-sidebar [data-slot="sidebar-menu-item"] { flex-shrink: 0; }
+  .comms-sidebar [data-slot="sidebar-menu-button"] { min-height: 44px; width: auto; padding-inline: 12px; }
+  .comms-people-header { flex-direction: column; align-items: stretch; gap: 12px; }
+  .comms-people-header > button { width: 100%; }
+  .comms-person-sheet[data-side="bottom"] { max-height: calc(100dvh - max(8px, env(safe-area-inset-top))); }
+}
+
+.comms-profile input, .comms-profile button { min-height: 44px; font-size: 16px; }
+/* Copy feedback stays clear of the sheet's Done action. */
+body:has(.comms-person-sheet) [data-slot="toast-viewport"] { top: max(12px, env(safe-area-inset-top)); bottom: auto; }

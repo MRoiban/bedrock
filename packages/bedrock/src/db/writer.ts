@@ -3,7 +3,7 @@ import { asBedrockError } from "../error";
 
 type Handle = WeakRef<Pick<Statement, "finalize">>;
 
-// Older Bun releases leave uncached and internal transaction statements open on strict close.
+// Used for readers too. Older Bun releases leave uncached and internal transaction statements open on strict close.
 // Weak references let short-lived Drizzle statements disappear between requests.
 class LegacyWriter extends Database {
   #statements = new Set<Handle>();
@@ -52,4 +52,12 @@ let Writer: typeof Database | undefined;
 export function openWriter(path: string): Database {
   Writer ??= writerClass();
   return new Writer(path, { create: true, strict: true });
+}
+
+/** Reads the same file without waiting for the writer; WAL gives each transaction its own snapshot. */
+export function openReader(path: string): Database {
+  Writer ??= writerClass();
+  const reader = new Writer(path, { readonly: true, strict: true });
+  reader.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=5000;");
+  return reader;
 }

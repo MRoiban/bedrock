@@ -22,7 +22,8 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
   const metrics = serverMetrics(pebble.metrics);
   const tokens = createTokens(pebble, database.sqlite, database.db);
   const idempotency = createIdempotency(database.sqlite);
-  let tail: Promise<unknown> = Promise.resolve();
+  // Reads have their own connection and queue, so a write that waits on something never holds them up.
+  const tails: Record<"query" | "mutation", Promise<unknown>> = { query: Promise.resolve(), mutation: Promise.resolve() };
   let closed = false;
   let pending = 0;
   const nested = () => new BedrockError("NESTED_SLOT", "A database operation would wait on its own queue.", "Use the current context or call the service outside the transaction.");
@@ -32,16 +33,17 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
     if (closed) return Promise.reject(new BedrockError("PEBBLE_STOPPED", "The pebble has stopped.", "Start a new pebble runtime before executing functions."));
     if (nestedSlot(database)) return Promise.reject(nested());
     pending++;
-    const run = tail.then(() => runSlot(slots, slotInfo(kind, name, !!handler, options?.label), async () => {
+    const run = tails[kind].then(() => runSlot(slots, slotInfo(kind, name, !!handler, options?.label), async () => {
+      const { sqlite, db } = kind === "query" ? database.reader() : database;
       if (kind === "mutation") await database.checkpoints.beforeWrite();
       const definitions = kind === "query" ? pebble.queries : pebble.mutations;
       if (!handler && (!definitions || !Object.hasOwn(definitions, name))) {
         throw new BedrockError("FUNCTION_NOT_FOUND", `Unknown ${kind}: ${name}`, "Check the function name in pebble.ts.");
       }
       const definition = handler ? { run: handler, schema: undefined } : definitions![name]!;
-      // Resolution is read-only and runs after the preceding slot finishes,
-      // before BEGIN, so it cannot join or observe another slot's transaction.
-      const resolved = identity ? { ...identity, token: identity.token ?? null } : tokens.identify(request);
+      // Resolution is read-only and runs after the preceding slot on this connection
+      // finishes, before BEGIN, so it cannot join or observe another slot's transaction.
+      const resolved = identity ? { ...identity, token: identity.token ?? null } : tokens.identify(request, sqlite);
       const { user, token } = resolved;
       if (token) checkAccess(pebble, user);
       if (!handler || name === "storage" || permission) requirePermission(token, permission ?? (name === "storage" ? storagePermission(request) : `${kind}:${name}`));
@@ -55,8 +57,8 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
       const effects: StorageEffects = { rollback: [], commit: [] };
       let storage: FunctionContext["storage"] | undefined, tokenApi: FunctionContext["tokens"] | undefined;
       const ctx: FunctionContext = {
-        metrics: metrics.handle, services, db: database.db, user, token, pebble, request,
-        get tokens() { return tokenApi ??= tokens.api(resolved, kind === "mutation"); },
+        metrics: metrics.handle, services, db, user, token, pebble, request,
+        get tokens() { return tokenApi ??= tokens.api(resolved, kind === "mutation", db); },
         set tokens(value) { tokenApi = value; },
         get storage() { return storage ??= createStorage(filesRoot, pebble.storage ?? [], ctx, kind === "mutation", effects); },
         set storage(value) { storage = value; },
@@ -69,10 +71,9 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
           }
         },
       };
-      const { sqlite, tracker } = database;
+      const { tracker } = database;
       let committed = false;
       try {
-        if (kind === "query") sqlite.exec("PRAGMA query_only=ON");
         sqlite.exec(kind === "query" ? "BEGIN DEFERRED" : "BEGIN IMMEDIATE");
         if (kind === "mutation" && name === "storage" && token) {
           // Keep the request's identity stable, but verify the grant inside the commit transaction.
@@ -116,12 +117,10 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
           ? "Queries must only read data. Check the query handler and database schema."
           : "Check the mutation handler, arguments, and database schema.", database.dataDir);
         reportedServerErrors.add(typed); throw typed;
-      } finally {
-        if (kind === "query") sqlite.exec("PRAGMA query_only=OFF");
       }
     }, database)).catch(error => { reportServerError(error, handler ? name : kind); throw error; });
     // Rejections must not poison the queue for later requests.
-    tail = run.then(() => { pending--; }, () => { pending--; });
+    tails[kind] = run.then(() => { pending--; }, () => { pending--; });
     // Observers run outside the queue slot, so they can safely enqueue queries.
     if (kind === "mutation") void run.then(result => {
       for (const listener of listeners) listener(new Set(result.writes));
@@ -160,12 +159,12 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
     void run.then(() => detachedRuns.delete(run), () => detachedRuns.delete(run));
     return await run;
   }
-  // Authentication reads are safe here because the queue has no open slot or
+  // Authentication reads are safe here because the read queue has no open slot or
   // transaction; detached handlers and WS upgrades must use this path too.
   function identify(request: Request) {
     if (nestedSlot(database)) return Promise.reject(nested());
-    const run = tail.then(() => tokens.identify(request));
-    tail = run.catch(() => {});
+    const run = tails.query.then(() => tokens.identify(request, database.reader().sqlite));
+    tails.query = run.catch(() => {});
     return run;
   }
   return Object.assign(execute, {
@@ -173,7 +172,7 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
     pending: () => pending + detachedRuns.size,
     async flushTokens() {
       if (nestedSlot(database)) throw nested();
-      await tail;
+      await Promise.all(Object.values(tails));
       if (tokens.hasPending()) await execute("mutation", "tokens", null, new Request("http://localhost"), { user: null }, () => {});
     },
     detached,
@@ -190,6 +189,6 @@ export function createExecutor(pebble: PebbleConfig, database: ReturnType<typeof
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
-    async close() { closed = true; await Promise.allSettled(detachedRuns); await tail; metrics.close(); },
+    async close() { closed = true; await Promise.allSettled(detachedRuns); await Promise.all(Object.values(tails)); metrics.close(); },
   });
 }

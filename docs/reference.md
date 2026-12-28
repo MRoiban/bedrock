@@ -835,6 +835,7 @@ $BEDROCK_HOME (default ~/.bedrock)
   bedrock.sqlite     users, sessions, pebbles registry (release paths relative to home), deploy tokens
   observability.sqlite  daemon telemetry; disposable, excluded from backups
   alerts.sqlite         durable incidents, job deadlines/history and webhook outbox
+  issues.sqlite         hand-filed issue reports; durable, excluded from backups
   alerts-secret         webhook bearer credential (0600; never sent to children)
   errors.sqlite         error payloads/counts/state; disposable, excluded from backups
   pebbles/<name>/
@@ -928,7 +929,11 @@ $BEDROCK_HOME (default ~/.bedrock)
   minutes (twice the retry cap) resets the failure streak. Start/deploy/rollback
   replacements reset it too. Stop, deletion and shutdown cancel pending retries;
   replacement activation supersedes them. At boot, `running`, `restarting` and
-  `crashed` pebbles are restored, and failed restoration keeps retrying.
+  `crashed` pebbles are restored, four at a time, and failed restoration keeps
+  retrying. A request for a pebble still waiting for its boot start moves it to
+  the front of the queue. Boot starts, wakes and crash retries get 60 seconds to
+  become ready, because a cold disk is slow and nothing else is serving; deploy,
+  rollback and restart replacements get 15 seconds.
   `/api/status` and `/api/pebbles` include `next_retry_at` (Unix milliseconds,
   or null when no retry timer is pending), also available through CLI JSON.
 - On Linux, child `oom_score_adj` is raised to the daemon's value plus 500,
@@ -955,15 +960,15 @@ $BEDROCK_HOME (default ~/.bedrock)
   Daemon restart preserves idle pebbles asleep; running/restarting pebbles still
   start at boot. Data moves preserve the registry state. Backups read SQLite
   directly and use release backup metadata, so do not wake sleeping pebbles.
-- **Sleep safety is conservative.** Any declared job or service (including an
-  exclusive service) keeps a pebble awake. Immediately before sleep the daemon
+- **Sleep safety is conservative.** Any declared service (including an
+  exclusive service) keeps a pebble awake; jobs do not (see below). Immediately before sleep the daemon
   asks the child over IPC to check pending HTTP requests, WebSockets, queued and
-  detached execution, and unexpired resumable uploads (24-hour expiry). Failure
+  detached execution, running jobs, and unexpired resumable uploads (24-hour expiry). Failure
   or timeout keeps the child awake. Health info supplies job/service names and
-  access policy; `.bedrock-idle.json` beside the release persists these and its
+  access policy; `.bedrock-idle.json` beside the release persists these, job schedules and its
   source eligibility, alongside public-route and backup metadata.
-  Bun currently omits live timers from resource/handle introspection. Therefore
-  eligibility also requires a conservative scan of `pebble.ts` and its static
+  Bun currently omits live timers from resource/handle introspection. Therefore,
+  unless the author sets `sleep`, eligibility also requires a conservative scan of `pebble.ts` and its static
   local imports: unknown imports, dynamic imports, timers, outbound fetch/sockets,
   workers, process/global access, dynamic execution and Bun APIs other than
   `Bun.file` keep it awake, even when only used inside a request handler or comment.
@@ -973,9 +978,18 @@ $BEDROCK_HOME (default ~/.bedrock)
   TypeScript configuration, import aliases and unreadable configurations also
   keep it awake, so preloads/plugins cannot silently introduce background work. This is a
   heuristic for trusted source, not a sandbox or proof against computed/obfuscated
-  access to runtime APIs. No new author option is added. In-memory caches/state
+  access to runtime APIs. `definePebble({ sleep: true })` replaces the scan with the
+  author's promise that nothing important runs outside requests and jobs;
+  `sleep: false` keeps the pebble awake. `sleep: true` with services is
+  `INVALID_CONFIG`. In-memory caches/state
   may be lost; persist durable state in SQLite/files and declare autonomous work
   as a job or service rather than hiding loops at module scope.
+- **The daemon wakes sleeping pebbles for their jobs.** The one-minute sweep
+  starts an idle pebble when a job is due within 90 seconds, using the schedules
+  saved in `.bedrock-idle.json`. The pebble's own scheduler then claims and runs
+  the job, so at-most-once behavior is unchanged. A pebble does not go to sleep
+  when a job is due within the quiet period plus 90 seconds, so one with a job every
+  few minutes stays awake. While the daemon is down no job runs, as before.
 - **Quiet running pebbles hibernate in place on supported Linux hosts.** The
   production daemon detects a writable, delegated cgroup v2 memory controller
   at startup; missing support (including development mode) logs one disable line
@@ -991,14 +1005,25 @@ $BEDROCK_HOME (default ~/.bedrock)
   prevent reclaim. Jobs/services/timers keep running and live state survives;
   pages fault back on demand. Reclaim runs once per child per quiet period and
   only proxied activity re-arms it, so jobs pulling pages back cannot cause churn.
+- **Work without requests also counts as activity for hibernation.** Each one-minute
+  sweep reads the child cgroup's `cpu.stat`; using 10% of one core or more since the
+  previous sweep restarts the quiet period. This covers detached terminals, agents and
+  other subprocesses, which share the pebble's cgroup.
+- **Reclaim that does not pay off backs off.** If more than half of the released
+  anonymous memory is back within four quiet periods (one hour), that child's quiet period
+  is multiplied by 4, up to 24 hours. It returns to 15 minutes after a
+  reclaim whose memory stays out, or with a new child process.
   First requests after a long quiet period may take tens of milliseconds.
 - Reclaim writes the child's `memory.stat` anonymous byte count with
   `swappiness=200` to `memory.reclaim`: file pages (including SQLite's page cache)
   are never targeted. EAGAIN/partial reclaim is normal. The host must have free
   swap for the uncompressed anonymous bytes plus `max(256 MiB, 25% of those
   bytes)` reserved for other users. There is no fallback to file-page reclaim.
-  A short-lived Worker performs the blocking write, one child at a time, keeping
-  the daemon event loop free. Failures are best effort and leave the child running.
+  A short-lived Worker performs the blocking writes in 16 MiB steps, one child at a time,
+  keeping the daemon event loop free. Activity stops it after the current step, as do 60
+  seconds or three partial steps in a row. A step already in the kernel cannot be cancelled, so the
+  daemon waits for it before any other reclaim starts. Failures are best effort and leave the
+  child running.
 - Each child has `memory.high = max(1 GiB, 25% of physical RAM)`, a generous
   runaway throttle well above ordinary small pebble usage; `memory.max` is never
   set. This is resource management for trusted processes, not isolation.
@@ -1006,7 +1031,7 @@ $BEDROCK_HOME (default ~/.bedrock)
   `memory: { resident, swapped, hibernated_at }`. Resident is cgroup
   `memory.current` in bytes (including charged cache/kernel memory, not process
   RSS); swapped is `memory.swap.current` in bytes. `hibernated_at` is the Unix
-  millisecond time of the completed reclaim attempt, cleared by proxied activity.
+  millisecond time the reclaim attempt ended, cleared by proxied activity.
   A partial reclaim still counts. All three are null without a supported live
   child cgroup. Hibernation keeps status `running`; it adds no author option.
 - Reserved subdomains: `auth`, `bedrock` (daemon API/dashboard), `www`.
@@ -1071,7 +1096,8 @@ $BEDROCK_HOME (default ~/.bedrock)
 - CLI credentials are `{url, token}` in `~/.config/bedrock/credentials.json`
   (or `$XDG_CONFIG_HOME/bedrock/credentials.json`), mode 0600. Explicit URL/token
   flags override environment variables; the reachable local daemon takes priority
-  over saved remote credentials. An explicit URL can use a saved token only for
+  over saved remote credentials even if the token cannot list pebbles (403).
+  An explicit URL can use a saved token only for
   its matching origin. Tokens are never forwarded through HTTP redirects.
 - `bedrock logout` revokes the saved token remotely before deleting credentials;
   offline failure retains credentials for retry. Manage hashed deploy tokens with `bedrock token create`, `bedrock token ls`
@@ -1298,6 +1324,65 @@ Durable catch-up is GET `/api/pebbles/:name/errors/transitions?after=<id>`
 (scoped logs, 100 rows/page, 90 days), using the last returned ID as the cursor.
 Callbacks are best effort; M2 should persist its cursor and use catch-up across
 restarts. Error transitions are digest inputs, never page requests.
+
+### Issue reports
+
+An issue is a bug report that a person or an agent writes about one pebble. It is
+separate from grouped runtime errors (`bedrock errors`), which Bedrock collects by
+itself, and from alert incidents (`bedrock alerts`), which page. An issue pages
+nobody and starts nothing.
+
+```sh
+# File what you observed; keep a guess about the cause in --hypothesis.
+bedrock issues create notes \
+  --title 'Saving an empty note fails' \
+  --description 'POST add with an empty body returns HTTP 500. Expected a validation error. Seen on release r12; repeats every time.' \
+  --hypothesis 'The body check runs after the insert.' --json
+
+bedrock issues --json                    # open issues across every pebble you may see
+bedrock issues notes --state all --json  # one pebble; --state open (default), fixed or all
+bedrock issues show 12 --json            # description and hypothesis
+bedrock issues fix 12 --json             # once the fix is live
+```
+
+| Request | Result | Scoped action |
+|---------|--------|---------------|
+| `POST /api/pebbles/:name/issues` with `{ title, description, hypothesis? }` | the issue plus `created` | `lifecycle` or `monitor` |
+| `GET /api/issues?pebble=&state=open\|fixed\|all&cursor=` | `{ issues, cursor }` | `logs` or `monitor` |
+| `GET /api/issues/:id` | the issue | `logs` or `monitor` |
+| `POST /api/issues/:id/fix` | the issue | `lifecycle` or `monitor` |
+
+An issue is `{ id, pebble, title, description, hypothesis, state, created_at, fixed_at }`:
+`hypothesis` is null when nobody recorded one, `state` is `open` or `fixed`, and times
+are Unix milliseconds (`fixed_at` null while open). IDs are integers, unique across the
+daemon and never reused. Lists default to open issues, newest first, at most 100 per
+page, without `description` and `hypothesis`; pass the returned `cursor` for the next page.
+
+- Send up to 256 KiB of UTF-8 JSON. Text must be well-formed Unicode, nonempty after
+  trimming and free of NUL. The one-line title can have up to 200 UTF-16 code units,
+  the description 20,000 and the hypothesis 10,000. Unknown fields are refused, so
+  a misspelled `hypothesis` is not lost. Violations return 400 `INVALID_ARGS`.
+- The pebble must exist when an issue is filed (404 `PEBBLE_NOT_FOUND`, with suggestions).
+  Issues stay after `bedrock rm` and can still be listed and fixed. A later pebble with
+  the same name shares them.
+- Filing an issue identical to an open one (pebble, title, description and hypothesis)
+  returns that one with `created: false`. Fixing twice keeps the first `fixed_at`. There is
+  no reopening, editing or deletion; file a new issue when a bug returns.
+- Pebble globs apply to every route. Lists contain only matching pebbles; naming another
+  pebble returns 403 `FORBIDDEN`. An ID outside the scope returns the same 404 `NOT_FOUND`
+  as an unknown ID.
+- A token with `lifecycle` but neither `logs` nor `monitor` gets only
+  `{ id, pebble, state }` when fixing and `{ id, pebble, state, created }` when filing.
+- Reports are stored as written, without the scrubbing that captured errors get.
+
+Storage is `$BEDROCK_HOME/issues.sqlite`, written by the alerts Worker with full
+synchronization, so a filed issue survives a restart. It has its own file so reports
+cannot use the page budget of pending alerts, and a broken file does not stop paging. A
+storage failure returns `ISSUES_UNAVAILABLE` (or `DISK_FULL` for space exhaustion).
+A stopped or busy Worker returns `ALERTS_UNAVAILABLE`. It refuses new issue requests at
+16 pending operations to leave capacity for alerts. Retry after the fault clears.
+Issues have no retention limit and, like alert
+state, are not in the daemon backups.
 
 ### Custom metrics
 
@@ -1595,8 +1680,8 @@ both nonempty arrays. Pebble globs use full-name matching with `*` (any sequence
 and `?` (one character), lowercase letters, digits and hyphens only. Actions are:
 
 - `deploy`: POST deploy, including a first deploy, for matching names.
-- `lifecycle`: start, stop, restart, rollback and confirmed deletion.
-- `logs`: read and follow logs.
+- `lifecycle`: start, stop, restart, rollback and confirmed deletion; file and fix [issue reports](#issue-reports).
+- `logs`: read and follow logs; read issue reports.
 - `secrets`: read and update secrets (including requested restart).
 - `status`: GET `/api/pebbles` and `/api/status`, filtered to matching pebbles,
   plus per-pebble metrics/resources/lifecycle (see [Daemon telemetry](#daemon-telemetry)).
@@ -1606,7 +1691,8 @@ and `?` (one character), lowercase letters, digits and hyphens only. Actions are
 - `monitor`: read `/api/status`, `/api/pebbles`, per-pebble `metrics`, `resources`, `lifecycle`, `logs`
   (including follow), `errors` (including issue detail), and
   `/api/jobs/:pebble/history`; read `/api/alerts`, POST `/api/alerts/silence`
-  and `/api/alerts/test`, and POST error issue `resolve`/`ignore`. Error merge,
+  and `/api/alerts/test`, and POST error issue `resolve`/`ignore`; read, file and fix
+  [issue reports](#issue-reports). Error merge,
   error transition history, events history, job control, and backup listing are excluded.
   Per-pebble routes enforce the token's globs. Status/list filter matching pebbles
   with the same daemon metadata restrictions as `status`. Alerts return only
@@ -1651,6 +1737,46 @@ connection writes to the pebble DB. Invalid registered permissions return 400
 this API and prints the raw token once; `pebble-token revoke <pebble> <id> --yes`
 revokes it. Both accept `--as <email>`, `--url`, `--token`, and `--json` (one JSON
 value on stdout). There is no service-token list API, so no CLI `ls` command.
+
+`bedrock connect <from> <to> [--permissions <a,b>] [--as <email>]` calls
+`POST /api/pebbles/:to/connections` with `{ from, permissions? }` (default
+`["profile:caller"]`). The daemon creates a token on `to` named after `from`, saves
+`<TO>_URL` and `<TO>_TOKEN` (upper case, `-` becomes `_`) as secrets of `from`, and
+restarts `from` if it has a process; `from` may be undeployed. It then revokes every
+older connection token of that pair, whichever creator made it. Tokens made by
+`pebble-token create` are never touched. If saving fails, the new token is revoked. If the restart
+fails, the call returns `CONNECTION_NOT_LIVE`, the secrets stay saved and older tokens keep working. The
+response is `{ from, to, token_id, permissions, secrets, deployed, restarted, revoked }`,
+without the token. Scoped deploy tokens get 403. The token's metadata holds
+`bedrock.caller`, exposed as `ctx.token.caller`; `ctx.tokens.create` refuses that key.
+`bedrock/connect` exports `connect(name)` with `query`, `mutate` and `fetch`, and
+`isConnected(name)`. It sends requests to the daemon's loopback port with the
+target's `Host` when `BEDROCK_API_URL` is set. Queries and mutations time out after 30 seconds
+unless you pass a signal.
+
+`bedrock/comms` is the client of the `comms` provider pebble (`packages/comms`). It
+wraps the standalone client in `bedrock/comms-client` (also served by the pebble at
+`/client.ts` for apps that are not pebbles) and turns `CommsError` into `BedrockError`, with the
+HTTP status and extra fields in `data`. The provider declares the `caller` profile and
+registers a connected pebble as a client on its first API call, using `ctx.token.caller`. An
+existing client of that name is reused and its previous token stops resolving. Revoked clients
+get `UNKNOWN_CLIENT`.
+
+### Preview deploys
+
+`bedrock deploy --preview` posts the archive to `POST /api/preview?name=<pebble>` (token
+action `deploy` on that pebble; older daemons answer 404). The daemon prepares the release,
+stops the pebble `<name>--preview`, empties its data directory, copies the live database with `VACUUM INTO`
+in a Worker, hard-links bucket files listed in that copy (copying across filesystems),
+and starts it. The candidate runs under live-migration rules when the live pebble
+is not stopped. A failed deploy leaves no preview running. The live pebble is neither paused nor changed.
+
+The child gets `BEDROCK_PREVIEW=1` and `BEDROCK_CRON=0`, and only secrets set for
+`<name>--preview`. The daemon treats its access as `creators`, its public routes as empty and
+OAuth as off, and ignores bearer tokens. Previews are skipped by scheduled backups, readiness and backup alerts,
+doctor's backup age and job wake-ups. Deploy-token globs match a preview by its base
+name. The `--preview` suffix is refused in `definePebble` and `/api/deploy`. Deleting the base
+pebble deletes its preview. Every deployed child also gets `BEDROCK_PUBLIC_URL`, its own origin.
 
 The local admin token may select an **already existing, configured creator** with
 `--as <email>` (API query `?as=<email>`). Its identity is the exact token loaded
@@ -1719,7 +1845,7 @@ spans with no start/success evidence as missing without walking every minute;
 even a long empty backlog therefore needs only one step per job. Dense evidence
 continues over subsequent sweeps/restarts, keeping one incident for the gap;
 no old backlog window is discarded and no executions are replayed.
-Intentionally idle/stopped pebbles have no expected-run pages. Removed jobs and
+Stopped pebbles have no expected-run pages; idle ones do, because the daemon wakes them for their jobs. Removed jobs and
 pebbles resolve their obsolete incidents on the next sweep.
 
 Criticality belongs to the **host config**, using existing job names, with no new
@@ -1990,8 +2116,15 @@ Custom HTTP routes may set `definePebble({ maxRequestBodySize: bytes })` (positi
 Proxied pebble HTTP requests have no idle timeout, so slow handlers and long streams work; Cloudflare still applies its own ~100-second limit for time to the first response byte.
 
 Queries, mutations, transactional routes and jobs, storage requests and each
-detached `ctx.read`/`ctx.write` run as one slot of the pebble's serialized queue;
-a slot that awaits anything slow holds every other database request. Every slot
+detached `ctx.read`/`ctx.write` run as one slot of a serialized queue. There are
+two: the write queue (mutations, transactional routes and jobs, uploads and
+deletes, `ctx.write`) and the read queue (queries, `ctx.read`, file reads, token
+checks). The read queue has its own read-only SQLite connection, opened on first
+use, so reads run while a write slot is open and see the last committed snapshot.
+SQLite calls themselves are synchronous on one thread: only a slot that awaits
+gives way. A slot that awaits anything slow holds every other call in its queue.
+A live query whose refresh overlaps a commit to a table it newly depends on is read
+again before that save is acknowledged. Every slot
 is timed from when it starts (the previous slot has released) to when it ends.
 A slot longer than `BEDROCK_SLOW_SLOT_MS` (milliseconds, default 200, read when
 the runtime starts) logs one `console.warn` line naming its kind (`query`,
@@ -2105,8 +2238,8 @@ function. Call `run` from a detached route, a `{ transaction: false }` job, a so
 **Configuration.** Set `AGENTS_OWNER` on the provider to the subscription owner's creator email.
 Runs, answers, models and status require that identity. Missing or blank values disable access with
 `AGENTS_NOT_CONFIGURED`. The caller reads two secrets: `AGENTS_URL` (`https://agents.<domain>`) and `AGENTS_TOKEN`, a
-pebble token on `agents` with `profile:caller` (`route:POST /v1/runs`, `route:GET /v1/status`, `route:GET /v1/models`, `route:POST /v1/runs/answer`), minted with
-`bedrock pebble-token create agents --name <caller> --permissions profile:caller --as <owner>`. The token's name
+pebble token on `agents` with `profile:caller` (`route:POST /v1/runs`, `route:GET /v1/status`, `route:GET /v1/models`, `route:POST /v1/runs/answer`), set by
+`bedrock connect <caller> agents --as <owner>`. The token's name
 is the caller name in the run log. When `BEDROCK_API_URL` is set (every deployed child), requests go to the
 daemon's loopback port with the provider's `Host`, never through the tunnel. Missing secrets throw
 `AGENTS_NOT_CONFIGURED`.
@@ -2466,7 +2599,7 @@ against end users and the internet, not hostile creators.
 - Every CLI command supports `--json` (machine-readable output, one JSON object on stdout, except doctor returns its checks array) and is idempotent.
 - Errors are typed (`BedrockError` with `code`, `message`, `hint`) — the hint says how to fix it.
 - `bedrock dev` runs the full stack locally (daemon + pebble + fake auth) at `http://<pebble>.localhost:<port>`.
-- The package ships the complete author guide `AGENTS.md` and a short `llms.txt` index.
+- The package ships the author guide (`AGENTS.md`, plus one file per topic in `guide/`) and a short `llms.txt` index.
 - Destructive commands such as `bedrock rm` and `bedrock backup restore` require `--yes`.
 
 ### CLI usage

@@ -1,0 +1,18 @@
+name = "comms-inbound"
+main = "src/index.ts"
+compatibility_date = "2026-10-19"
+workers_dev = true
+
+[[send_email]]
+name = "EMAIL"
+
+[vars]
+COMMS_URL = "https://comms.example.com" # Your comms pebble.
+
+# Secret: wrangler secret put COMMS_INBOUND_TOKEN
+# Secret: wrangler secret put COMMS_RELAY_TOKEN (same value as comms's COMMS_MAIL_RELAY_TOKEN)
+# POST /send is exposed at https://comms-inbound.<account>.workers.dev.
+# Email handlers are triggered by Email Routing, not an HTTP route. Configure
+# literal <client>@notify.example.com rules to this Worker and enable support_subaddress.
+# Subdomain catch-all is unsupported. Preview: bun run admin cloudflare sync-routes --check
+# from the repository root; --apply changes routes when authorized.

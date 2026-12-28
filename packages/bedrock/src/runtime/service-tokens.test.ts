@@ -22,5 +22,7 @@ test("IPC service token creation waits for the executor and shares token permiss
     expect(invalid).toMatchObject({ op: "reply", requestId: "bad" });
     expect(invalid.error?.code).toBe("INVALID_TOKEN_PERMISSION");
     expect((await execute("query", "inspect", null, new Request("http://localhost"), { user }, ctx => ctx.tokens.list())).value).toHaveLength(1);
+    const forged = execute("mutation", "forge", null, new Request("http://localhost"), { user }, ctx => ctx.tokens.create({ name: "x", permissions: ["*"], metadata: { "bedrock.caller": "chrono" } }));
+    await expect(forged).rejects.toMatchObject({ code: "INVALID_TOKEN_METADATA" });
   } finally { await execute.close(); database.close(); temp.cleanup(); }
 });

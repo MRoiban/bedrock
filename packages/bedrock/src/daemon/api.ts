@@ -2,15 +2,18 @@ import { backupState as readBackupState } from "../backup/state";
 import { suggestDaemonError } from "./suggestions";
 import { readConfig } from "./config";
 import { alertsApi } from "./alerts/api";
+import { issuesApi } from "./issues/api";
 import { errorApi } from "./errors/api";
 import { collectStatus, telemetryQuery } from "./telemetry/api";
 import { tokenCreator } from "./creator";
 import type { SessionLinks } from "../auth/session-links";
 import { join } from "node:path";
 import { authorizeScope, matchesPebble, type TokenScope } from "./token-scope";
+import { createConnections } from "./connections";
 import { createSecrets } from "./secrets";
 import type { BuildInfo } from "../version";
 import { daemonFeatures } from "../features";
+import { isPreview, previewName } from "../preview";
 import { tokenHash } from "./db";
 import { validateName } from "../config";
 import { BedrockError, asBedrockError } from "../error";
@@ -32,6 +35,8 @@ export function daemonError(error: unknown, request?: Request) {
 }
 export function createApi(db: DaemonDatabase, releases: Releases, supervisor: Supervisor, tunnelStatus = () => ({ running: false, pid: null as number | null }), backups?: ReturnType<typeof import("../backup").createBackups>, config?: import("./config").DaemonConfig, maintenance?: { info: BuildInfo; update: () => Promise<unknown> }, identity?: { adminToken: string; links: SessionLinks; port: () => number }) {
   const secrets = createSecrets(db.home);
+  const connections = createConnections(releases, supervisor, secrets);
+  const pebbleOrigin = (name: string) => config!.domain === "localhost" ? `http://${name}.localhost:${identity!.port()}` : `https://${name}.${config!.domain}`;
   const instanceId = crypto.randomUUID();
   return async (request: Request) => {
     const token = /^Bearer (\S+)$/.exec(request.headers.get("authorization") ?? "")?.[1];
@@ -44,6 +49,8 @@ export function createApi(db: DaemonDatabase, releases: Releases, supervisor: Su
   async function route(request: Request, token: string, scope: TokenScope | null) {
     const alertResponse = await alertsApi(request, supervisor.alerts, scope);
     if (alertResponse) return alertResponse;
+    const issueResponse = await issuesApi(request, supervisor.alerts, scope, name => { if (!supervisor.child(name)?.devSource) releases.record(name); });
+    if (issueResponse) return issueResponse;
     const records = () => db.list().filter(record => !scope || matchesPebble(scope, record.name));
     const url = new URL(request.url);
     const secretMatch = /^\/api\/pebbles\/([^/]+)\/secrets$/.exec(url.pathname);
@@ -65,8 +72,7 @@ export function createApi(db: DaemonDatabase, releases: Releases, supervisor: Su
       const name = sessionMatch[1]!; validateName(name); releases.record(name);
       const user = tokenCreator(db, token, identity.adminToken, config.creators, url.searchParams.get("as"));
       const body = await request.json().catch(() => { throw new BedrockError("INVALID_ARGS", "Invalid JSON body.", "Send { ttl?: \"15m\" }."); });
-      const origin = config.domain === "localhost" ? `http://${name}.localhost:${identity.port()}` : `https://${name}.${config.domain}`;
-      const value = identity.links.create(user, name, body?.ttl, origin);
+      const value = identity.links.create(user, name, body?.ttl, pebbleOrigin(name));
       return Response.json({ ok: true, value }, { headers: { "cache-control": "no-store" } });
     }
     if (serviceMatch && (request.method === "POST" && !serviceMatch[2] || request.method === "DELETE" && serviceMatch[2])) {
@@ -74,6 +80,13 @@ export function createApi(db: DaemonDatabase, releases: Releases, supervisor: Su
       const user = tokenCreator(db, token, identity?.adminToken ?? "", config?.creators ?? [], url.searchParams.get("as"));
       const body = request.method === "POST" ? await request.json().catch(() => { throw new BedrockError("INVALID_ARGS", "Invalid JSON body.", "Send { name, permissions: string[] }."); }) : undefined;
       const value = await releases.exclusive(name, () => supervisor.serviceTokens(name, user, body, serviceMatch[2]));
+      return Response.json({ ok: true, value }, { headers: { "cache-control": "no-store" } });
+    }
+    const connectMatch = /^\/api\/pebbles\/([^/]+)\/connections$/.exec(url.pathname);
+    if (connectMatch && request.method === "POST" && identity && config) {
+      const user = tokenCreator(db, token, identity.adminToken, config.creators, url.searchParams.get("as"));
+      const body = await request.json().catch(() => { throw new BedrockError("INVALID_ARGS", "Invalid JSON body.", "Send { from, permissions?: string[] }."); });
+      const value = await connections.connect(connectMatch[1]!, user, pebbleOrigin(connectMatch[1]!), body);
       return Response.json({ ok: true, value }, { headers: { "cache-control": "no-store" } });
     }
     const errorMatch = /^\/api\/pebbles\/([^/]+)\/errors(?:\/([^/]+))?(?:\/([^/]+))?$/.exec(url.pathname);
@@ -144,7 +157,17 @@ export function createApi(db: DaemonDatabase, releases: Releases, supervisor: Su
     else if (request.method === "POST" && url.pathname === "/api/deploy") {
       const name = url.searchParams.get("name") ?? "";
       validateName(name);
+      if (isPreview(name)) throw new BedrockError("INVALID_PEBBLE_NAME", `${name} is reserved for a preview.`, "Run bedrock deploy --preview from the original project.");
       value = await releases.deploy(name, request);
+    }
+    // Its own path: an older daemon answers 404 instead of deploying a preview to production.
+    else if (request.method === "POST" && url.pathname === "/api/preview") {
+      const base = url.searchParams.get("name") ?? "";
+      validateName(base);
+      const name = previewName(base);
+      releases.record(base);
+      const deployed = await releases.deploy(name, request, base);
+      value = { ...deployed, base, url: pebbleOrigin(name), services: Object.values((await Bun.file(join(deployed.release, ".bedrock-idle.json")).json()).services ?? []) };
     } else {
       const match = /^\/api\/pebbles\/([^/]+)(?:\/(logs|start|stop|restart|rollback))?$/.exec(url.pathname);
       if (!match) throw new BedrockError("NOT_FOUND", "Unknown daemon endpoint.", "Use /api/pebbles, /api/deploy, or /api/tokens.");

@@ -8,7 +8,7 @@ export async function suggestDaemonError(error: unknown, request: Request, scope
   if (!(error instanceof BedrockError)) return error;
   try {
     const url = new URL(request.url);
-    const pebble = /^\/api\/(?:pebbles|jobs)\/([^/]+)/.exec(url.pathname)?.[1] ?? url.searchParams.get("name");
+    const pebble = /^\/api\/(?:pebbles|jobs)\/([^/]+)/.exec(url.pathname)?.[1] ?? url.searchParams.get(url.pathname === "/api/issues" ? "pebble" : "name");
     const authorizeListing = (path: string) => authorizeScope(scope, new Request(new URL(path, url)));
     if (error.code === "PEBBLE_NOT_FOUND" && pebble) {
       authorizeListing("/api/pebbles");

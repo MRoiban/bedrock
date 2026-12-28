@@ -117,6 +117,7 @@ for (const path of ["/echo", "/_bedrock/ws"]) test(`idle wakes on WebSocket upgr
 
 for (const declaration of [
   'jobs: { tick: job("* * * * *", () => {}) },',
+  'sleep: false,',
   'services: { resource: service({ start() { return {}; } }) },',
   'services: { resource: service({ exclusive: true, start() { return {}; } }) },',
 ]) test(`idle never stops declarations: ${declaration}`, async () => {
@@ -124,6 +125,31 @@ for (const declaration of [
   try { await Bun.sleep(idleMs * 4); expect((await h.record()).status).toBe("running"); }
   finally { await h.cleanup(); }
 }, 10000);
+
+test("a quiet pebble sleeps between jobs and the daemon wakes it when one is due", async () => {
+  const h = await harness('jobs: { tick: job("0 0 1 1 *", () => {}) },');
+  try {
+    await h.state("idle");
+    const path = join((await h.record()).release, ".bedrock-idle.json");
+    const saved = await Bun.file(path).json();
+    expect(saved).toMatchObject({ safe: true, job_schedules: [{ name: "tick", cron: "0 0 1 1 *" }] });
+    await Bun.write(path, JSON.stringify({ ...saved, job_schedules: [{ name: "tick", cron: "* * * * *" }] }));
+    await h.state("running");
+  } finally { await h.cleanup(); }
+}, 10000);
+
+test("sleep: true lets a pebble sleep although its source uses timers and process state", async () => {
+  const h = await harness();
+  const hidden = "setInterval(() => {}, 1000);\n";
+  try {
+    await h.deploy(hidden + source());
+    await Bun.sleep(idleMs * 4);
+    expect((await h.record()).status).toBe("running");
+    await h.deploy(hidden + source("sleep: true,"));
+    await h.state("idle");
+    expect((await h.request()).status).toBe(200);
+  } finally { await h.cleanup(); }
+}, 15000);
 
 test("idle never stops detached work after its HTTP response, or a resumable upload", async () => {
   const h = await harness('storage: [bucket("files", { access: "public", maxSize: "1mb" })],');

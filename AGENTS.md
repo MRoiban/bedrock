@@ -8,7 +8,8 @@ sections you touch.
 ## Docs
 
 - When behavior changes, update `docs/reference.md` and the author guide
-  `packages/bedrock/AGENTS.md` in the same commit. Do not add implementation
+  (the topic file in `packages/bedrock/guide/`; `packages/bedrock/AGENTS.md` is its
+  short start page) in the same commit. Do not add implementation
   detail to `ARCHITECTURE.md`; it changes only when a principle or core concept does.
 - `packages/bedrock/llms.txt` is a short index; link to sections, never copy prose into it.
 - A new pebble-facing concept needs two real pebbles that use it (see ARCHITECTURE.md §3).

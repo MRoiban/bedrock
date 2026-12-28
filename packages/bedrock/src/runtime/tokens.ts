@@ -5,6 +5,7 @@ import type { PebbleConfig, TokenIdentity, TokenMetadata, User, TokenApi, Functi
 import { BedrockError } from "../error";
 import { resolveUser } from "./identity";
 import { checkAccess } from "./access";
+import { CALLER } from "../connect/names";
 import { tokenProfiles, validatePermission } from "../config/token-permissions";
 
 interface Row { id: string; user_id: string; user_json: string; name: string; permissions: string; created_at: number; last_used_at: number | null; expires_at: number | null; revoked_at: number | null; metadata: string | null }
@@ -25,6 +26,7 @@ function serializeMetadata(metadata: unknown) {
   const json = valid ? JSON.stringify(metadata) : "";
   if (!valid || Buffer.byteLength(json) > 4096)
     throw new BedrockError("INVALID_TOKEN_METADATA", "Invalid token metadata.", "Pass metadata as an object of at most 32 string values whose JSON is at most 4 KB.");
+  if (CALLER in (metadata as object)) throw new BedrockError("INVALID_TOKEN_METADATA", `Token metadata cannot set ${CALLER}.`, "Use another key; only bedrock connect may name a calling pebble.");
   return json;
 }
 export function createTokens(pebble: PebbleConfig, sqlite: Database, db: FunctionContext["db"]) {
@@ -47,9 +49,10 @@ export function createTokens(pebble: PebbleConfig, sqlite: Database, db: Functio
   function tokenIdentity(id: string, name: string, permissionsJson: string, metadataJson: string | null): TokenIdentity {
     const permissions = JSON.parse(permissionsJson) as string[];
     const { effective, profiles } = expand(permissions);
-    return { id, name, permissions, effective, profiles, metadata: metadataJson ? JSON.parse(metadataJson) : {} };
+    const metadata = metadataJson ? JSON.parse(metadataJson) as Record<string, string> : {};
+    return { id, name, permissions, effective, profiles, metadata, ...(metadata[CALLER] ? { caller: metadata[CALLER] } : {}) };
   }
-  function identify(request: Request): RequestIdentity {
+  function identify(request: Request, connection = sqlite): RequestIdentity {
     const authorization = request.headers.get("authorization");
     let user: User | null;
     try { user = resolveUser(request); }
@@ -64,7 +67,7 @@ export function createTokens(pebble: PebbleConfig, sqlite: Database, db: Functio
       if (authorization?.startsWith("Bearer brk_")) checkAccess(pebble, null);
       return { user: null, token: null };
     }
-    const row = sqlite.query<Row, [string]>("SELECT * FROM _bedrock_tokens WHERE hash = ?").get(hash(authorization.slice(7)));
+    const row = connection.query<Row, [string]>("SELECT * FROM _bedrock_tokens WHERE hash = ?").get(hash(authorization.slice(7)));
     const now = Date.now();
     if (!row || row.revoked_at !== null || row.expires_at !== null && row.expires_at <= now) throw unauthenticated();
     const identity = { user: JSON.parse(row.user_json) as User, token: tokenIdentity(row.id, row.name, row.permissions, row.metadata) };
@@ -74,7 +77,7 @@ export function createTokens(pebble: PebbleConfig, sqlite: Database, db: Functio
   }
   const describe = (row: typeof pebbleTokens.$inferSelect): TokenMetadata => ({ ...tokenIdentity(row.id, row.name, row.permissions, row.metadata),
     unknownProfiles: expand(JSON.parse(row.permissions)).unknownProfiles, createdAt: row.createdAt, lastUsedAt: row.lastUsedAt, expiresAt: row.expiresAt });
-  function api(identity: RequestIdentity, writable: boolean): TokenApi {
+  function api(identity: RequestIdentity, writable: boolean, source = db): TokenApi {
     function guard(write = false) {
       if (!pebble.tokens) throw new BedrockError("TOKENS_DISABLED", "Pebble tokens are disabled.", "Set tokens: true in definePebble.");
       if (write && !writable) throw new BedrockError("READ_ONLY", "Tokens can only be changed in a mutation.", "Use a mutation or ctx.write callback.");
@@ -95,7 +98,7 @@ export function createTokens(pebble: PebbleConfig, sqlite: Database, db: Functio
           name: input.name, permissions, createdAt, expiresAt, metadata: metadataJson }).run();
         return { ...tokenIdentity(id, input.name, permissions, metadataJson), token, createdAt, expiresAt };
       },
-      list() { const user = guard(); return db.select().from(pebbleTokens).where(and(eq(pebbleTokens.userId, user.id), isNull(pebbleTokens.revokedAt))).orderBy(asc(pebbleTokens.createdAt), asc(pebbleTokens.id)).all().map(describe); },
+      list() { const user = guard(); return source.select().from(pebbleTokens).where(and(eq(pebbleTokens.userId, user.id), isNull(pebbleTokens.revokedAt))).orderBy(asc(pebbleTokens.createdAt), asc(pebbleTokens.id)).all().map(describe); },
       revoke(id) {
         const user = guard(true);
         const row = db.select().from(pebbleTokens).where(eq(pebbleTokens.id, id)).get();

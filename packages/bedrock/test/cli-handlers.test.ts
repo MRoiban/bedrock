@@ -6,6 +6,7 @@ import { alertsCommand } from "../src/cli/alerts";
 import { backupCommand } from "../src/cli/backup";
 import { creatorCommand } from "../src/cli/creator";
 import { errorsCommand } from "../src/cli/errors";
+import { issuesCommand } from "../src/cli/issues";
 import { jobsCommand } from "../src/cli/jobs";
 import type { Handler } from "../src/cli/spec";
 
@@ -24,6 +25,11 @@ test("registry handlers preserve result commands and daemon requests", async () 
     [errorsCommand, "errors", ["notes", "--cursor=next"], "errors list", "GET", "/api/pebbles/notes/errors?cursor=next"],
     [errorsCommand, "errors", ["list", "notes"], "errors list", "GET", "/api/pebbles/notes/errors"],
     [errorsCommand, "errors", ["merge", "notes", "1", "2", "--yes"], "errors merge", "POST", "/api/pebbles/notes/errors/1/merge?target=2&confirm=true"],
+    [issuesCommand, "issues", [], "issues ls", "GET", "/api/issues"],
+    [issuesCommand, "issues", ["notes", "--state=all", "--cursor=7"], "issues ls", "GET", "/api/issues?pebble=notes&state=all&cursor=7"],
+    [issuesCommand, "issues", ["create", "notes", "--title=T", "--description=D"], "issues create", "POST", "/api/pebbles/notes/issues", { title: "T", description: "D" }],
+    [issuesCommand, "issues", ["show", "7"], "issues show", "GET", "/api/issues/7"],
+    [issuesCommand, "issues", ["fix", "7"], "issues fix", "POST", "/api/issues/7/fix"],
     [jobsCommand, "jobs", ["run", "notes", "clean up"], "jobs run", "POST", "/api/jobs/notes?job=clean%20up"],
     [jobsCommand, "jobs", ["history", "notes"], "jobs history", "GET", "/api/jobs/notes/history"],
     [backupCommand, "backup", ["restore", "notes", "--yes", "--at=timestamp"], "backup restore", "POST", "/api/backup/restore?name=notes&at=timestamp&confirm=true"],
@@ -44,6 +50,7 @@ test("registry CLI errors name missing arguments, bad options and semantic confl
   const cases: [string[], string, string, string?][] = [
     [["alerts", "silence", "fp"], "INVALID_ARGS", "--for"],
     [["errors", "merge", "notes", "1"], "INVALID_ARGS", "<target>"],
+    [["issues", "create", "notes", "--title", "T"], "INVALID_ARGS", "--description"],
     [["secrets", "set", "notes"], "INVALID_ARGS", "<NAME>"],
     [["secrets", "unset", "notes", "BEDROCK_URL"], "INVALID_ARGS", "BEDROCK_URL"],
     [["jobs", "rn", "notes", "cleanup"], "INVALID_ARGS", "'rn'", "bedrock jobs run notes cleanup"],

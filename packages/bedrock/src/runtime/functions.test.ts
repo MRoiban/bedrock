@@ -178,3 +178,30 @@ test("HTTP functions serialize once before commit, roll back failures and replay
     expect(database.sqlite.query("SELECT n FROM writes ORDER BY n").all()).toEqual([{ n: 1 }, { n: 3 }]);
   } finally { await execute.close(); database.close(); temp.cleanup(); }
 });
+
+test("reads run beside a held write and see only committed rows", async () => {
+  const temp = tempDirectory();
+  const items = sqliteTable("items", { id: text("id").primaryKey() });
+  const database = openDatabase(temp.dir, { items });
+  database.sqlite.exec("CREATE TABLE items (id TEXT PRIMARY KEY)");
+  const written = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const execute = createExecutor(definePebble({
+    name: "reader",
+    queries: {
+      list: query(({ db }) => db.select().from(items).all()),
+      raw: query(({ db }) => { db.$client.exec("INSERT INTO items VALUES ('illegal')"); }),
+    },
+  }), database);
+  const request = new Request("http://localhost/");
+  try {
+    const held = execute.job(async ({ db }) => { db.insert(items).values({ id: "a" }).run(); written.resolve(); await release.promise; });
+    await written.promise;
+    const list = async () => (await execute("query", "list", null, request)).value;
+    expect(await list()).toEqual([]);
+    expect(await execute.detached(request, ctx => ctx.read(({ db }) => db.select().from(items).all()))).toEqual([]);
+    await expect(execute("query", "raw", null, request)).rejects.toMatchObject({ code: "FUNCTION_FAILED" });
+    release.resolve();
+    await held;
+    expect(await list()).toEqual([{ id: "a" }]);
+  } finally { release.resolve(); await execute.close(); database.close(); temp.cleanup(); }
+});

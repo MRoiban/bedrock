@@ -49,7 +49,7 @@ export function createJobs(definitions: Record<string, JobDefinition>, execute: 
     for (const [name, match] of matches) if (match(date)) void run(name, minute * 60000).catch(() => {});
   }
   return {
-    run, tick,
+    run, tick, busy: () => running.size > 0,
     list: () => Object.entries(definitions).map(([name, { cron }]) => ({ name, cron, running: running.has(name) })),
     start() { if (matches.size && !stopped && !timer) { tick(); timer = setInterval(tick, 1000); timer.unref(); } },
     async stop() { stopped = true; clearInterval(timer); await Promise.allSettled(running.values()); },

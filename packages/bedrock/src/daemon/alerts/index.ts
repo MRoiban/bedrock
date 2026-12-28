@@ -1,9 +1,11 @@
+import { isPreview } from "../../preview";
 import { backupState as readBackupState } from "../../backup/state";
 import { join } from "node:path";
 import { BedrockError } from "../../error";
 import type { DaemonDatabase } from "../db";
 import { readConfig, type DaemonConfig } from "../config";
 import type { Supervisor } from "../supervisor";
+import type { IssueRequest } from "../issues/store";
 import type { JobEvent, PebbleCheck, Readiness, Snapshot } from "./model";
 interface Pending { resolve: (value: any) => void; reject: (error: unknown) => void; timer: ReturnType<typeof setTimeout> }
 export class Alerts {
@@ -37,7 +39,9 @@ export class Alerts {
     if (!this.stopped) { const timer = setTimeout(() => this.startWorker(), 60000); timer.unref(); }
   }
   private rpc(op: string, body: object = {}) {
-    if (!this.worker || this.pending.size >= 128) return Promise.reject(new BedrockError("ALERTS_UNAVAILABLE", "Alerts unavailable or busy.", "Retry shortly and inspect daemon logs; serving continues."));
+    // Reserve room for probes and job events even when issue writes hit SQLite's lock timeout.
+    const limit = op === "issues" ? 16 : 128;
+    if (!this.worker || this.pending.size >= limit) return Promise.reject(new BedrockError("ALERTS_UNAVAILABLE", "Alerts unavailable or busy.", "Retry shortly and inspect daemon logs; serving continues."));
     const id = ++this.id;
     return new Promise<any>((resolve, reject) => {
       const timer = setTimeout(() => this.crash(), 5000); timer.unref();
@@ -57,6 +61,8 @@ export class Alerts {
   history(pebble: string) { return this.rpc("history", { pebble }); }
   silence(fingerprint: string, until: number) { return this.rpc("silence", { fingerprint, until }); }
   test() { return this.rpc("test"); }
+  /** Hand-filed reports share this Worker but have their own database. */
+  issues(request: IssueRequest) { return this.rpc("issues", { request }); }
   dispatchForTests() { return this.rpc("dispatchForTests"); }
   snapshotForTests(snapshot: Snapshot) { return this.rpc("snapshot", { snapshot }); }
   status(name: string, status: string) {
@@ -74,7 +80,8 @@ export class Alerts {
     this.timer = setInterval(tick, 30000); this.timer.unref(); tick();
   }
   private async probe(db: DaemonDatabase, supervisor: Supervisor, config: DaemonConfig, tunnel: () => boolean | null) {
-    const records = db.list(), pebbles: PebbleCheck[] = [];
+    // Nobody is paged for a preview.
+    const records = db.list().filter(record => !isPreview(record.name)), pebbles: PebbleCheck[] = [];
     let index = 0;
     const work = async () => {
       while (index < records.length) {
@@ -86,7 +93,9 @@ export class Alerts {
           if (supervisor.child(record.name) !== child) { child = supervisor.child(record.name); readiness = "starting"; }
         }
         this.readiness.set(record.name, { state: readiness, observed_at: Date.now() });
-        pebbles.push({ name: record.name, status: record.status, release: record.release, readiness, ...(child?.jobSchedules ? { jobs: child.jobSchedules } : {}) });
+        pebbles.push({ name: record.name, status: record.status, release: record.release, readiness, ...(child?.jobSchedules ? { jobs: child.jobSchedules }
+          // A sleeping pebble is woken for its jobs, so they are still expected to run.
+          : record.status === "idle" ? { jobs: await supervisor.sleepingJobs(record.release) } : {}) });
       }
     };
     await Promise.all([work(), work()]);

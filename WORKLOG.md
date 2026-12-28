@@ -1,5 +1,33 @@
 # Work log
 
+## Issue reports (2026-12-28)
+Owner asked (by voice) for a way for agents to file bugs. On `feat/ledger-improvements`, not deployed or pushed. The live daemon needs an upgrade before `bedrock issues` works against it.
+- Shape follows GitHub Issues (file under the pebble, list across pebbles, open by default), cut to the owner's fields. No comments, labels, assignees, editing or reopening on purpose.
+- Own file `issues.sqlite` in the alerts Worker: `errors.sqlite` is disposable and `alerts.sqlite` has a page budget that pending pages need. It is not in backups; adding it is an open choice for the owner.
+- Review of `48db9b0`: 128 issue requests could crowd out an alert snapshot. At 50 ms per locked write that queue could also exceed the Worker's 5 s deadline. With the new limit, a local replay holding a write lock on `issues.sqlite` queued the alert in 0.82 s. The Worker and disk are still shared.
+- Splitting `bun test` into file groups can fail a random test with `RangeError: Cannot use a closed database` from `sweepQuiet`: a test leaves a `Supervisor` idle timer running after closing its database. Also seen on `200caa2`, so it is not from this change. Not fixed.
+
+## Hibernation swapped out live Babel sessions (2026-12-22)
+Read from the host's own per-minute memory history (`observability.sqlite`, `resources`, 5.5 days), old daemon `a374338` plus local edits (the checkout had moved on to `5664f22` without a restart; the hibernation code is the same).
+- `sweepQuiet` only looked at requests. Babel's detached Codex sessions ran at 30-50% CPU and were reclaimed about 15 minutes after the last request, 48 times; most of the memory was back within 10 minutes. `university-mail` (Chromium, about 0.7% CPU) was worse: 106 reclaims, 54 GB swapped out, all back within 30 minutes. CPU alone cannot spot that one, hence the back-off.
+- `worker.terminate()` does not cancel a `memory.reclaim` write. The thread runs on, its descriptor leaks for good and `busy` was released, so reclaims piled up. The 16 descriptors open in the daemon are probably 16 such timeouts. Timed-out reclaims logged no `hibernate` event.
+- `workingset_refault_anon` and `memory.swap.current` do not show memory returning reliably here; regrowth of `anon` does.
+- Controlled run (three variants at once, 64 MiB children, two idle intervals): old code reclaimed the live child twice, worst pause about 42 ms against 1-4 ms; the new code never touched it, and still released the idle child. Swap was already moving to the SSD that day, so HDD latency was not reproduced.
+
+## Ledger improvements (2026-12-22)
+Seven owner-picked items plus Comms, one commit each, on `feat/ledger-improvements` (from `fix/recovery-agent-lifecycle`). Nothing deployed or pushed.
+
+- **Comms is now in this repo** (`packages/comms`, owner decision). It was copied from the private standalone project at its `841e93d` and stripped of real domains and account ids. This GitHub repo is public, so a push publishes that code; keep the owner's values in secrets.
+- **Live since 2026-12-22.** The daemon runs this branch at `3157947`; its database copy is `bedrock.sqlite.pre-3157947` and the previous checkout was `5664f22`. `packages/comms` replaced the standalone project on the existing `comms` pebble with its data kept. chrono, cloudly, netflix and newspaper-nightly are connected, and their copied clients now re-export `bedrock/comms-client`. `bedrock-monitor` is the daemon's alert client, not a pebble, and keeps its own token.
+- A connection identifies its client by pebble name. newspaper-nightly was registered as `newspaper`, so its row was renamed first (sender address, id and history kept); connecting without that would have created a second client.
+- The standalone Comms checkout is no longer deployed but still exists. Retire it only when the owner says so.
+- Upgrade the daemon before pebbles that use `bedrock connect`, `sleep` or previews.
+- `database.reader()` helps only when a write awaits something. SQLite calls are synchronous, so a long statement still blocks the pebble's single thread.
+- The mail Worker (`packages/comms/worker`) has its own dependencies and is skipped by the root `bun test`.
+- On this host with load near 50, the "deploys notes" test needs about 55 s of its 60 s limit, nearly all in `bun install`; rerun it alone with a longer limit before calling it a regression.
+- `backup-rollback` and `daemon-suggestions` can fail with `BACKUP_BUSY` on a slow disk: the daemon starts its first scheduled backup right after boot, and the test's own backup collides with it. Not fixed.
+- Full suite split in groups at load 53: 11 failures, 9 of them time limits; all 11 passed when rerun with long limits.
+
 ## Recovery and session retention (2026-12-14)
 
 The agents pebble has its own release. Updating the host alone leaves the old sweeper running. Its additive migration leaves legacy Codex routes unknown. Keep these records until ownership can be established. A deletion refusal must keep the database row. The hourly job reserves a leaf before calling a vendor so concurrent forks cannot race it.

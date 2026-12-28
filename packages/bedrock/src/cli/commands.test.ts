@@ -2,7 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { commands } from "./commands";
 import { globalFlags, remoteFlags, type CommandSpec } from "./spec";
 
-const authorGuide = await Bun.file(new URL("../../AGENTS.md", import.meta.url)).text();
+const packageRoot = new URL("../../", import.meta.url);
+const guideFiles = ["AGENTS.md", ...[...new Bun.Glob("guide/*.md").scanSync(Bun.fileURLToPath(packageRoot))].map(file => file.replaceAll("\\", "/")).sort()];
+const guide = new Map(await Promise.all(guideFiles.map(async file => [file, await Bun.file(new URL(file, packageRoot)).text()] as const)));
+const authorGuide = [...guide.values()].join("\n");
 const reference = await Bun.file(new URL("../../../../docs/reference.md", import.meta.url)).text();
 
 function entries(specs: readonly CommandSpec[], parent: string[] = []): { spec: CommandSpec; path: string[] }[] {
@@ -118,12 +121,28 @@ describe("CLI command registry", () => {
   });
 
   test("guide links point to existing headings outside code blocks", () => {
-    const headings = headingSlugs(authorGuide);
+    const headings = new Map([...guide].map(([file, text]) => [file, headingSlugs(text)]));
     for (const { spec, path } of all) {
       if (!spec.hidden) expect(spec.docs?.length, path.join(" ")).toBeGreaterThan(0);
       for (const doc of spec.docs ?? []) {
-        expect(doc).toMatch(/^AGENTS\.md#[a-z0-9_-]+$/);
-        expect(headings.has(doc.slice("AGENTS.md#".length)), `missing guide anchor ${doc}`).toBe(true);
+        const [file, anchor] = doc.split("#");
+        expect(headings.get(file!)?.has(anchor!), `missing guide anchor ${doc}`).toBe(true);
+      }
+    }
+  });
+
+  test("the guide's own links resolve and its start page lists every topic", async () => {
+    const start = guide.get("AGENTS.md")!;
+    for (const file of guideFiles.slice(1)) expect(start, `AGENTS.md does not list ${file}`).toContain(`](${file})`);
+    const index = await Bun.file(new URL("llms.txt", packageRoot)).text();
+    for (const [file, text] of [...guide, ["llms.txt", index] as const]) {
+      for (const [, path, anchor] of text.matchAll(/\]\((?!https?:)([^)#\s]*)(?:#([^)\s]+))?\)/g)) {
+        const url = new URL(path || file, path ? new URL(file, packageRoot) : packageRoot);
+        // Links to repository files outside the package only need to exist.
+        if (!url.href.startsWith(packageRoot.href)) { expect(await Bun.file(url).exists(), `${file} links to missing ${path}`).toBe(true); continue; }
+        const target = url.href.slice(packageRoot.href.length);
+        expect(guide.has(target), `${file} links to missing ${path}`).toBe(true);
+        if (anchor) expect(headingSlugs(guide.get(target)!).has(anchor), `${file} links to missing ${path}#${anchor}`).toBe(true);
       }
     }
   });

@@ -146,3 +146,31 @@ test("stop during boot invalidates the pending launch and waiting requests", asy
     expect(h.supervisor.nextRetryAt("fake")).toBeNull();
   } finally { await h.cleanup(); }
 });
+
+test("boot starts several pebbles at once and a waiting request moves its pebble forward", async () => {
+  const h = await fixture();
+  // Failed starts must not retry during the test: a retry would call the gated launch again.
+  h.timing.baseMs = h.timing.fastCapMs = 60_000;
+  const started: string[] = [];
+  const gates = new Map<string, () => void>();
+  h.supervisor.launch = (async (name: string) => {
+    started.push(name);
+    await new Promise<void>(resolve => gates.set(name, resolve));
+    throw new Error("not needed for this test");
+  }) as unknown as typeof h.supervisor.launch;
+  try {
+    h.db.remove("fake");
+    for (const name of ["a", "b", "c", "d", "e", "f"]) h.db.save({ name, release: h.db.home, previous_release: null, status: "running" });
+    const restore = h.supervisor.restore();
+    await until(() => started.length === 4);
+    void h.supervisor.ensure("f");
+    gates.get("a")!();
+    await until(() => started.length === 5);
+    expect(started).toEqual(["a", "b", "c", "d", "f"]);
+    for (const name of ["b", "c", "d", "f"]) gates.get(name)!();
+    await until(() => started.includes("e"));
+    gates.get("e")!();
+    await restore;
+    expect(started).toHaveLength(6);
+  } finally { for (const open of gates.values()) open(); await h.cleanup(); }
+});

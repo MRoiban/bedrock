@@ -1,3 +1,4 @@
+import { connect } from "../connect";
 import { BedrockError } from "../error";
 
 /**
@@ -113,23 +114,6 @@ export type AgentBackend = (run: AgentRun) => Promise<AgentResult>;
 
 let override: AgentBackend | undefined;
 
-function target(path: string) {
-  const url = process.env.AGENTS_URL;
-  const token = process.env.AGENTS_TOKEN;
-  if (!url || !token) throw new BedrockError("AGENTS_NOT_CONFIGURED", "This pebble has no access to the agents provider.",
-    "Create a token with `bedrock pebble-token create agents --name <this pebble> --permissions profile:caller --as <owner email>`, then set the secrets AGENTS_URL (https://agents.<domain>) and AGENTS_TOKEN.");
-  const headers: Record<string, string> = { authorization: `Bearer ${token}`, "content-type": "application/json" };
-  // On the host itself, go straight to the daemon instead of out through the tunnel and back.
-  const local = process.env.BEDROCK_API_URL;
-  try {
-    const provider = new URL(path, url);
-    if (!local) return { url: provider, headers };
-    return { url: new URL(path, local), headers: { ...headers, host: provider.host } };
-  } catch {
-    throw new BedrockError("AGENTS_NOT_CONFIGURED", "Invalid agents provider URL.", "Check AGENTS_URL and BEDROCK_API_URL.");
-  }
-}
-
 function thrown(error: { code?: string; message?: string; hint?: string } | undefined, status?: number) {
   return new BedrockError(error?.code ?? "AGENT_FAILED", error?.message ?? `The agents provider answered ${status ?? "with an error"}.`, error?.hint ?? "Check `bedrock status agents` and `bedrock logs agents`.");
 }
@@ -138,13 +122,18 @@ function cancelled() {
   return new BedrockError("AGENT_CANCELLED", "The run was cancelled.", "Start it again if you still need the answer.");
 }
 
-async function connect(path: string, init?: RequestInit) {
-  const { url, headers } = target(path);
+const provider = connect("agents");
+
+async function request(path: string, init: RequestInit = {}) {
   try {
-    return await fetch(url, { ...init, headers, redirect: "error" });
-  } catch {
-    if (init?.signal?.aborted) throw cancelled();
-    throw new BedrockError("AGENT_UNAVAILABLE", "Could not reach the agents provider.", "Check AGENTS_URL and `bedrock status agents`.");
+    return await provider.fetch(path, { ...init, headers: { "content-type": "application/json" } });
+  } catch (error) {
+    if (init.signal?.aborted) throw cancelled();
+    const code = error instanceof BedrockError ? error.code : undefined;
+    if (code === "PEBBLE_NOT_CONNECTED") throw new BedrockError("AGENTS_NOT_CONFIGURED", "This pebble has no access to the agents provider.",
+      "Run `bedrock connect <this pebble> agents --as <owner email>` on the server. Under `bedrock dev`, set AGENTS_URL and AGENTS_TOKEN, or use agents.use().");
+    if (code === "PEBBLE_UNAVAILABLE") throw new BedrockError("AGENT_UNAVAILABLE", "Could not reach the agents provider.", "Check AGENTS_URL and `bedrock status agents`.");
+    throw error;
   }
 }
 
@@ -152,7 +141,7 @@ async function remote(run: AgentRun): Promise<AgentResult> {
   const { signal, onEvent, user, job, ...body } = run;
   const actor = job === true ? "job" : { email: user?.email };
   // No client-side timeout: runs last up to the timeoutMs the provider enforces, and the provider keeps the stream alive.
-  const response = await connect("/v1/runs", { method: "POST", body: JSON.stringify({ ...body, actor }), ...(signal ? { signal } : {}), timeout: false } as RequestInit);
+  const response = await request("/v1/runs", { method: "POST", body: JSON.stringify({ ...body, actor }), ...(signal ? { signal } : {}), timeout: false } as RequestInit);
   if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("ndjson")) {
     const answer = await response.json().catch(() => null) as { error?: { code?: string; message?: string; hint?: string } } | null;
     throw thrown(answer?.error, response.status);
@@ -192,7 +181,7 @@ export const agents = {
 
   /** Which providers can run right now, and why not. */
   async status(): Promise<Record<AgentProvider, AgentStatus>> {
-    const response = await connect("/v1/status");
+    const response = await request("/v1/status");
     const answer = await response.json().catch(() => null) as { ok?: boolean; value?: Record<AgentProvider, AgentStatus>; error?: { code?: string } } | null;
     if (!response.ok || !answer?.value) throw thrown(answer?.error, response.status);
     return answer.value;
@@ -203,7 +192,7 @@ export const agents = {
    * too when the provider has them set up. Answers are cached for ten minutes on the provider.
    */
   async models(): Promise<Record<AgentProvider, AgentModel[]>> {
-    const response = await connect("/v1/models");
+    const response = await request("/v1/models");
     const answer = await response.json().catch(() => null) as { ok?: boolean; value?: Record<AgentProvider, AgentModel[]>; error?: { code?: string } } | null;
     if (!response.ok || !answer?.value) throw thrown(answer?.error, response.status);
     return answer.value;
@@ -211,7 +200,7 @@ export const agents = {
 
   /** Answers an agent's `question` event: labels or free text per question id. False when the run no longer waits. */
   async answer(question: string, answers: Record<string, string[]>): Promise<boolean> {
-    const response = await connect("/v1/runs/answer", { method: "POST", body: JSON.stringify({ question, answers }) });
+    const response = await request("/v1/runs/answer", { method: "POST", body: JSON.stringify({ question, answers }) });
     if (response.status === 404) return false;
     const answer = await response.json().catch(() => null) as { ok?: boolean; error?: { code?: string; message?: string; hint?: string } } | null;
     if (!response.ok || !answer?.ok) throw thrown(answer?.error, response.status);

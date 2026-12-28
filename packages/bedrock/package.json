@@ -10,7 +10,10 @@
     "./react": "./src/react/index.ts",
     "./bundler": "./src/runtime/bundler.ts",
     "./testing": "./src/testing/index.ts",
-    "./agents": "./src/agents/index.ts"
+    "./agents": "./src/agents/index.ts",
+    "./connect": "./src/connect/index.ts",
+    "./comms": "./src/comms/index.ts",
+    "./comms-client": "./src/comms/client.ts"
   },
   "bin": {
     "bedrock": "./src/cli/index.ts"
@@ -18,6 +21,7 @@
   "files": [
     "src",
     "AGENTS.md",
+    "guide",
     "llms.txt"
   ],
   "dependencies": {

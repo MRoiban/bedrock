@@ -122,7 +122,8 @@ export function createCheckpoints(sqlite: Database, path: string) {
     // The sampled limit deliberately allows one transaction and one polling interval of overshoot.
     async beforeWrite() {
       if (size < MAX_WAL) return;
-      // Every write passes through this one queue, so holding the slot gives TRUNCATE a quiet WAL.
+      // Every write passes through this one queue, so holding the slot gives TRUNCATE a
+      // quiet WAL as soon as the short reads in progress finish.
       // A short pause matches today's stall; failing the caller would be a new way for saves to break.
       const deadline = Date.now() + BACKSTOP_WAIT_MS;
       while (size >= MAX_WAL && !stopped && Date.now() >= blockedUntil && Date.now() < deadline) {

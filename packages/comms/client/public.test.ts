@@ -1,0 +1,20 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { cleanup, startComms } from "../test/helpers";
+let comms: Awaited<ReturnType<typeof startComms>>;
+beforeAll(async () => { comms = await startComms("public-integration"); });
+afterAll(async () => { await comms.stop(); cleanup(); });
+test("public client helper, guide and OpenAPI are readable before client registration", async () => {
+  const responses = await Promise.all(["/client.ts", "/agents.md", "/openapi.json"].map(path => fetch(comms.url(path))));
+  for (const response of responses) expect(response.status).toBe(200);
+  const [client, guide, spec] = responses;
+  expect(client!.headers.get("content-type")).toContain("typescript");
+  const source = await client!.text(); expect(source).toContain("export function createComms"); expect(source).toContain("timeoutMs");
+  const text = await guide!.text(); expect(text).toContain("https://comms.example.test/client.ts"); expect(text).not.toContain("../README"); expect(text).not.toContain("raw.githubusercontent");
+  const document = await spec!.json() as any;
+  expect(document.openapi).toBe("3.1.0"); expect(Object.keys(document.paths)).toEqual(["/api/v1/messages", "/api/v1/messages/{id}", "/api/v1/destinations", "/api/v1/inbound"]);
+  expect(document.components.schemas.SendInput.required).toContain("idempotency_key");
+  expect(document.components.schemas.SendInput.properties.channels.anyOf[0].items.enum).toContain("discord");
+  expect(document.components.schemas.Delivery.properties.acknowledged_at.type).toEqual(["integer", "null"]);
+  expect(document.paths["/api/v1/inbound"].get.responses["200"].content["application/json"].schema.properties.value.required).toContain("acks");
+  expect(document.components.schemas.InboundAck.required).toEqual(["id", "kind", "channel", "message_id", "delivery_id", "destination", "acknowledged_at"]);
+});
