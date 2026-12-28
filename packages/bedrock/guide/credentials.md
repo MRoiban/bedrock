@@ -38,7 +38,8 @@ unmatched pebbles (403 `FORBIDDEN`). Status/list endpoints filter matching pebbl
 Use `bedrock token create --name monitor --pebbles "bot-*" --actions monitor --json`
 for monitoring only. `monitor` permits GET status/list, matching pebble metrics, resources, lifecycle,
 logs (including follow), errors/issue detail, and job history;
-POST alert silence/test and matching issue resolve/ignore. It excludes error
+POST alert silence/test and matching error issue resolve/ignore; and reading, filing and
+fixing matching [issue reports](observability.md#issue-reports). It excludes error
 merge, error transition history, events history, job control, deploy/lifecycle changes,
 secrets, tokens, service tokens, backups, self-update and sessions. Actions combine
 additively. Fleet status/list filter matching pebbles and omit tunnel/session

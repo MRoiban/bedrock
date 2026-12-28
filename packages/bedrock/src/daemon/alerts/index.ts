@@ -5,6 +5,7 @@ import { BedrockError } from "../../error";
 import type { DaemonDatabase } from "../db";
 import { readConfig, type DaemonConfig } from "../config";
 import type { Supervisor } from "../supervisor";
+import type { IssueRequest } from "../issues/store";
 import type { JobEvent, PebbleCheck, Readiness, Snapshot } from "./model";
 interface Pending { resolve: (value: any) => void; reject: (error: unknown) => void; timer: ReturnType<typeof setTimeout> }
 export class Alerts {
@@ -58,6 +59,8 @@ export class Alerts {
   history(pebble: string) { return this.rpc("history", { pebble }); }
   silence(fingerprint: string, until: number) { return this.rpc("silence", { fingerprint, until }); }
   test() { return this.rpc("test"); }
+  /** Hand-filed reports share this Worker but have their own database. */
+  issues(request: IssueRequest) { return this.rpc("issues", { request }); }
   dispatchForTests() { return this.rpc("dispatchForTests"); }
   snapshotForTests(snapshot: Snapshot) { return this.rpc("snapshot", { snapshot }); }
   status(name: string, status: string) {

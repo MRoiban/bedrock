@@ -26,7 +26,7 @@ This page is enough for a small change. Read the topic file for the area you tou
 | [Testing](guide/testing.md) | write unit or browser tests |
 | [Operations](guide/operations.md) | install, deploy, back up, restore or repair a host; CLI rules and exit codes |
 | [Credentials](guide/credentials.md) | set secrets, mint scoped tokens or create sign-in links |
-| [Observability](guide/observability.md) | read errors, metrics, logs or alerts |
+| [Observability](guide/observability.md) | read errors, metrics, logs or alerts, or file and fix bug reports (`bedrock issues`) |
 
 ## A complete pebble
 

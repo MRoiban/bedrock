@@ -243,6 +243,58 @@ export const commands: readonly CommandSpec[] = [
     docs: ["guide/observability.md#daemon-telemetry"],
   },
   {
+    name: "issues", group: "observe", remote: true,
+    summary: "File, list and fix bug reports about pebbles",
+    description: "Durable reports written by people and agents, separate from automatically grouped errors (bedrock errors) and alert incidents (bedrock alerts). The ls subcommand is optional: bedrock issues lists open issues across every pebble you may see.",
+    defaultSubcommand: "ls",
+    subcommands: [
+      {
+        name: "ls", aliases: ["list"], remote: true,
+        summary: "List issues, newest first",
+        description: "List open issues across pebbles, or for one pebble. Pages contain at most 100 issues without their descriptions; use show for details.",
+        args: [{ name: "pebble", summary: "Only issues about this pebble" }],
+        flags: [
+          { name: "--state", value: "<state>", choices: ["open", "fixed", "all"], summary: "Issues to include (default: open)" },
+          { name: "--cursor", value: "<cursor>", summary: "Continue from a returned cursor" },
+        ],
+        examples: [
+          { run: "bedrock issues --json", summary: "List open issues across pebbles" },
+          { run: "bedrock issues notes --state all", summary: "List every issue about notes" },
+        ],
+        docs: ["guide/observability.md#issue-reports"],
+      },
+      {
+        name: "create", suggestFor: ["new", "add", "file", "report", "open"], remote: true,
+        summary: "File an issue about a pebble",
+        description: "Describe what you observed. Keep a guess about the cause out of the description and pass it as --hypothesis. Filing an identical open issue again returns the existing one. Never include secrets.",
+        args: [{ name: "pebble", required: true, summary: "Affected pebble" }],
+        flags: [
+          { name: "--title", value: "<text>", summary: "One-line summary of the problem (required)" },
+          { name: "--description", value: "<text>", suggestFor: ["--body"], summary: "Observed behavior, expected behavior and how to reproduce it (required)" },
+          { name: "--hypothesis", value: "<text>", summary: "Suspected cause, if you have one" },
+        ],
+        examples: [{ run: "bedrock issues create notes --title 'Saving fails' --description 'Saving an empty note returns HTTP 500; expected a validation error.' --hypothesis 'The body check runs after the insert.'", summary: "Report a bug with a suspected cause" }],
+        docs: ["guide/observability.md#issue-reports"],
+      },
+      {
+        name: "show", suggestFor: ["view", "get"], remote: true, summary: "Show an issue with its description and hypothesis",
+        description: "Read one issue by its ID. IDs are unique across pebbles and never reused.",
+        args: [{ name: "issue", required: true, summary: "Issue ID from the issue list" }],
+        examples: [{ run: "bedrock issues show 12", summary: "Inspect an issue" }],
+        docs: ["guide/observability.md#issue-reports"],
+      },
+      {
+        name: "fix", suggestFor: ["close", "resolve", "done"], remote: true, summary: "Mark an issue fixed",
+        description: "Record that the problem is fixed. Run this after the fix is live. Marking a fixed issue again changes nothing.",
+        args: [{ name: "issue", required: true, summary: "Issue ID to mark fixed" }],
+        examples: [{ run: "bedrock issues fix 12", summary: "Mark issue 12 fixed" }],
+        docs: ["guide/observability.md#issue-reports"],
+      },
+    ],
+    examples: [{ run: "bedrock issues --json", summary: "List open issues across pebbles" }],
+    docs: ["guide/observability.md#issue-reports"],
+  },
+  {
     name: "errors", group: "observe", remote: true,
     summary: "Inspect and manage grouped browser and server errors",
     description: "List grouped issues by pebble, inspect samples or change issue state. The ls subcommand is optional: bedrock errors notes lists issues. Resolve and ignore need no confirmation; merge requires --yes.",

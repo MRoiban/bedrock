@@ -1,5 +1,11 @@
 # Work log
 
+## Issue reports (2026-12-28)
+Owner asked (by voice) for a way for agents to file bugs. On `feat/ledger-improvements`, not deployed or pushed. The live daemon needs an upgrade before `bedrock issues` works against it.
+- Shape follows GitHub Issues (file under the pebble, list across pebbles, open by default), cut to the owner's fields. No comments, labels, assignees, editing or reopening on purpose.
+- Own file `issues.sqlite` in the alerts Worker: `errors.sqlite` is disposable and `alerts.sqlite` has a page budget that pending pages need. It is not in backups; adding it is an open choice for the owner.
+- Splitting `bun test` into file groups can fail a random test with `RangeError: Cannot use a closed database` from `sweepQuiet`: a test leaves a `Supervisor` idle timer running after closing its database. Also seen on `200caa2`, so it is not from this change. Not fixed.
+
 ## Hibernation swapped out live Babel sessions (2026-12-22)
 Read from the host's own per-minute memory history (`observability.sqlite`, `resources`, 5.5 days), old daemon `a374338` plus local edits (the checkout had moved on to `5664f22` without a restart; the hibernation code is the same).
 - `sweepQuiet` only looked at requests. Babel's detached Codex sessions ran at 30-50% CPU and were reclaimed about 15 minutes after the last request, 48 times; most of the memory was back within 10 minutes. `university-mail` (Chromium, about 0.7% CPU) was worse: 106 reclaims, 54 GB swapped out, all back within 30 minutes. CPU alone cannot spot that one, hence the back-off.

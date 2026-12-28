@@ -84,6 +84,11 @@ const issueColumns: Column[] = [
   ["TYPE", row => row.type], ["LAST SEEN", row => time(row.last_seen, true)],
 ];
 
+const reportColumns: Column[] = [
+  ["ID", row => row.id, true], ["PEBBLE", row => row.pebble, true], ["STATE", row => row.state],
+  ["TITLE", row => row.title], ["CREATED", row => time(row.created_at, true)],
+];
+
 const formatters: Record<string, Formatter> = {
   ls: list(pebbleColumns, "No pebbles yet. Run bedrock new my-app."),
   "token ls": list([
@@ -108,6 +113,13 @@ const formatters: Record<string, Formatter> = {
     const details = samples.map(sample => [text(sample.message), ...(rows(sample.frames) ?? []).map(frame => `  ${text(frame.function)} (${text(frame.file)}:${text(frame.line)}:${text(frame.column)})`)].join("\n")).join("\n\n");
     return `${summary}${details ? `\n\n${details}` : "\nNo retained samples."}`;
   },
+  "issues ls": list(reportColumns, "No matching issues. File one with bedrock issues create <pebble>.", value => object(value)?.issues),
+  "issues show": action("description", (v, o) => [
+    table([v], reportColumns, o.width), ...(v.fixed_at == null ? [] : [`Fixed: ${time(v.fixed_at)}`]),
+    `\n${text(v.title)}\n\n${text(v.description)}`, ...(v.hypothesis == null ? [] : [`\nHypothesis (unconfirmed):\n${text(v.hypothesis)}`]),
+  ].join("\n")),
+  "issues create": action("id", (v, o) => confirmation(`${v.created ? "Filed" : "Already filed as"} issue ${text(v.id)} for ${text(v.pebble)}.`, o, `issues show ${text(v.id)}`)),
+  "issues fix": action("id", (v, o) => confirmation(`Issue ${text(v.id)} for ${text(v.pebble)} is fixed.`, o, "issues")),
   "alerts ls": (value, options) => {
     const data = object(value), incidents = rows(data?.incidents);
     if (!data || !incidents) return undefined;

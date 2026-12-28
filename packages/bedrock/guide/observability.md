@@ -1,4 +1,4 @@
-# Errors, metrics, telemetry and alerts
+# Errors, issue reports, metrics, telemetry and alerts
 
 Part of the [author guide](../AGENTS.md).
 
@@ -134,6 +134,42 @@ Durable catch-up is GET `/api/pebbles/:name/errors/transitions?after=<id>`
 (scoped logs, 100 rows/page, 90 days), using the last returned ID as the cursor.
 Callbacks are best effort; M2 should persist its cursor and use catch-up across
 restarts. Error transitions are digest inputs, never page requests.
+
+### Issue reports
+
+An issue is a bug report that a person or an agent writes about one pebble. It is
+separate from grouped runtime errors (`bedrock errors`), which Bedrock collects by
+itself, and from alert incidents (`bedrock alerts`), which page. An issue pages
+nobody and starts nothing.
+
+```sh
+# File what you observed; keep a guess about the cause in --hypothesis.
+bedrock issues create notes \
+  --title 'Saving an empty note fails' \
+  --description 'POST add with an empty body returns HTTP 500. Expected a validation error. Seen on release r12; repeats every time.' \
+  --hypothesis 'The body check runs after the insert.' --json
+
+bedrock issues --json                    # open issues across every pebble you may see
+bedrock issues notes --state all --json  # one pebble; --state open (default), fixed or all
+bedrock issues show 12 --json            # description and hypothesis
+bedrock issues fix 12 --json             # once the fix is live
+```
+
+`create` returns the issue plus `created`. Filing an identical open issue again returns
+the existing one with `created: false`, so retry freely. A hypothesis is unconfirmed:
+check it before acting on it. Never put secrets or personal data in a report; Bedrock
+stores the text as written. If a fixed bug returns, file a new issue.
+
+The same over HTTP, with a deploy token:
+
+```sh
+curl https://bedrock.example.com/api/pebbles/notes/issues -H "Authorization: Bearer $BEDROCK_TOKEN" \
+  --json '{"title":"Saving an empty note fails","description":"Returns HTTP 500.","hypothesis":"The body check runs after the insert."}'
+curl 'https://bedrock.example.com/api/issues?pebble=notes&state=open' -H "Authorization: Bearer $BEDROCK_TOKEN"
+```
+
+A token scoped to **monitor** for the right pebbles can do all of this. See
+[the reference](../../../docs/reference.md#issue-reports) for limits, fields and permissions.
 
 ### Custom metrics
 

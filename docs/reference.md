@@ -835,6 +835,7 @@ $BEDROCK_HOME (default ~/.bedrock)
   bedrock.sqlite     users, sessions, pebbles registry (release paths relative to home), deploy tokens
   observability.sqlite  daemon telemetry; disposable, excluded from backups
   alerts.sqlite         durable incidents, job deadlines/history and webhook outbox
+  issues.sqlite         hand-filed issue reports; durable, excluded from backups
   alerts-secret         webhook bearer credential (0600; never sent to children)
   errors.sqlite         error payloads/counts/state; disposable, excluded from backups
   pebbles/<name>/
@@ -1323,6 +1324,60 @@ Durable catch-up is GET `/api/pebbles/:name/errors/transitions?after=<id>`
 Callbacks are best effort; M2 should persist its cursor and use catch-up across
 restarts. Error transitions are digest inputs, never page requests.
 
+### Issue reports
+
+An issue is a bug report that a person or an agent writes about one pebble. It is
+separate from grouped runtime errors (`bedrock errors`), which Bedrock collects by
+itself, and from alert incidents (`bedrock alerts`), which page. An issue pages
+nobody and starts nothing.
+
+```sh
+# File what you observed; keep a guess about the cause in --hypothesis.
+bedrock issues create notes \
+  --title 'Saving an empty note fails' \
+  --description 'POST add with an empty body returns HTTP 500. Expected a validation error. Seen on release r12; repeats every time.' \
+  --hypothesis 'The body check runs after the insert.' --json
+
+bedrock issues --json                    # open issues across every pebble you may see
+bedrock issues notes --state all --json  # one pebble; --state open (default), fixed or all
+bedrock issues show 12 --json            # description and hypothesis
+bedrock issues fix 12 --json             # once the fix is live
+```
+
+| Request | Result | Scoped action |
+|---------|--------|---------------|
+| `POST /api/pebbles/:name/issues` with `{ title, description, hypothesis? }` | the issue plus `created` | `lifecycle` or `monitor` |
+| `GET /api/issues?pebble=&state=open\|fixed\|all&cursor=` | `{ issues, cursor }` | `logs` or `monitor` |
+| `GET /api/issues/:id` | the issue | `logs` or `monitor` |
+| `POST /api/issues/:id/fix` | the issue | `lifecycle` or `monitor` |
+
+An issue is `{ id, pebble, title, description, hypothesis, state, created_at, fixed_at }`:
+`hypothesis` is null when nobody recorded one, `state` is `open` or `fixed`, and times
+are Unix milliseconds (`fixed_at` null while open). IDs are integers, unique across the
+daemon and never reused. Lists default to open issues, newest first, at most 100 per
+page, without `description` and `hypothesis`; pass the returned `cursor` for the next page.
+
+- Text is trimmed and must be nonempty without NUL: a one-line title up to 200 characters,
+  a description up to 20,000 and a hypothesis up to 10,000. Unknown fields are refused, so
+  a misspelled `hypothesis` is not lost. Violations return 400 `INVALID_ARGS`.
+- The pebble must exist when an issue is filed (404 `PEBBLE_NOT_FOUND`, with suggestions).
+  Issues stay after `bedrock rm` and can still be listed and fixed. A later pebble with
+  the same name shares them.
+- Filing an issue identical to an open one (pebble, title, description and hypothesis)
+  returns that one with `created: false`. Fixing twice keeps the first `fixed_at`. There is
+  no reopening, editing or deletion; file a new issue when a bug returns.
+- Pebble globs apply to every route. Lists contain only matching pebbles; naming another
+  pebble returns 403 `FORBIDDEN`. An ID outside the scope returns the same 404 `NOT_FOUND`
+  as an unknown ID.
+- Reports are stored as written, without the scrubbing that captured errors get.
+
+Storage is `$BEDROCK_HOME/issues.sqlite`, written by the alerts Worker with full
+synchronization, so a filed issue survives a restart. It has its own file so reports
+cannot use the page budget of pending alerts, and a broken file does not stop paging. A
+storage failure returns `ISSUES_UNAVAILABLE`; a stopped or busy Worker returns
+`ALERTS_UNAVAILABLE`. Both are safe to retry. Issues have no retention limit and, like alert
+state, are not in the daemon backups.
+
 ### Custom metrics
 
 Pebbles opt in with `definePebble({ metrics })`. Import `metric` from `bedrock`:
@@ -1619,8 +1674,8 @@ both nonempty arrays. Pebble globs use full-name matching with `*` (any sequence
 and `?` (one character), lowercase letters, digits and hyphens only. Actions are:
 
 - `deploy`: POST deploy, including a first deploy, for matching names.
-- `lifecycle`: start, stop, restart, rollback and confirmed deletion.
-- `logs`: read and follow logs.
+- `lifecycle`: start, stop, restart, rollback and confirmed deletion; file and fix [issue reports](#issue-reports).
+- `logs`: read and follow logs; read issue reports.
 - `secrets`: read and update secrets (including requested restart).
 - `status`: GET `/api/pebbles` and `/api/status`, filtered to matching pebbles,
   plus per-pebble metrics/resources/lifecycle (see [Daemon telemetry](#daemon-telemetry)).
@@ -1630,7 +1685,8 @@ and `?` (one character), lowercase letters, digits and hyphens only. Actions are
 - `monitor`: read `/api/status`, `/api/pebbles`, per-pebble `metrics`, `resources`, `lifecycle`, `logs`
   (including follow), `errors` (including issue detail), and
   `/api/jobs/:pebble/history`; read `/api/alerts`, POST `/api/alerts/silence`
-  and `/api/alerts/test`, and POST error issue `resolve`/`ignore`. Error merge,
+  and `/api/alerts/test`, and POST error issue `resolve`/`ignore`; read, file and fix
+  [issue reports](#issue-reports). Error merge,
   error transition history, events history, job control, and backup listing are excluded.
   Per-pebble routes enforce the token's globs. Status/list filter matching pebbles
   with the same daemon metadata restrictions as `status`. Alerts return only

@@ -22,12 +22,16 @@ export function authorizeScope(scope: TokenScope | null, request: Request) {
   let name: string | undefined;
   if (request.method === "GET" && ["/api/status", "/api/pebbles"].includes(url.pathname)) action = "status";
   else if (request.method === "POST" && ["/api/deploy", "/api/preview"].includes(url.pathname)) { action = "deploy"; name = url.searchParams.get("name") ?? ""; }
+  // An issue's pebble is unknown until it is loaded, so the issues API checks the globs for /api/issues/:id.
+  else if (request.method === "GET" && /^\/api\/issues(?:\/[^/]+)?$/.test(url.pathname)) { action = "logs"; name = url.searchParams.get("pebble") ?? undefined; }
+  else if (request.method === "POST" && /^\/api\/issues\/[^/]+\/fix$/.test(url.pathname)) action = "lifecycle";
   else {
     const match = /^\/api\/pebbles\/([^/]+)(?:\/(.*))?$/.exec(url.pathname);
     if (match) {
       name = match[1]!;
       const endpoint = match[2];
       if (endpoint === "errors" || endpoint?.startsWith("errors/")) action = request.method === "GET" ? "logs" : request.method === "POST" ? "lifecycle" : undefined;
+      else if (endpoint === "issues" && request.method === "POST") action = "lifecycle";
       else if (endpoint === "secrets" && ["GET", "PUT"].includes(request.method)) action = "secrets";
       else if (endpoint === "service-tokens" && request.method === "POST" || endpoint?.startsWith("service-tokens/") && request.method === "DELETE") action = "service-tokens";
       else if (endpoint && ["custom-metrics", "metrics", "resources", "lifecycle"].includes(endpoint) && request.method === "GET") action = "status";
@@ -41,6 +45,9 @@ export function authorizeScope(scope: TokenScope | null, request: Request) {
   const monitorChange = /^\/api\/pebbles\/([^/]+)\/errors\/[^/]+\/(resolve|ignore)$/.exec(url.pathname);
   const monitor = request.method === "GET" && (["/api/status", "/api/pebbles", "/api/alerts"].includes(url.pathname) || !!monitorName || !!monitorPebble) ||
     request.method === "POST" && (["/api/alerts/silence", "/api/alerts/test"].includes(url.pathname) || !!monitorChange);
+  // Monitors read, file and fix reports; name already holds any pebble the request selected.
+  const issue = action !== undefined && /^\/api\/(?:issues(?:\/|$)|pebbles\/[^/]+\/issues$)/.test(url.pathname);
+  if (issue && scope.actions.includes("monitor")) action = "monitor";
   if (monitor && scope.actions.includes("monitor")) {
     action = "monitor";
     name = monitorName?.[1] ?? monitorPebble?.[1] ?? monitorChange?.[1];

@@ -4,8 +4,10 @@ import { readConfig } from "../config";
 import { AlertStore } from "./store";
 import { AlertEvaluator } from "./evaluator";
 import { deliver } from "./delivery";
+import { IssueStore, runIssueRequest } from "../issues/store";
 declare const self: Worker;
 let evaluator: AlertEvaluator | undefined, home = "", webhook: string | undefined;
+let issues: IssueStore | undefined;
 let proxyPort: number | undefined;
 let timer: ReturnType<typeof setInterval> | undefined, busy = false;
 async function delivery() {
@@ -33,7 +35,9 @@ const handle = async ({ data }: MessageEvent) => {
     } else {
       if (!evaluator) throw new BedrockError("ALERTS_UNAVAILABLE", "Alert store is unavailable.", "Restart the daemon and inspect its logs.");
       let value: unknown;
-      if (data.op === "proxy") proxyPort = data.port;
+      // Opened on first use and apart from alerts.sqlite: a broken or large issue store must not stop pages.
+      if (data.op === "issues") value = runIssueRequest(issues ??= new IssueStore(join(home, "issues.sqlite"), () => testClock ? now : Date.now()), data.request);
+      else if (data.op === "proxy") proxyPort = data.port;
       else if (data.op === "dispatchForTests" && testClock) await delivery();
       else if (data.op === "snapshot") evaluator.evaluate(data.snapshot);
       else if (data.op === "job") evaluator.jobs.event(data.pebble, data.event);
@@ -46,13 +50,17 @@ const handle = async ({ data }: MessageEvent) => {
         value = { id: evaluator.store.enqueue(null, "test", "Bedrock alert delivery test. Run bedrock alerts --json to inspect webhook acceptance."), queued: true };
       } else if (data.op === "close") {
         clearInterval(timer);
+        issues?.close();
         // Pending delivery has a short network deadline; the parent terminates this Worker after the reply.
         if (busy) throw new BedrockError("ALERTS_BUSY", "Webhook delivery is finishing.", "Pending rows survive shutdown.");
         evaluator.store.close();
       }
       self.postMessage({ id: data.id, value });
     }
-  } catch (error) { self.postMessage({ id: data.id, error: asBedrockError(error, "ALERTS_UNAVAILABLE", "Inspect daemon logs, alerts.sqlite permissions and disk space.").toJSON() }); }
+  } catch (error) {
+    const [code, file] = data.op === "issues" ? ["ISSUES_UNAVAILABLE", "issues.sqlite"] : ["ALERTS_UNAVAILABLE", "alerts.sqlite"];
+    self.postMessage({ id: data.id, error: asBedrockError(error, code, `Inspect daemon logs, ${file} permissions and disk space.`).toJSON() });
+  }
 };
 
 let work = Promise.resolve();

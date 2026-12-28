@@ -164,6 +164,7 @@ const handlers: Record<string, Handler> = {
   secrets: async (parsed, json) => (await import("./secrets")).secretsCommand(parsed, json),
   backup: async (parsed, json) => (await import("./backup")).backupCommand(parsed, json),
   alerts: async (parsed, json) => (await import("./alerts")).alertsCommand(parsed, json),
+  issues: async (parsed, json) => (await import("./issues")).issuesCommand(parsed, json),
   errors: async (parsed, json) => (await import("./errors")).errorsCommand(parsed, json),
   jobs: async (parsed, json) => (await import("./jobs")).jobsCommand(parsed, json),
 };

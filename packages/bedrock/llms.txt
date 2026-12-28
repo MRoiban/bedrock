@@ -38,6 +38,7 @@ export default definePebble({
 - [Browser client and React](guide/client.md#browser-client-and-react): client, hooks, UI and release freshness.
 - [Host operations and backups](guide/operations.md#host-operations-and-backups): install, doctor, deploy, tunnel, service and recovery.
 - [Error tracking](guide/observability.md#error-tracking): default capture, private maps, issue commands and digest transitions.
+- [Issue reports](guide/observability.md#issue-reports): file, list and fix bug reports about pebbles.
 - [Custom metrics](guide/observability.md#custom-metrics).
 - [Daemon telemetry](guide/observability.md#daemon-telemetry): status, RED/resource rollups and searchable logs.
 - [Readiness and alerting](guide/observability.md#readiness-and-alerting).
@@ -56,6 +57,7 @@ bedrock deploy
 bedrock status
 bedrock logs hello
 bedrock errors hello
+bedrock issues --json
 bedrock jobs run hello refresh
 bedrock secrets set hello API_TOKEN --restart
 bedrock rollback hello

@@ -2,6 +2,7 @@ import { backupState as readBackupState } from "../backup/state";
 import { suggestDaemonError } from "./suggestions";
 import { readConfig } from "./config";
 import { alertsApi } from "./alerts/api";
+import { issuesApi } from "./issues/api";
 import { errorApi } from "./errors/api";
 import { collectStatus, telemetryQuery } from "./telemetry/api";
 import { tokenCreator } from "./creator";
@@ -48,6 +49,8 @@ export function createApi(db: DaemonDatabase, releases: Releases, supervisor: Su
   async function route(request: Request, token: string, scope: TokenScope | null) {
     const alertResponse = await alertsApi(request, supervisor.alerts, scope);
     if (alertResponse) return alertResponse;
+    const issueResponse = await issuesApi(request, supervisor.alerts, scope, name => { if (!supervisor.child(name)?.devSource) releases.record(name); });
+    if (issueResponse) return issueResponse;
     const records = () => db.list().filter(record => !scope || matchesPebble(scope, record.name));
     const url = new URL(request.url);
     const secretMatch = /^\/api\/pebbles\/([^/]+)\/secrets$/.exec(url.pathname);
